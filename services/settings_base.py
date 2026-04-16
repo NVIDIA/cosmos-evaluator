@@ -90,6 +90,13 @@ class SettingsBase(BaseSettings):
         ),
     )
 
+    storage_session_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "COSMOS_EVALUATOR_STORAGE_SESSION_TOKEN", "AWS_SESSION_TOKEN", "storage_session_token"
+        ),
+    )
+
     @staticmethod
     def get_env_files() -> list[Path]:
         """Gets the environment files."""

@@ -53,6 +53,7 @@ def build_storage_provider(settings: SettingsBase, key_prefix: str = "") -> Stor
             region_name=settings.storage_region,
             aws_access_key_id=settings.storage_access_key,
             aws_secret_access_key=settings.storage_secret_key,
+            aws_session_token=settings.storage_session_token,
             key_prefix=key_prefix,
         )
         return S3StorageProvider(config=config)
