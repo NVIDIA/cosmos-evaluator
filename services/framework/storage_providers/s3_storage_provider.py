@@ -550,6 +550,10 @@ class S3StorageProvider:
     ) -> str:
         """Uploads a file from disk to S3.
 
+        Uses put_object with an explicit ContentLength so that
+        S3-compatible backends (e.g. OCI Object Storage) that reject
+        chunked transfer-encoding uploads work correctly.
+
         Args:
             file_path: Local file path to upload
             key: S3 key/path for the uploaded object
@@ -566,18 +570,23 @@ class S3StorageProvider:
         try:
             client = await self._get_client()
 
-            extra_args: dict[str, str] = {}
-            if content_type:
-                extra_args["ContentType"] = content_type
-            else:
+            if not content_type:
                 guessed, _ = mimetypes.guess_type(str(file_path))
-                if guessed:
-                    extra_args["ContentType"] = guessed
-            if content_disposition:
-                extra_args["ContentDisposition"] = content_disposition
+                content_type = guessed or self.config.default_content_type
 
-            with open(file_path, "rb") as f:
-                await client.upload_fileobj(f, self.config.bucket_name, full_key, ExtraArgs=extra_args or None)
+            data = file_path.read_bytes()
+
+            put_params: dict[str, Any] = {
+                "Bucket": self.config.bucket_name,
+                "Key": full_key,
+                "Body": data,
+                "ContentLength": len(data),
+                "ContentType": content_type,
+            }
+            if content_disposition:
+                put_params["ContentDisposition"] = content_disposition
+
+            await client.put_object(**put_params)
 
             s3_url = f"s3://{self.config.bucket_name}/{full_key}"
             logger.info(f"Successfully uploaded file to {s3_url}")

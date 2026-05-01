@@ -121,6 +121,12 @@ async def _process_request(
                     raise ValueError(f"Zip file contains unsafe path: {info.filename}")
             zip_ref.extractall(rds_hq_extracted_path)
 
+        # If the zip contained a single wrapper directory, descend into it so
+        # the expected RDS-HQ layout (all_object_info/, pose/, …) is at the top level.
+        top_entries = [p for p in rds_hq_extracted_path.iterdir()]
+        if len(top_entries) == 1 and top_entries[0].is_dir():
+            rds_hq_extracted_path = top_entries[0]
+
         # Extract clip ID from the tar files
         clip_id = utils.extract_clip_id(rds_hq_extracted_path)
 

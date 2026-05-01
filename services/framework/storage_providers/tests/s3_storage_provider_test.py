@@ -240,7 +240,7 @@ class TestS3StorageProvider:
         prov = S3StorageProvider(config)
 
         mock_client = AsyncMock()
-        mock_client.upload_fileobj = AsyncMock()
+        mock_client.put_object = AsyncMock()
         mock_client.generate_presigned_url = AsyncMock(return_value="https://presigned.url")
         prov._client = mock_client
 
@@ -255,7 +255,7 @@ class TestS3StorageProvider:
         assert isinstance(result, StorageUrls)
         assert result.raw == "s3://test-bucket/output/data.json"
         assert result.presigned == "https://presigned.url"
-        mock_client.upload_fileobj.assert_called_once()
+        mock_client.put_object.assert_called_once()
         mock_client.generate_presigned_url.assert_called_once()
 
     @pytest.mark.asyncio
@@ -761,7 +761,7 @@ class TestS3StorageProviderNewMethods:
     async def test_upload_file(self, provider, mock_client, tmp_path):
         """Tests uploading a file from disk."""
         provider._client = mock_client
-        mock_client.upload_fileobj = AsyncMock()
+        mock_client.put_object = AsyncMock()
 
         test_file = tmp_path / "test.json"
         test_file.write_text('{"key": "value"}')
@@ -770,17 +770,18 @@ class TestS3StorageProviderNewMethods:
 
         assert "test-bucket" in result
         assert "results/test.json" in result
-        mock_client.upload_fileobj.assert_called_once()
-        call_args = mock_client.upload_fileobj.call_args
-        assert call_args[0][1] == "test-bucket"
-        assert call_args[0][2] == "results/test.json"
-        assert call_args[1]["ExtraArgs"]["ContentType"] == "application/json"
+        mock_client.put_object.assert_called_once()
+        call_kwargs = mock_client.put_object.call_args[1]
+        assert call_kwargs["Bucket"] == "test-bucket"
+        assert call_kwargs["Key"] == "results/test.json"
+        assert call_kwargs["ContentType"] == "application/json"
+        assert call_kwargs["ContentLength"] == len(b'{"key": "value"}')
 
     @pytest.mark.asyncio
     async def test_upload_file_with_content_disposition(self, provider, mock_client, tmp_path):
         """Tests uploading a file with content disposition."""
         provider._client = mock_client
-        mock_client.upload_fileobj = AsyncMock()
+        mock_client.put_object = AsyncMock()
 
         test_file = tmp_path / "video.mp4"
         test_file.write_bytes(b"fake video")
@@ -789,8 +790,10 @@ class TestS3StorageProviderNewMethods:
             test_file, "videos/video.mp4", content_type="video/mp4", content_disposition="attachment"
         )
 
-        call_args = mock_client.upload_fileobj.call_args
-        assert call_args[1]["ExtraArgs"]["ContentDisposition"] == "attachment"
+        call_kwargs = mock_client.put_object.call_args[1]
+        assert call_kwargs["ContentDisposition"] == "attachment"
+        assert call_kwargs["ContentType"] == "video/mp4"
+        assert call_kwargs["ContentLength"] == len(b"fake video")
 
     @pytest.mark.asyncio
     async def test_download_file(self, provider, mock_client, tmp_path):
