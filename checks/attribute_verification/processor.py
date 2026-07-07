@@ -21,7 +21,8 @@ This module handles the verification of attributes in the augmented video using 
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException
 import openai
@@ -30,17 +31,20 @@ from pydantic import BaseModel, Field
 from checks.attribute_verification.question_generator import LLMQuestionGenerator
 from checks.attribute_verification.vlm_verifier import VLMVerifier
 from checks.utils.config_manager import ConfigManager
+from utils import bazel
+
+logger = logging.getLogger(__name__)
 
 
 class AttributeVerificationCheck(BaseModel):
     variable: str = Field(..., description="Name of the variable being verified")
     value: str = Field(..., description="The expected value of the variable")
     question: str = Field(..., description="The question for the VLM to verify")
-    options: Dict[str, str] = Field(..., description="The multiple choice answers for the question")
+    options: dict[str, str] = Field(..., description="The multiple choice answers for the question")
     expected_answer: str = Field(..., description="The correct multiple choice answer to the question")
     vlm_answer: str = Field(..., description="The multiple choice answer from the VLM to the question")
     passed: bool = Field(..., description="Whether the VLM answer matches the expected answer")
-    error: Optional[str] = Field(None, description="The error message if the check failed to execute")
+    error: str | None = Field(None, description="The error message if the check failed to execute")
 
 
 class AttributeVerificationSummary(BaseModel):
@@ -53,7 +57,7 @@ class AttributeVerificationResult(BaseModel):
     clip_id: str
     passed: bool
     summary: AttributeVerificationSummary
-    checks: List[AttributeVerificationCheck]
+    checks: list[AttributeVerificationCheck]
 
 
 class AttributeVerificationProcessor:
@@ -61,7 +65,7 @@ class AttributeVerificationProcessor:
     Processor for the attribute verification checker.
     """
 
-    def __init__(self, params: dict, config_dir: Optional[str] = None, verbose: str = "INFO"):
+    def __init__(self, params: dict, config_dir: str | None = None, verbose: str = "INFO"):
         """
         Initialize the processor.
         """
@@ -109,11 +113,11 @@ class AttributeVerificationProcessor:
         console_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         console_handler.setFormatter(console_formatter)
         logger.addHandler(console_handler)
-        logger.info(f"Logging level set to: {verbose}")
+        logger.info("Logging level set to: %s", verbose)
         return logger
 
     @staticmethod
-    def _deep_merge(base: Dict[str, Any], update: Dict[str, Any]) -> Dict[str, Any]:
+    def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
         """
         Deep merge two dictionaries, recursively merging nested dictionaries.
 
@@ -133,26 +137,33 @@ class AttributeVerificationProcessor:
         return result
 
     @staticmethod
-    def get_default_config(config_dir: Optional[str] = None) -> Dict[str, Any]:
+    def get_default_config(config_dir: str | None = None) -> dict[str, Any]:
         """
         Get the default configuration for attribute verification processing.
 
         Args:
-            config_dir: Path to the configuration directory. If None, defaults to
-                       checks/config relative to the current working directory.
+            config_dir: Path to the configuration directory. If None, the directory holding the bundled
+                       cosmos_evaluator.yaml is resolved from the cosmos_eval module's runfiles.
 
         Returns:
-            Default configuration for attribute verification processing loaded from config.yaml
+            Default configuration for attribute verification processing loaded from cosmos_evaluator.yaml
         """
         try:
+            if config_dir is None:
+                config_path = bazel.get_runfiles_path(
+                    "checks/cosmos_evaluator.yaml", external_repo="cosmos_eval", source_repo=""
+                )
+                if not config_path:
+                    raise FileNotFoundError("Configuration file not found: checks/cosmos_evaluator.yaml")
+                config_dir = str(Path(config_path).parent)
             config_manager = ConfigManager(config_dir)
-            config = config_manager.load_config("config")
+            config = config_manager.load_config("cosmos_evaluator")
             return {"metropolis.attribute_verification": config["metropolis.attribute_verification"]}
-        except Exception as e:
-            logging.error("Error loading default configuration: {}".format(e))
-            raise e
+        except Exception:
+            logger.exception("Error loading default configuration")
+            raise
 
-    async def _verify_one(self, question_data: Dict[str, Any], augmented_video_path: str) -> AttributeVerificationCheck:
+    async def _verify_one(self, question_data: dict[str, Any], augmented_video_path: str) -> AttributeVerificationCheck:
         """Run a single VLM verification. RuntimeError is recorded as a failed check; fatal errors propagate."""
         variable = question_data["variable"]
         value = question_data["value"]
@@ -160,18 +171,20 @@ class AttributeVerificationProcessor:
         options = question_data["options"]
         correct_answer = question_data["correct_answer"]
 
-        self.logger.info(f"Verifying variable '{variable}' with value '{value}'")
-        self.logger.debug(f"Question: {question}")
+        self.logger.info("Verifying variable '%s' with value '%s'", variable, value)
+        self.logger.debug("Question: %s", question)
 
         try:
             is_correct, vlm_answer = await self.vlm_verifier.verify_question(
                 augmented_video_path, question, options, correct_answer
             )
             if is_correct:
-                self.logger.info(f"✓ Verification passed for '{variable}': expected {correct_answer}, got {vlm_answer}")
+                self.logger.info(
+                    "✓ Verification passed for '%s': expected %s, got %s", variable, correct_answer, vlm_answer
+                )
             else:
                 self.logger.warning(
-                    f"✗ Verification failed for '{variable}': expected {correct_answer}, got {vlm_answer}"
+                    "✗ Verification failed for '%s': expected %s, got %s", variable, correct_answer, vlm_answer
                 )
             return AttributeVerificationCheck(
                 variable=variable,
@@ -182,22 +195,23 @@ class AttributeVerificationProcessor:
                 vlm_answer=vlm_answer,
                 passed=is_correct,
             )
-        except openai.APIConnectionError as e:
-            message = "The provided VLM endpoint is not reachable. Please check the VLM endpoint."
-            self.logger.exception(message)
-            raise HTTPException(status_code=400, detail=message) from e
-        except openai.NotFoundError as e:
-            message = "The provided VLM endpoint was not found. Please check the VLM endpoint and model."
-            self.logger.exception(message)
-            raise HTTPException(status_code=400, detail=message) from e
-        except openai.AuthenticationError as e:
-            message = "The API key is invalid or the provided VLM endpoint is not authorized. Please check the VLM endpoint and API key."
-            self.logger.exception(message)
-            raise HTTPException(status_code=401, detail=message) from e
-        except openai.PermissionDeniedError as e:
-            message = "The API key does not have permission to access the provided VLM endpoint. Please check the VLM endpoint and API key."
-            self.logger.exception(message)
-            raise HTTPException(status_code=403, detail=message) from e
+        except Exception as e:
+            # Record the per-question failure on the check and let the gather complete the rest.
+            # Raising would cancel sibling _verify_one tasks via asyncio.gather, dropping results
+            # for every other variable in the batch. Covers the openai.* error classes
+            # (APIConnectionError / NotFoundError / AuthenticationError / PermissionDeniedError)
+            # plus any other transient VLM failure.
+            self.logger.exception("VLM verification failed for variable '%s'", variable)
+            return AttributeVerificationCheck(
+                variable=variable,
+                value=value,
+                question=question,
+                options=options,
+                expected_answer=correct_answer,
+                vlm_answer="",
+                passed=False,
+                error=str(e) or e.__class__.__name__,
+            )
 
     async def process(self, clip_id: str, augmented_video_path: str) -> AttributeVerificationResult:
         """
@@ -209,19 +223,21 @@ class AttributeVerificationProcessor:
             variable_options: Dictionary of variable names to all possible values
 
         Returns:
-            Tuple of (passed_attribute_check: bool, verification_details: AttributeVerificationSummary, verification_checks: List[AttributeVerificationCheck])
-
-        The verification_details dictionary contains:
-            - "questions": List of generated questions
-            - "results": List of verification results for each question
-            - "summary": Summary statistics
+            AttributeVerificationResult with fields:
+                - clip_id (str): The clip identifier passed in.
+                - passed (bool): True iff every entry in ``checks`` passed.
+                - summary (AttributeVerificationSummary): Aggregate counters — ``total_checks``,
+                  ``passed_checks``, ``failed_checks``.
+                - checks (list[AttributeVerificationCheck]): Per-question verification record
+                  (``variable``, ``value``, ``question``, ``options``, ``expected_answer``,
+                  ``vlm_answer``, ``passed``, ``error``).
         """
 
         selected_variables = self.config.get("selected_variables", {})
         variable_options = self.config.get("variable_options", {})
 
-        self.logger.info(f"Starting attribute verification for video: {augmented_video_path}")
-        self.logger.info(f"Selected variables: {selected_variables}")
+        self.logger.info("Starting attribute verification for video: %s", augmented_video_path)
+        self.logger.info("Selected variables: %s", selected_variables)
 
         summary: AttributeVerificationSummary = AttributeVerificationSummary(
             total_checks=0,
@@ -242,16 +258,22 @@ class AttributeVerificationProcessor:
             self.logger.exception(message)
             raise HTTPException(status_code=400, detail=message) from e
         except openai.AuthenticationError as e:
-            message = "The API key is invalid or the provided LLM endpoint is not authorized. Please check the LLM endpoint and API key."
+            message = (
+                "The API key is invalid or the provided LLM endpoint is not authorized. "
+                "Please check the LLM endpoint and API key."
+            )
             self.logger.exception(message)
             raise HTTPException(status_code=401, detail=message) from e
         except openai.PermissionDeniedError as e:
-            message = "The API key does not have permission to access the provided LLM endpoint. Please check the LLM endpoint and API key."
+            message = (
+                "The API key does not have permission to access the provided LLM endpoint. "
+                "Please check the LLM endpoint and API key."
+            )
             self.logger.exception(message)
             raise HTTPException(status_code=403, detail=message) from e
         summary.total_checks = len(questions)
 
-        self.logger.info(f"Generated {len(questions)} verification questions")
+        self.logger.info("Generated %s verification questions", len(questions))
 
         # Step 2: Verify all questions using VLM in parallel (each call is independent I/O)
         checks = list(await asyncio.gather(*[self._verify_one(q, augmented_video_path) for q in questions]))
@@ -270,10 +292,10 @@ class AttributeVerificationProcessor:
         # Log summary
         self.logger.info("=" * 80)
         self.logger.info("Verification Summary:")
-        self.logger.info(f"  Total checks: {summary.total_checks}")
-        self.logger.info(f"  Passed: {summary.passed_checks}")
-        self.logger.info(f"  Failed: {summary.failed_checks}")
-        self.logger.info(f"  Overall result: {'PASSED' if all_passed else 'FAILED'}")
+        self.logger.info("  Total checks: %s", summary.total_checks)
+        self.logger.info("  Passed: %s", summary.passed_checks)
+        self.logger.info("  Failed: %s", summary.failed_checks)
+        self.logger.info("  Overall result: %s", "PASSED" if all_passed else "FAILED")
         self.logger.info("=" * 80)
 
         return AttributeVerificationResult(clip_id=clip_id, passed=all_passed, summary=summary, checks=checks)

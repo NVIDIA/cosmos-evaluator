@@ -38,7 +38,6 @@ class RequestHandler(Protocol[RequestType]):
         Raises:
             RequestValidationError: If request is invalid
         """
-        pass
 
     async def validate(self, request_data: RequestType) -> bool:
         """Validates parsed request data.
@@ -52,7 +51,6 @@ class RequestHandler(Protocol[RequestType]):
         Raises:
             RequestValidationError: If validation fails
         """
-        pass
 
     def get_content_type(self) -> str:
         """Gets the expected content type for this handler.
@@ -60,4 +58,3 @@ class RequestHandler(Protocol[RequestType]):
         Returns:
             MIME type string (e.g., 'application/json')
         """
-        pass

@@ -24,89 +24,81 @@ from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 
+from checks.utils import video
 from checks.utils.overlay_video_helper import OverlayVideoHelper
-import checks.utils.video as video
 
 
 class TestIsNvencAvailable(unittest.TestCase):
     """Tests for is_nvenc_available function."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         video._NVENC_AVAILABLE = None
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         video._NVENC_AVAILABLE = None
 
     @patch("checks.utils.video.subprocess.run")
-    def test_returns_true_when_nvenc_works(self, mock_run):
+    def test_returns_true_when_nvenc_works(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=0)
         self.assertTrue(video.is_nvenc_available())
 
     @patch("checks.utils.video.subprocess.run")
-    def test_returns_false_when_nvenc_fails(self, mock_run):
+    def test_returns_false_when_nvenc_fails(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=1, stderr="No capable devices found")
         self.assertFalse(video.is_nvenc_available())
 
     @patch("checks.utils.video.subprocess.run")
-    def test_caches_result(self, mock_run):
+    def test_caches_result(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(returncode=0)
         video.is_nvenc_available()
         video.is_nvenc_available()
         mock_run.assert_called_once()
 
     @patch("checks.utils.video.subprocess.run")
-    def test_timeout_returns_false(self, mock_run):
+    def test_timeout_returns_false(self, mock_run: MagicMock) -> None:
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="ffmpeg", timeout=5)
         self.assertFalse(video.is_nvenc_available())
 
     @patch("checks.utils.video.subprocess.run")
-    def test_oserror_returns_false(self, mock_run):
+    def test_oserror_returns_false(self, mock_run: MagicMock) -> None:
         mock_run.side_effect = OSError("ffmpeg not found")
         self.assertFalse(video.is_nvenc_available())
 
 
 class TestGetH264FfmpegArgs(unittest.TestCase):
-    """Tests for get_h264_ffmpeg_args and get_h264_encoder functions."""
+    """Tests for get_h264_ffmpeg_args function."""
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         video._NVENC_AVAILABLE = None
 
     @patch("checks.utils.video.is_nvenc_available", return_value=True)
-    def test_returns_nvenc_args_when_available(self, _):
+    def test_returns_nvenc_args_when_available(self, _: MagicMock) -> None:
         args = video.get_h264_ffmpeg_args()
         self.assertIn("h264_nvenc", args)
         self.assertNotIn("libopenh264", args)
 
     @patch("checks.utils.video.is_nvenc_available", return_value=False)
-    def test_returns_openh264_args_when_nvenc_unavailable(self, _):
+    def test_returns_openh264_args_when_nvenc_unavailable(self, _: MagicMock) -> None:
         args = video.get_h264_ffmpeg_args()
         self.assertIn("libopenh264", args)
         self.assertNotIn("h264_nvenc", args)
 
     @patch("checks.utils.video.is_nvenc_available", return_value=True)
-    def test_include_audio_adds_aac(self, _):
+    def test_include_audio_adds_aac(self, _: MagicMock) -> None:
         args = video.get_h264_ffmpeg_args(include_audio=True)
         self.assertIn("-c:a", args)
         self.assertIn("aac", args)
 
     @patch("checks.utils.video.is_nvenc_available", return_value=True)
-    def test_no_audio_by_default(self, _):
+    def test_no_audio_by_default(self, _: MagicMock) -> None:
         args = video.get_h264_ffmpeg_args()
         self.assertNotIn("-c:a", args)
-
-    @patch("checks.utils.video.is_nvenc_available", return_value=True)
-    def test_get_h264_encoder_returns_nvenc(self, _):
-        self.assertEqual(video.get_h264_encoder(), "h264_nvenc")
-
-    @patch("checks.utils.video.is_nvenc_available", return_value=False)
-    def test_get_h264_encoder_returns_openh264(self, _):
-        self.assertEqual(video.get_h264_encoder(), "libopenh264")
 
 
 class TestConvertVideoFFmpeg(unittest.TestCase):
     """Test cases for convert_video_ffmpeg function."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         # Create temporary directory for test files
         self.test_dir = Path(tempfile.mkdtemp())
@@ -119,13 +111,13 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
         # Sample ffmpeg arguments
         self.sample_ffmpeg_args = ["-c:v", "h264_nvenc", "-pix_fmt", "yuv420p", "-preset", "p4"]
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up test fixtures."""
         # Remove temporary directory and all contents
         if self.test_dir.exists():
             shutil.rmtree(self.test_dir)
 
-    def test_convert_video_with_explicit_output_path_success(self):
+    def test_convert_video_with_explicit_output_path_success(self) -> None:
         """Test successful video conversion with explicit output path."""
         with patch("subprocess.run") as mock_run:
             # Mock successful subprocess execution
@@ -160,7 +152,7 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
             mock_run.assert_called_once_with(expected_cmd, capture_output=False, text=True, check=True)
 
     @patch("tempfile.mkdtemp")
-    def test_convert_video_replace_original_success(self, mock_mkdtemp):
+    def test_convert_video_replace_original_success(self, mock_mkdtemp: MagicMock) -> None:
         """Test successful video conversion that replaces original file."""
         # Setup mock temp directory
         temp_dir = self.test_dir / "temp_conversion"
@@ -202,7 +194,7 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
             ]
             mock_run.assert_called_once_with(expected_cmd, capture_output=False, text=True, check=True)
 
-    def test_convert_video_input_not_exists(self):
+    def test_convert_video_input_not_exists(self) -> None:
         """Test conversion with non-existent input file."""
         non_existent_input = self.test_dir / "non_existent.mp4"
 
@@ -217,9 +209,9 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
             self.assertIsNone(result)
 
             # Verify error was logged
-            mock_logger.error.assert_called_once_with("Input video not found: {}".format(non_existent_input))
+            mock_logger.error.assert_called_once_with(f"Input video not found: {non_existent_input}")
 
-    def test_convert_video_subprocess_error(self):
+    def test_convert_video_subprocess_error(self) -> None:
         """Test conversion when subprocess fails."""
         with patch("subprocess.run") as mock_run:
             # Mock subprocess failure
@@ -237,9 +229,9 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
                 self.assertIsNone(result)
 
                 # Verify error was logged
-                mock_logger.error.assert_called_once_with("ffmpeg conversion failed: ffmpeg error message")
+                mock_logger.error.assert_called_once_with("ffmpeg conversion failed: %s", "ffmpeg error message")
 
-    def test_convert_video_output_file_not_created(self):
+    def test_convert_video_output_file_not_created(self) -> None:
         """Test conversion when ffmpeg succeeds but output file isn't created."""
         with patch("subprocess.run") as mock_run:
             # Mock successful subprocess execution
@@ -259,7 +251,7 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
                 # Verify error was logged
                 mock_logger.error.assert_called_once_with("ffmpeg conversion completed but output file not found")
 
-    def test_convert_video_general_exception(self):
+    def test_convert_video_general_exception(self) -> None:
         """Test conversion when an unexpected exception occurs."""
         with patch("subprocess.run") as mock_run:
             # Mock unexpected exception
@@ -275,10 +267,14 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
                 # Verify function returns None
                 self.assertIsNone(result)
 
-                # Verify error was logged
-                mock_logger.error.assert_called_once_with("Error during video conversion: Unexpected OS error")
+                # Verify error was logged (lazy formatting: format string + exception arg)
+                mock_logger.error.assert_called_once()
+                error_args = mock_logger.error.call_args.args
+                self.assertEqual(error_args[0], "Error during video conversion: %s")
+                self.assertIsInstance(error_args[1], OSError)
+                self.assertEqual(str(error_args[1]), "Unexpected OS error")
 
-    def test_convert_video_empty_ffmpeg_args(self):
+    def test_convert_video_empty_ffmpeg_args(self) -> None:
         """Test conversion with empty ffmpeg arguments."""
         with patch("subprocess.run") as mock_run:
             # Mock successful subprocess execution
@@ -300,7 +296,7 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
             expected_cmd = ["ffmpeg", "-y", "-i", str(self.input_video), str(self.output_video)]
             mock_run.assert_called_once_with(expected_cmd, capture_output=False, text=True, check=True)
 
-    def test_convert_video_complex_ffmpeg_args(self):
+    def test_convert_video_complex_ffmpeg_args(self) -> None:
         """Test conversion with complex ffmpeg arguments."""
         complex_args = [
             "-c:v",
@@ -344,7 +340,7 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
             mock_run.assert_called_once_with(expected_cmd, capture_output=False, text=True, check=True)
 
     @patch("checks.utils.video.logger")
-    def test_convert_video_logging_success_with_output_path(self, mock_logger):
+    def test_convert_video_logging_success_with_output_path(self, mock_logger: MagicMock) -> None:
         """Test that success logging works correctly with explicit output path."""
         with patch("subprocess.run") as mock_run:
             # Mock successful subprocess execution
@@ -374,14 +370,16 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
                 str(self.output_video),
             ]
             expected_calls = [
-                call("Converting video with ffmpeg: {}".format(expected_cmd)),
-                call("Successfully converted video: {}".format(self.output_video)),
+                call("Converting video with ffmpeg: %s", expected_cmd),
+                call("Successfully converted video: %s", self.output_video),
             ]
             mock_logger.info.assert_has_calls(expected_calls)
 
     @patch("tempfile.mkdtemp")
     @patch("checks.utils.video.logger")
-    def test_convert_video_logging_success_replace_original(self, mock_logger, mock_mkdtemp):
+    def test_convert_video_logging_success_replace_original(
+        self, mock_logger: MagicMock, mock_mkdtemp: MagicMock
+    ) -> None:
         """Test that success logging works correctly when replacing original."""
         # Setup mock temp directory
         temp_dir = self.test_dir / "temp_conversion"
@@ -416,12 +414,12 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
                 str(temp_output),
             ]
             expected_calls = [
-                call("Converting video with ffmpeg: {}".format(expected_cmd)),
-                call("Successfully converted video: {}".format(self.input_video)),
+                call("Converting video with ffmpeg: %s", expected_cmd),
+                call("Successfully converted video: %s", self.input_video),
             ]
             mock_logger.info.assert_has_calls(expected_calls)
 
-    def test_convert_video_hide_output_true(self):
+    def test_convert_video_hide_output_true(self) -> None:
         """Test that hide_output=True sets capture_output=True."""
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock()
@@ -436,132 +434,88 @@ class TestConvertVideoFFmpeg(unittest.TestCase):
 
             # Verify capture_output=True when hide_output=True
             mock_run.assert_called_once()
-            args, kwargs = mock_run.call_args
+            _args, kwargs = mock_run.call_args
             self.assertTrue(kwargs["capture_output"])
 
 
-class TestGetVideoFrameCount(unittest.TestCase):
-    def setUp(self):
-        self.test_dir = Path(tempfile.mkdtemp())
-        self.video_path = self.test_dir / "video.mp4"
-
-    def tearDown(self):
-        if self.test_dir.exists():
-            shutil.rmtree(self.test_dir)
-
-    def test_missing_file_returns_none_and_logs(self):
-        with patch("checks.utils.video.logger") as mock_logger:
-            count = video.get_video_frame_count(self.video_path)
-            self.assertIsNone(count)
-            mock_logger.error.assert_called_once()
-
-    @patch("cv2.VideoCapture")
-    def test_cannot_open_returns_none(self, mock_cap_cls):
-        self.video_path.write_text("dummy")
-        cap = MagicMock()
-        cap.isOpened.return_value = False
-        mock_cap_cls.return_value = cap
-        with patch("checks.utils.video.logger") as mock_logger:
-            count = video.get_video_frame_count(self.video_path)
-            self.assertIsNone(count)
-            mock_logger.error.assert_called_once()
-
-    @patch("cv2.VideoCapture")
-    def test_success_returns_integer_frame_count(self, mock_cap_cls):
-        self.video_path.write_text("dummy")
-        cap = MagicMock()
-        cap.isOpened.return_value = True
-        cap.get.return_value = 123
-        mock_cap_cls.return_value = cap
-        count = video.get_video_frame_count(self.video_path)
-        self.assertEqual(count, 123)
-        cap.release.assert_called_once()
-
-    @patch("cv2.VideoCapture")
-    def test_non_positive_count_returns_none_with_warning(self, mock_cap_cls):
-        self.video_path.write_text("dummy")
-        cap = MagicMock()
-        cap.isOpened.return_value = True
-        cap.get.return_value = 0
-        mock_cap_cls.return_value = cap
-        with patch("checks.utils.video.logger") as mock_logger:
-            count = video.get_video_frame_count(self.video_path)
-            self.assertIsNone(count)
-            mock_logger.warning.assert_called_once()
-
-    @patch("cv2.VideoCapture")
-    def test_exception_returns_none_and_logs(self, mock_cap_cls):
-        self.video_path.write_text("dummy")
-        mock_cap_cls.side_effect = RuntimeError("OpenCV error")
-        with patch("checks.utils.video.logger") as mock_logger:
-            count = video.get_video_frame_count(self.video_path)
-            self.assertIsNone(count)
-            mock_logger.error.assert_called()
+def _ffprobe_result(stdout: str, returncode: int = 0, stderr: str = "") -> MagicMock:
+    """Build a mock subprocess.run result mimicking an ffprobe JSON invocation."""
+    return MagicMock(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
 class TestGetVideoFPS(unittest.TestCase):
-    @patch("cv2.VideoCapture")
-    def test_success_returns_fps_and_releases(self, mock_cap_cls):
-        cap = MagicMock()
-        cap.get.return_value = 29.97
-        mock_cap_cls.return_value = cap
+    @patch("checks.utils.video.subprocess.run")
+    def test_success_returns_fps(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _ffprobe_result('{"streams": [{"r_frame_rate": "30000/1001"}]}')
 
         fps = video.get_video_fps("/path/to/video.mp4")
 
-        self.assertEqual(fps, 29.97)
-        mock_cap_cls.assert_called_once_with("/path/to/video.mp4")
-        cap.get.assert_called_once_with(video.cv2.CAP_PROP_FPS)
-        cap.release.assert_called_once()
+        assert fps is not None
+        self.assertAlmostEqual(fps, 30000.0 / 1001.0, places=4)
+        # ffprobe (not cv2) is used for metadata now.
+        self.assertEqual(mock_run.call_args.args[0][0], "ffprobe")
 
-    @patch("cv2.VideoCapture")
-    def test_returns_none_when_fps_zero(self, mock_cap_cls):
+    @patch("checks.utils.video.subprocess.run")
+    def test_integer_rate_returns_fps(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _ffprobe_result('{"streams": [{"r_frame_rate": "24/1"}]}')
+        self.assertEqual(video.get_video_fps("/v.mp4"), 24.0)
+
+    @patch("checks.utils.video.subprocess.run")
+    def test_returns_none_when_fps_zero(self, mock_run: MagicMock) -> None:
         """Test that get_video_fps returns None when FPS is zero or invalid."""
-        cap = MagicMock()
-        cap.isOpened.return_value = True
-        cap.get.return_value = 0.0
-        mock_cap_cls.return_value = cap
+        mock_run.return_value = _ffprobe_result('{"streams": [{"r_frame_rate": "0/0"}]}')
+        self.assertIsNone(video.get_video_fps("/v.mp4"))
 
-        fps = video.get_video_fps("/v.mp4")
-        self.assertIsNone(fps)
-        cap.release.assert_called_once()
-
-    @patch("cv2.VideoCapture")
-    def test_failed_open_returns_none_and_logs(self, mock_cap_cls):
-        """Test that get_video_fps returns None and logs error when video cannot be opened."""
-        cap = MagicMock()
-        cap.isOpened.return_value = False
-        mock_cap_cls.return_value = cap
+    @patch("checks.utils.video.subprocess.run")
+    def test_failed_probe_returns_none_and_logs(self, mock_run: MagicMock) -> None:
+        """Test that get_video_fps returns None and logs error when ffprobe fails."""
+        mock_run.return_value = _ffprobe_result("", returncode=1, stderr="bad input")
 
         with patch("checks.utils.video.logger") as mock_logger:
             fps = video.get_video_fps("/bad/video.mp4")
             self.assertIsNone(fps)
             mock_logger.error.assert_called_once()
 
-        cap.release.assert_called_once()
-        mock_cap_cls.assert_called_once_with("/bad/video.mp4")
+
+class TestGetVideoFrameCount(unittest.TestCase):
+    @patch("checks.utils.video.subprocess.run")
+    def test_uses_nb_frames_fast_path(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _ffprobe_result('{"streams": [{"nb_frames": "120"}]}')
+        self.assertEqual(video.get_video_frame_count("/v.mp4"), 120)
+        mock_run.assert_called_once()
+
+    @patch("checks.utils.video.subprocess.run")
+    def test_falls_back_to_count_frames(self, mock_run: MagicMock) -> None:
+        mock_run.side_effect = [
+            _ffprobe_result('{"streams": [{}]}'),  # nb_frames missing
+            _ffprobe_result('{"streams": [{"nb_read_frames": "97"}]}'),  # exact count
+        ]
+        self.assertEqual(video.get_video_frame_count("/v.mp4"), 97)
+        self.assertEqual(mock_run.call_count, 2)
+
+    @patch("checks.utils.video.subprocess.run")
+    def test_returns_none_when_unprobeable(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = _ffprobe_result("", returncode=1, stderr="bad")
+        self.assertIsNone(video.get_video_frame_count("/v.mp4"))
 
 
 class TestVideoOverlayHelper(unittest.TestCase):
     """Tests for VideoOverlayHelper class."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.temp_dir = Path(tempfile.mkdtemp())
         self.output_dir = self.temp_dir / "out"
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         if self.temp_dir.exists():
             shutil.rmtree(self.temp_dir)
 
-    @patch("cv2.VideoWriter")
-    @patch("cv2.VideoCapture")
-    def test_initialize_video_writer_success(self, mock_cap_cls, mock_writer_cls):
-        cap = MagicMock()
-        cap.isOpened.return_value = True
-        mock_cap_cls.return_value = cap
-
+    @patch("checks.utils.overlay_video_helper.VideoWriter")
+    @patch("checks.utils.overlay_video_helper.get_video_frame_count", return_value=100)
+    def test_initialize_video_writer_success(self, _mock_count: MagicMock, mock_writer_cls: MagicMock) -> None:
         writer = MagicMock()
-        writer.isOpened.return_value = True
+        writer.open.return_value = True
         mock_writer_cls.return_value = writer
 
         helper = OverlayVideoHelper(clip_id="clip1", output_dir=str(self.output_dir))
@@ -577,91 +531,81 @@ class TestVideoOverlayHelper(unittest.TestCase):
         self.assertEqual(helper.frame_width, 320)
         self.assertEqual(helper.frame_height, 240)
         self.assertEqual(helper.fps, 12.5)
+        self.assertEqual(helper.original_video_path, "/path/to/input.mp4")
+        self.assertEqual(helper.get_frame_count(), 100)
         self.assertTrue(str(helper.video_output_path).endswith("clip1.renamed_suffix.mp4"))
-        mock_cap_cls.assert_called_once_with("/path/to/input.mp4")
-        mock_writer_cls.assert_called()  # at least one codec attempt
+        mock_writer_cls.assert_called_once()
+        writer.open.assert_called_once()
 
-    @patch("cv2.VideoWriter")
-    @patch("cv2.VideoCapture")
-    def test_initialize_video_writer_fails_opening_video(self, mock_cap_cls, mock_writer_cls):
-        cap = MagicMock()
-        cap.isOpened.return_value = False
-        mock_cap_cls.return_value = cap
-
+    @patch("checks.utils.overlay_video_helper.VideoWriter")
+    @patch("checks.utils.overlay_video_helper.get_video_frame_count", return_value=0)
+    def test_initialize_video_writer_fails_opening_video(
+        self, _mock_count: MagicMock, mock_writer_cls: MagicMock
+    ) -> None:
         helper = OverlayVideoHelper(clip_id="clip1", output_dir=str(self.output_dir))
         ok = helper.initialize_video_writer(video_path="/bad/input.mp4")
         self.assertFalse(ok)
         mock_writer_cls.assert_not_called()
 
-    @patch("cv2.VideoWriter")
-    @patch("cv2.VideoCapture")
-    def test_initialize_video_writer_no_codec_works(self, mock_cap_cls, mock_writer_cls):
-        cap = MagicMock()
-        cap.isOpened.return_value = True
-        mock_cap_cls.return_value = cap
-
+    @patch("checks.utils.overlay_video_helper.VideoWriter")
+    @patch("checks.utils.overlay_video_helper.get_video_frame_count", return_value=100)
+    def test_initialize_video_writer_writer_open_fails(
+        self, _mock_count: MagicMock, mock_writer_cls: MagicMock
+    ) -> None:
         # Writer that never opens
         writer = MagicMock()
-        writer.isOpened.return_value = False
+        writer.open.return_value = False
         mock_writer_cls.return_value = writer
 
         helper = OverlayVideoHelper(clip_id="clip1", output_dir=str(self.output_dir))
         ok = helper.initialize_video_writer(video_path="/path/to/input.mp4")
         self.assertFalse(ok)
 
-    def test_get_original_frame_success(self):
+    @patch("checks.utils.overlay_video_helper.read_video_frame")
+    def test_get_original_frame_success(self, mock_read: MagicMock) -> None:
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         helper.frame_width = 64
         helper.frame_height = 48
+        helper.original_video_path = "/path/to/input.mp4"
 
         # Create a blue-ish BGR image 20x30
         bgr = np.zeros((30, 20, 3), dtype=np.uint8)
         bgr[..., 0] = 255
-
-        cap = MagicMock()
-        cap.read.return_value = (True, bgr)
-        helper.original_video_cap = cap
+        mock_read.return_value = bgr
 
         rgb = helper.get_original_frame(frame_idx=5)
         self.assertEqual(rgb.shape, (48, 64, 3))
         self.assertEqual(rgb.dtype, np.uint8)
+        mock_read.assert_called_once_with("/path/to/input.mp4", 5)
 
-    def test_get_original_frame_fallback_gray(self):
+    @patch("checks.utils.overlay_video_helper.read_video_frame", return_value=None)
+    def test_get_original_frame_fallback_gray(self, _mock_read: MagicMock) -> None:
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         helper.frame_width = 32
         helper.frame_height = 24
-
-        cap = MagicMock()
-        cap.read.return_value = (False, None)
-        helper.original_video_cap = cap
+        helper.original_video_path = "/path/to/input.mp4"
 
         img = helper.get_original_frame(frame_idx=0)
         self.assertEqual(img.shape, (24, 32, 3))
         self.assertTrue(np.all(img == 128))
 
-    def test_write_frame_with_resize_and_dtype_cast(self):
+    def test_write_frame_delegates_to_writer(self) -> None:
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         helper.frame_width = 50
         helper.frame_height = 40
 
-        # Float32 RGB frame with wrong size
         frame = np.random.rand(10, 20, 3).astype(np.float32) * 255.0
 
-        # Mock writer
+        # Our VideoWriter handles color/resize internally; the helper just delegates.
         writer = MagicMock()
-        writer.isOpened.return_value = True
+        writer.write_frame.return_value = True
         helper.video_writer = writer
 
         ok = helper.write_frame(frame=frame, frame_idx=1)
         self.assertTrue(ok)
-        # When using our VideoWriter, write() would be delegated internally; here we mocked
-        # a raw cv2 writer so ensure write() was called
-        writer.write.assert_called_once()
-        written = writer.write.call_args[0][0]
-        self.assertEqual(written.shape, (40, 50, 3))
-        self.assertEqual(written.dtype, np.uint8)
+        writer.write_frame.assert_called_once_with(frame, 1)
 
-    def test_write_frame_when_writer_missing(self):
+    def test_write_frame_when_writer_missing(self) -> None:
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         helper.frame_width = 10
         helper.frame_height = 10
@@ -673,7 +617,7 @@ class TestVideoOverlayHelper(unittest.TestCase):
             mock_logger.warning.assert_called()
 
     @patch("cv2.imwrite")
-    def test_save_frame_image_success(self, mock_imwrite):
+    def test_save_frame_image_success(self, mock_imwrite: MagicMock) -> None:
         mock_imwrite.return_value = True
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -684,7 +628,7 @@ class TestVideoOverlayHelper(unittest.TestCase):
         self.assertEqual(Path(args[0]), expected_path)
 
     @patch("cv2.imwrite")
-    def test_save_frame_image_exception(self, mock_imwrite):
+    def test_save_frame_image_exception(self, mock_imwrite: MagicMock) -> None:
         mock_imwrite.side_effect = RuntimeError("disk error")
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         with patch.object(helper, "logger") as mock_logger:
@@ -692,42 +636,26 @@ class TestVideoOverlayHelper(unittest.TestCase):
             self.assertFalse(ok)
             mock_logger.error.assert_called()
 
-    def test_release_converts_and_releases(self):
+    def test_release_releases_writer(self) -> None:
         helper = OverlayVideoHelper(clip_id="clipX", output_dir=str(self.output_dir))
         helper.video_output_path = self.output_dir / "clipX.overlay.mp4"
 
         writer = MagicMock()
         helper.video_writer = writer
 
-        cap = MagicMock()
-        helper.original_video_cap = cap
+        helper.release()
 
-        with patch("checks.utils.overlay_video_helper.convert_video_ffmpeg", return_value=None) as mock_convert:
-            helper.release()
-
+        # The ffmpeg-backed VideoWriter encodes directly; release just finalizes it (no post-conversion pass).
         writer.release.assert_called_once()
-        cap.release.assert_called_once()
-        # We no longer update video_output_path in the base helper (VideoWriter handles it),
-        # but conversion is still invoked for compatibility
         self.assertEqual(helper.video_output_path, self.output_dir / "clipX.overlay.mp4")
-        mock_convert.assert_called_once()
 
-    def test_release_handles_no_convert_result(self):
+    def test_release_without_writer_is_noop(self) -> None:
         helper = OverlayVideoHelper(clip_id="clipY", output_dir=str(self.output_dir))
-        original = self.output_dir / "clipY.overlay.mp4"
-        helper.video_output_path = original
+        helper.video_writer = None
+        # Should not raise.
+        helper.release()
 
-        writer = MagicMock()
-        helper.video_writer = writer
-
-        with patch("checks.utils.overlay_video_helper.convert_video_ffmpeg", return_value=None) as mock_convert:
-            helper.release()
-
-        writer.release.assert_called_once()
-        self.assertEqual(helper.video_output_path, original)
-        mock_convert.assert_called_once()
-
-    def test_add_legend_draws_expected_elements(self):
+    def test_add_legend_draws_expected_elements(self) -> None:
         helper = OverlayVideoHelper(clip_id="c", output_dir=str(self.output_dir))
         helper.frame_width = 200
         helper.frame_height = 120
@@ -753,7 +681,7 @@ class TestVideoOverlayHelper(unittest.TestCase):
 
             # Validate addWeighted called with overlay copy and original image
             self.assertTrue(mock_add_weighted.called)
-            aw_args, aw_kwargs = mock_add_weighted.call_args
+            aw_args, _aw_kwargs = mock_add_weighted.call_args
             overlay_param = aw_args[0]
             base_param = aw_args[2]
             self.assertIsInstance(overlay_param, np.ndarray)
@@ -796,6 +724,68 @@ class TestVideoOverlayHelper(unittest.TestCase):
 
             # The returned image is whatever addWeighted returned (then drawn on)
             self.assertIs(result, blended_sentinel)
+
+
+class TestWriterReaderParity(unittest.TestCase):
+    """Round-trip integration: VideoWriter -> ffprobe/ffmpeg readers, using the vendored LGPL ffmpeg binary.
+
+    This is the decode/encode parity guard for the no-bundled-ffmpeg OpenCV cutover: it exercises real
+    ffmpeg encode + ffprobe count + ffmpeg single-frame and streaming decode (no mocks).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.path = self.tmp / "roundtrip.mp4"
+        # NVENC-safe resolution: h264_nvenc rejects tiny frames ("Frame Dimension less than minimum").
+        self.width, self.height, self.num_frames = 256, 144, 5
+        # Distinct solid colors with wide separation so they survive H.264 quantization.
+        self.colors = [
+            (200, 20, 20),
+            (20, 200, 20),
+            (20, 20, 200),
+            (200, 200, 20),
+            (20, 200, 200),
+        ]
+        writer = video.VideoWriter(self.path, fps=10.0, frame_width=self.width, frame_height=self.height)
+        self.assertTrue(writer.open())
+        for i, color in enumerate(self.colors):
+            frame_rgb = np.full((self.height, self.width, 3), color, dtype=np.uint8)
+            self.assertTrue(writer.write_frame(frame_rgb, i))
+        writer.release()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_writer_produces_decodable_file(self) -> None:
+        self.assertTrue(self.path.exists())
+        self.assertGreater(self.path.stat().st_size, 0)
+
+    def test_frame_count_round_trips(self) -> None:
+        self.assertEqual(video.get_video_frame_count(self.path), self.num_frames)
+
+    def test_iter_video_frames_yields_all_frames(self) -> None:
+        frames = list(video.iter_video_frames(str(self.path)))
+        self.assertEqual(len(frames), self.num_frames)
+        for frame in frames:
+            self.assertEqual(frame.shape, (self.height, self.width, 3))
+
+    def test_read_video_frame_is_frame_accurate(self) -> None:
+        # read_video_frame returns BGR; compare against the BGR-reversed source color for the same index.
+        for idx in (0, 2, 4):
+            frame = video.read_video_frame(str(self.path), idx)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.shape, (self.height, self.width, 3))
+            expected_bgr = np.array(self.colors[idx][::-1], dtype=np.float64)
+            mean_bgr = frame.reshape(-1, 3).mean(axis=0)
+            # The requested frame must be far closer to its own color than to any other frame's color.
+            own_dist = float(np.linalg.norm(mean_bgr - expected_bgr))
+            other_dists = [
+                float(np.linalg.norm(mean_bgr - np.array(c[::-1], dtype=np.float64)))
+                for j, c in enumerate(self.colors)
+                if j != idx
+            ]
+            self.assertLess(own_dist, min(other_dists))
 
 
 if __name__ == "__main__":

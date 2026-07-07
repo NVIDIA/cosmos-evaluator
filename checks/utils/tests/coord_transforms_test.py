@@ -31,7 +31,7 @@ from checks.utils.cuboid import Cuboid
 class TestCoordTransforms(unittest.TestCase):
     """Test cases for coordinate transformation utilities."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         # Sample 4x4 transformation matrices
         self.sample_object_to_world = np.array(
@@ -42,7 +42,7 @@ class TestCoordTransforms(unittest.TestCase):
             [[0.0, -1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 2.0], [0.0, 0.0, 1.0, 1.5], [0.0, 0.0, 0.0, 1.0]]
         )
 
-    def test_get_object_to_camera_pose_basic(self):
+    def test_get_object_to_camera_pose_basic(self) -> None:
         """Test basic object to camera pose transformation."""
         tracked_object = Cuboid(self.sample_object_to_world, np.array([1.0, 1.0, 1.0]))
 
@@ -54,7 +54,7 @@ class TestCoordTransforms(unittest.TestCase):
         # Verify it's a valid transformation matrix (last row should be [0,0,0,1])
         assert_array_almost_equal(result[3, :], [0, 0, 0, 1])
 
-    def test_get_object_to_camera_pose_identity(self):
+    def test_get_object_to_camera_pose_identity(self) -> None:
         """Test object to camera pose with identity matrices."""
         identity = np.eye(4)
         tracked_object = Cuboid(identity, np.array([1.0, 1.0, 1.0]))
@@ -64,7 +64,7 @@ class TestCoordTransforms(unittest.TestCase):
         # With identity matrices, result should be identity
         assert_array_almost_equal(result, identity)
 
-    def test_get_object_to_camera_pose_translation_only(self):
+    def test_get_object_to_camera_pose_translation_only(self) -> None:
         """Test object to camera pose with translation only."""
         object_translation = np.eye(4)
         object_translation[:3, 3] = [1, 2, 3]
@@ -80,7 +80,7 @@ class TestCoordTransforms(unittest.TestCase):
         expected_translation = [0.5, 1.0, 1.5]  # [1-0.5, 2-1.0, 3-1.5]
         assert_array_almost_equal(result[:3, 3], expected_translation)
 
-    def test_extract_rpy_in_flu_identity(self):
+    def test_extract_rpy_in_flu_identity(self) -> None:
         """Test RPY extraction from identity matrix."""
         identity = np.eye(3)
         roll, pitch, yaw = extract_rpy_in_flu(identity)
@@ -90,7 +90,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertAlmostEqual(pitch, 0.0, places=6)
         self.assertAlmostEqual(yaw, 0.0, places=6)
 
-    def test_extract_rpy_in_flu_rotation_x(self):
+    def test_extract_rpy_in_flu_rotation_x(self) -> None:
         """Test RPY extraction from rotation around X-axis (roll)."""
         angle = np.pi / 4  # 45 degrees
         R_x = np.array([[1, 0, 0], [0, np.cos(angle), -np.sin(angle)], [0, np.sin(angle), np.cos(angle)]])
@@ -101,7 +101,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertAlmostEqual(pitch, 0.0, places=6)
         self.assertAlmostEqual(yaw, 0.0, places=6)
 
-    def test_extract_rpy_in_flu_rotation_y(self):
+    def test_extract_rpy_in_flu_rotation_y(self) -> None:
         """Test RPY extraction from rotation around Y-axis (pitch)."""
         angle = np.pi / 6  # 30 degrees
         R_y = np.array([[np.cos(angle), 0, np.sin(angle)], [0, 1, 0], [-np.sin(angle), 0, np.cos(angle)]])
@@ -112,7 +112,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertAlmostEqual(pitch, angle, places=6)
         self.assertAlmostEqual(yaw, 0.0, places=6)
 
-    def test_extract_rpy_in_flu_rotation_z(self):
+    def test_extract_rpy_in_flu_rotation_z(self) -> None:
         """Test RPY extraction from rotation around Z-axis (yaw)."""
         angle = np.pi / 3  # 60 degrees
         R_z = np.array([[np.cos(angle), -np.sin(angle), 0], [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
@@ -123,7 +123,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertAlmostEqual(pitch, 0.0, places=6)
         self.assertAlmostEqual(yaw, angle, places=6)
 
-    def test_extract_rpy_in_flu_combined_rotation(self):
+    def test_extract_rpy_in_flu_combined_rotation(self) -> None:
         """Test RPY extraction from combined rotations."""
         roll_angle = np.pi / 6  # 30 degrees
         pitch_angle = np.pi / 8  # 22.5 degrees
@@ -152,29 +152,29 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertAlmostEqual(pitch, pitch_angle, places=5)
         self.assertAlmostEqual(yaw, yaw_angle, places=5)
 
-    def test_extract_rpy_in_flu_gimbal_lock_positive(self):
+    def test_extract_rpy_in_flu_gimbal_lock_positive(self) -> None:
         """Test RPY extraction in positive gimbal lock condition."""
         # Create a rotation matrix with pitch = 90 degrees (gimbal lock)
         R = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
 
-        roll, pitch, yaw = extract_rpy_in_flu(R.T)
+        _roll, pitch, yaw = extract_rpy_in_flu(R.T)
 
         # In gimbal lock, pitch should be ±π/2, yaw should be 0
         self.assertAlmostEqual(pitch, np.pi / 2, places=6)
         self.assertAlmostEqual(yaw, 0.0, places=6)
 
-    def test_extract_rpy_in_flu_gimbal_lock_negative(self):
+    def test_extract_rpy_in_flu_gimbal_lock_negative(self) -> None:
         """Test RPY extraction in negative gimbal lock condition."""
         # Create a rotation matrix with pitch = -90 degrees (gimbal lock)
         R = np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
 
-        roll, pitch, yaw = extract_rpy_in_flu(R.T)
+        _roll, pitch, yaw = extract_rpy_in_flu(R.T)
 
         # In gimbal lock, pitch should be -π/2, yaw should be 0
         self.assertAlmostEqual(pitch, -np.pi / 2, places=6)
         self.assertAlmostEqual(yaw, 0.0, places=6)
 
-    def test_get_object_to_camera_pose_with_numpy_array(self):
+    def test_get_object_to_camera_pose_with_numpy_array(self) -> None:
         """Test object to camera pose when object_to_world is already numpy array."""
         tracked_object = Cuboid(self.sample_object_to_world, np.array([1.0, 1.0, 1.0]))  # numpy array provided
 
@@ -184,7 +184,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertEqual(result.shape, (4, 4))
         assert_array_almost_equal(result[3, :], [0, 0, 0, 1])
 
-    def test_extract_rpy_large_angles(self):
+    def test_extract_rpy_large_angles(self) -> None:
         """Test RPY extraction with large angles."""
         # Test with angles greater than π
         large_angle = 3 * np.pi / 2
@@ -192,7 +192,7 @@ class TestCoordTransforms(unittest.TestCase):
             [[np.cos(large_angle), -np.sin(large_angle), 0], [np.sin(large_angle), np.cos(large_angle), 0], [0, 0, 1]]
         )
 
-        roll, pitch, yaw = extract_rpy_in_flu(R_z.T)
+        _roll, _pitch, yaw = extract_rpy_in_flu(R_z.T)
 
         # The extracted angle should be within [-π, π]
         self.assertGreaterEqual(yaw, -np.pi)
@@ -205,7 +205,7 @@ class TestCoordTransforms(unittest.TestCase):
     # -------------------------------
     # clip_polygon_to_z_planes tests
     # -------------------------------
-    def test_clip_polygon_no_planes_returns_copy(self):
+    def test_clip_polygon_no_planes_returns_copy(self) -> None:
         """Polygon should be unchanged when both planes are None."""
         poly = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
         out = clip_polygon_to_z_planes(poly, near_plane_z=None, far_plane_z=None)
@@ -213,32 +213,32 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertIsNot(poly, out)
         assert_array_almost_equal(out, poly)
 
-    def test_clip_polygon_empty_returns_empty(self):
+    def test_clip_polygon_empty_returns_empty(self) -> None:
         """Empty input should return empty output."""
         poly = np.zeros((0, 3))
         out = clip_polygon_to_z_planes(poly)
         self.assertEqual(out.shape, (0, 3))
 
-    def test_clip_polygon_invalid_shape_raises(self):
+    def test_clip_polygon_invalid_shape_raises(self) -> None:
         """Invalid shapes should raise ValueError."""
         with self.assertRaises(ValueError):
             clip_polygon_to_z_planes(np.array([1.0, 2.0, 3.0]))
         with self.assertRaises(ValueError):
             clip_polygon_to_z_planes(np.array([[0.0, 0.0], [1.0, 1.0]]))
 
-    def test_clip_polygon_all_inside_near(self):
+    def test_clip_polygon_all_inside_near(self) -> None:
         """Polygon fully in front of near plane should remain unchanged."""
         poly = np.array([[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [1.0, 1.0, 2.0], [0.0, 1.0, 2.0]])
         out = clip_polygon_to_z_planes(poly, near_plane_z=1.0, far_plane_z=None)
         assert_array_almost_equal(out, poly)
 
-    def test_clip_polygon_all_outside_near(self):
+    def test_clip_polygon_all_outside_near(self) -> None:
         """Polygon fully behind near plane should be clipped away."""
         poly = np.array([[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [1.0, 1.0, 0.5], [0.0, 1.0, 0.5]])
         out = clip_polygon_to_z_planes(poly, near_plane_z=1.0, far_plane_z=None)
         self.assertEqual(out.shape, (0, 3))
 
-    def test_clip_polygon_near_plane_intersection(self):
+    def test_clip_polygon_near_plane_intersection(self) -> None:
         """Polygon partially behind near plane should be clipped with correct intersections."""
         # Two vertices behind near plane z=1.0 (z=0.5) and two in front (z=2.0)
         p0 = np.array([0.0, 0.0, 0.5])
@@ -260,7 +260,7 @@ class TestCoordTransforms(unittest.TestCase):
         inter_b = np.array([1.0, 1.0 / 3.0, 1.0])  # on edge p1->p2
 
         # Check that p2 and p3 are present, and intersections present (order-independent)
-        def contains_point(points, pt, tol=1e-6):
+        def contains_point(points: np.ndarray, pt: np.ndarray, tol: float = 1e-6) -> np.bool_:
             return np.any(np.all(np.isclose(points, pt, atol=tol), axis=1))
 
         self.assertTrue(contains_point(out, p2))
@@ -268,7 +268,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertTrue(contains_point(out, inter_a))
         self.assertTrue(contains_point(out, inter_b))
 
-    def test_clip_polygon_far_plane_intersection(self):
+    def test_clip_polygon_far_plane_intersection(self) -> None:
         """Polygon partially beyond far plane should be clipped with correct intersections."""
         # Two vertices beyond far plane z=1.0 (z=2.0) and two inside (z=0.5)
         p0 = np.array([0.0, 0.0, 2.0])
@@ -287,7 +287,7 @@ class TestCoordTransforms(unittest.TestCase):
         inter_a = np.array([0.0, 2.0 / 3.0, 1.0])
         inter_b = np.array([1.0, 2.0 / 3.0, 1.0])
 
-        def contains_point(points, pt, tol=1e-6):
+        def contains_point(points: np.ndarray, pt: np.ndarray, tol: float = 1e-6) -> np.bool_:
             return np.any(np.all(np.isclose(points, pt, atol=tol), axis=1))
 
         self.assertTrue(contains_point(out, p2))
@@ -295,7 +295,7 @@ class TestCoordTransforms(unittest.TestCase):
         self.assertTrue(contains_point(out, inter_a))
         self.assertTrue(contains_point(out, inter_b))
 
-    def test_clip_polygon_both_planes(self):
+    def test_clip_polygon_both_planes(self) -> None:
         """Clipping against both planes should keep only points within the slab."""
         # Polygon with z values spanning from -1 to 3
         poly = np.array(
@@ -313,7 +313,7 @@ class TestCoordTransforms(unittest.TestCase):
         # Should have at least 3 vertices to form a polygon
         self.assertGreaterEqual(out.shape[0], 3)
 
-    def test_clip_polygon_vertex_on_plane_no_duplicates(self):
+    def test_clip_polygon_vertex_on_plane_no_duplicates(self) -> None:
         """Vertices exactly on plane should be handled without duplicate consecutive points."""
         # One vertex exactly on near plane z=1.0, others in front
         poly = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.5], [1.0, 1.0, 1.5], [0.0, 1.0, 1.5]])

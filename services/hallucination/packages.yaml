@@ -4,19 +4,20 @@
 # the OCI image as a tar layer, eliminating the need for apt-get at container
 # startup.
 #
-# Anytime this file is changed, the lockfile needs to be regenerated:
+# Source URLs use snapshot.ubuntu.com for reproducible builds, matching the ubuntu:jammy base image. To update to
+# newer packages, change the snapshot timestamp in the source URLs below, then regenerate the lockfile:
 #
 #   dazel run @hallucination_packages//:lock
 #
 version: 1
 
 sources:
-  - channel: trixie main
-    url: https://deb.debian.org/debian
-  - channel: trixie-updates main
-    url: https://deb.debian.org/debian
-  - channel: trixie-security main
-    url: https://security.debian.org/debian-security
+  - channel: jammy main universe
+    url: https://snapshot.ubuntu.com/ubuntu/20260401T000000Z
+  - channel: jammy-updates main universe
+    url: https://snapshot.ubuntu.com/ubuntu/20260401T000000Z
+  - channel: jammy-security main universe
+    url: https://snapshot.ubuntu.com/ubuntu/20260401T000000Z
 
 archs:
   - amd64

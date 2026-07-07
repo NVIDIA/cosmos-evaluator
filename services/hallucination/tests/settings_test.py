@@ -22,7 +22,8 @@ from unittest import mock
 from pydantic import ValidationError
 
 from services.hallucination.settings import Settings, get_settings
-from services.settings_base import Environment, LogLevel
+from services.settings_base import LogLevel
+from utils.environment import Environment
 
 
 class TestSettings(unittest.TestCase):

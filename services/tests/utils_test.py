@@ -15,19 +15,20 @@
 
 """Unit tests for utils module."""
 
+import inspect
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
 from services import utils
-from services.framework.storage_providers.s3_url_utils import S3UrlComponents, is_presigned_url_s3, parse_s3_url
+from services.framework.storage_providers.utils.s3 import S3UrlComponents, is_presigned_url_s3, parse_s3_url
 
 
 class TestExtractClipId(unittest.TestCase):
     """Test cases for extract_clip_id function."""
 
-    def test_extract_clip_id_success(self):
+    def test_extract_clip_id_success(self) -> None:
         """Test successful clip ID extraction."""
         with tempfile.TemporaryDirectory() as temp_dir:
             test_dir = Path(temp_dir)
@@ -39,7 +40,7 @@ class TestExtractClipId(unittest.TestCase):
             clip_id = utils.extract_clip_id(test_dir)
             self.assertEqual(clip_id, "1408ad50-5d9c-463d-a6c9-9e042c7cbcb3_17280960000")
 
-    def test_extract_clip_id_nested_tar(self):
+    def test_extract_clip_id_nested_tar(self) -> None:
         """Test clip ID extraction from nested subdirectory."""
         with tempfile.TemporaryDirectory() as temp_dir:
             test_dir = Path(temp_dir)
@@ -55,7 +56,7 @@ class TestExtractClipId(unittest.TestCase):
             clip_id = utils.extract_clip_id(test_dir)
             self.assertEqual(clip_id, "test_clip_12345")
 
-    def test_extract_clip_id_multiple_tars(self):
+    def test_extract_clip_id_multiple_tars(self) -> None:
         """Test clip ID extraction when multiple tar files exist."""
         with tempfile.TemporaryDirectory() as temp_dir:
             test_dir = Path(temp_dir)
@@ -70,7 +71,7 @@ class TestExtractClipId(unittest.TestCase):
             # Should return the first one found (order may vary)
             self.assertIn(clip_id, ["first_clip_123", "second_clip_456"])
 
-    def test_extract_clip_id_no_tar_files(self):
+    def test_extract_clip_id_no_tar_files(self) -> None:
         """Test extract_clip_id when no tar files exist."""
         with tempfile.TemporaryDirectory() as temp_dir:
             test_dir = Path(temp_dir)
@@ -84,7 +85,7 @@ class TestExtractClipId(unittest.TestCase):
 
             self.assertIn("No .tar files found", str(context.exception))
 
-    def test_extract_clip_id_empty_directory(self):
+    def test_extract_clip_id_empty_directory(self) -> None:
         """Test extract_clip_id with empty directory."""
         with tempfile.TemporaryDirectory() as temp_dir:
             test_dir = Path(temp_dir)
@@ -373,7 +374,7 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_success(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_success(self, mock_runfiles_create: Mock, mock_path_exists: Mock) -> None:
         """Test successful contents retrieval from runfiles.
 
         Args:
@@ -387,7 +388,7 @@ class TestGetContentsFromRunfile(unittest.TestCase):
         mock_path_exists.return_value = True
 
         test_contents = "1.2.3"
-        test_repo_path = "services/obstacle_correspondence/file.txt"
+        test_repo_path = "services/objects/single_view/file.txt"
 
         with patch("builtins.open", mock_open(read_data=test_contents)) as mock_file:
             result = utils.get_contents_from_runfile(test_repo_path)
@@ -397,14 +398,16 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
             # Verify runfiles calls
             mock_runfiles_create.assert_called_once()
-            mock_runfiles.Rlocation.assert_called_once_with("_main/services/obstacle_correspondence/file.txt")
+            mock_runfiles.Rlocation.assert_called_once_with("_main/services/objects/single_view/file.txt")
 
             # Verify file was opened and read
             mock_file.assert_called_once_with("/actual/path/to/file.txt", "r")
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_with_whitespace(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_with_whitespace(
+        self, mock_runfiles_create: Mock, mock_path_exists: Mock
+    ) -> None:
         """Test contents retrieval strips whitespace correctly.
 
         Args:
@@ -427,7 +430,7 @@ class TestGetContentsFromRunfile(unittest.TestCase):
             self.assertEqual(result, expected_contents)
 
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_path_not_found(self, mock_runfiles_create):
+    def test_get_contents_from_runfile_path_not_found(self, mock_runfiles_create: Mock) -> None:
         """Test FileNotFoundError when runfiles path is not found.
 
         Args:
@@ -448,7 +451,7 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_empty_file(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_empty_file(self, mock_runfiles_create: Mock, mock_path_exists: Mock) -> None:
         """Test ValueError when file is empty.
 
         Args:
@@ -472,7 +475,9 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_whitespace_only_file(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_whitespace_only_file(
+        self, mock_runfiles_create: Mock, mock_path_exists: Mock
+    ) -> None:
         """Test ValueError when file contains only whitespace.
 
         Args:
@@ -496,7 +501,9 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_file_read_error(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_file_read_error(
+        self, mock_runfiles_create: Mock, mock_path_exists: Mock
+    ) -> None:
         """Test IOError when file cannot be read due to IO error.
 
         Args:
@@ -512,7 +519,7 @@ class TestGetContentsFromRunfile(unittest.TestCase):
         test_repo_path = "services/test/file.txt"
 
         # Mock file open to raise IOError
-        with patch("builtins.open", side_effect=IOError("Permission denied")):
+        with patch("builtins.open", side_effect=OSError("Permission denied")):
             with self.assertRaises(IOError) as context:
                 utils.get_contents_from_runfile(test_repo_path)
 
@@ -520,7 +527,7 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_os_error(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_os_error(self, mock_runfiles_create: Mock, mock_path_exists: Mock) -> None:
         """Test OSError when file access causes OSError.
 
         Args:
@@ -544,7 +551,9 @@ class TestGetContentsFromRunfile(unittest.TestCase):
 
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.runfiles.Create")
-    def test_get_contents_from_runfile_complex_contents(self, mock_runfiles_create, mock_path_exists):
+    def test_get_contents_from_runfile_complex_contents(
+        self, mock_runfiles_create: Mock, mock_path_exists: Mock
+    ) -> None:
         """Test with complex contents formats.
 
         Args:
@@ -567,20 +576,66 @@ class TestGetContentsFromRunfile(unittest.TestCase):
                 result = utils.get_contents_from_runfile(test_repo_path)
                 self.assertEqual(result, contents)
 
-    def test_get_contents_from_runfile_signature(self):
+    def test_get_contents_from_runfile_signature(self) -> None:
         """Test function signature and documentation."""
-        import inspect
-
         # Verify function exists and has correct signature
         sig = inspect.signature(utils.get_contents_from_runfile)
         params = list(sig.parameters.keys())
         self.assertEqual(params, ["repo_path"])
 
         # Verify it's properly documented
-        self.assertIsNotNone(utils.get_contents_from_runfile.__doc__)
-        self.assertIn(
-            "Read the contents of a file in the Bazel runfiles directory.", utils.get_contents_from_runfile.__doc__
+        docstring = utils.get_contents_from_runfile.__doc__
+        self.assertIsNotNone(docstring)
+        assert docstring is not None
+        self.assertIn("Read the contents of a file in the Bazel runfiles directory.", docstring)
+
+
+class TestAddUuidToFilename(unittest.TestCase):
+    """Test cases for add_uuid_to_filename helper."""
+
+    def test_simple_extension(self) -> None:
+        self.assertEqual(utils.add_uuid_to_filename("foo.json", "abc"), "foo.abc.json")
+
+    def test_mp4_extension(self) -> None:
+        self.assertEqual(utils.add_uuid_to_filename("video.mp4", "abc"), "video.abc.mp4")
+
+    def test_multi_dot_stem(self) -> None:
+        """Only the final extension is treated as the extension; stem dots are preserved."""
+        self.assertEqual(
+            utils.add_uuid_to_filename("clip.dynamic.objects.results.json", "abc"),
+            "clip.dynamic.objects.results.abc.json",
         )
+
+    def test_egomotion_video_filename(self) -> None:
+        self.assertEqual(
+            utils.add_uuid_to_filename("test_clip_12345.egomotion.mp4", "abc"),
+            "test_clip_12345.egomotion.abc.mp4",
+        )
+
+    def test_no_extension_appends_uuid(self) -> None:
+        """Files with no extension just get '.uid' appended."""
+        self.assertEqual(utils.add_uuid_to_filename("README", "abc"), "README.abc")
+
+    def test_long_hex_uuid(self) -> None:
+        """Real uuid4().hex is a 32-char hex string."""
+        long_uid = "0123456789abcdef0123456789abcdef"
+        self.assertEqual(
+            utils.add_uuid_to_filename("results.json", long_uid),
+            f"results.{long_uid}.json",
+        )
+
+    def test_filename_with_directory_part_is_treated_as_filename(self) -> None:
+        """The helper only knows about Path.stem/suffix; callers should pass bare filenames.
+
+        We document the behavior here for clarity rather than because callers should rely
+        on it: ``Path("foo/bar.json").stem`` is ``"bar"`` and ``Path("foo/bar.json").suffix``
+        is ``".json"``, so the directory part is dropped on the way through.
+        """
+        # The current contract is "pass a bare filename"; this test pins that
+        # behavior so a future change to add_uuid_to_filename doesn't silently
+        # change how it interacts with paths.
+        result = utils.add_uuid_to_filename("foo/bar.json", "abc")
+        self.assertEqual(result, "bar.abc.json")
 
 
 if __name__ == "__main__":

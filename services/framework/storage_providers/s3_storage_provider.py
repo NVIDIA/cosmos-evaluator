@@ -16,16 +16,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 import json
 import logging
 import mimetypes
 from pathlib import Path
 import ssl
 from types import TracebackType
-from typing import Any, AsyncIterator, NoReturn
+from typing import Any, NoReturn, Self
 from urllib.parse import urljoin
 
 import aioboto3
+import aiofiles
 import aiohttp
 from botocore.config import Config as BotoCoreConfig
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
@@ -41,19 +43,25 @@ from services.framework.storage_providers.exceptions import (
     StoragePermissionError,
     StorageQuotaExceededError,
 )
-from services.framework.storage_providers.s3_url_utils import parse_s3_url
-from services.framework.url_security import check_url_security
+from services.framework.storage_providers.utils.local import is_local_url, symlink_local_url
+from services.framework.storage_providers.utils.s3 import parse_s3_url
+from services.framework.url.security import check_url_security
 from services.settings_base import SettingsBase
 
 logger = logging.getLogger(__name__)
+
+# Failure modes that should degrade the parallel/probe download path to a single streaming GET rather than abort:
+# HTTP/network errors (aiohttp), socket-read timeouts, file I/O errors (open/seek/write/truncate; ssl.SSLError is an
+# OSError), and the S3StorageError we raise explicitly on a non-206 response or a short read. A genuine programming
+# error (AttributeError, etc.) is intentionally left to propagate.
+_RANGED_DOWNLOAD_FALLBACK_ERRORS = (aiohttp.ClientError, OSError, TimeoutError, S3StorageError)
 
 
 class S3StorageProvider:
     """Amazon S3 storage provider implementation.
 
-    Implements the StorageProvider protocol for Amazon S3 and S3-compatible storage services.
-    Supports async operations, multipart uploads, server-side encryption, and comprehensive
-    error handling.
+    Implements the StorageProvider protocol for Amazon S3 and S3-compatible storage services. Supports async operations,
+    multipart uploads, server-side encryption, and comprehensive error handling.
     """
 
     DEFAULT_PRESIGNED_URL_EXPIRATION = 43200  # 12 hours
@@ -71,10 +79,15 @@ class S3StorageProvider:
         self._client_lock = asyncio.Lock()
 
         # Setup boto3 configuration
-        self._boto_config = BotoCoreConfig(
-            retries={"max_attempts": config.max_attempts, "mode": config.retry_mode},
-            max_pool_connections=config.max_concurrency,
-        )
+        boto_config_kwargs: dict[str, Any] = {
+            "retries": {"max_attempts": config.max_attempts, "mode": config.retry_mode},
+            "max_pool_connections": config.max_concurrency,
+        }
+        # Only override the signature version when explicitly configured; otherwise leave
+        # botocore on its default (v4). v2 ('s3') is needed for clusters like PBSS.
+        if config.signature_version:
+            boto_config_kwargs["signature_version"] = config.signature_version
+        self._boto_config = BotoCoreConfig(**boto_config_kwargs)
 
     @classmethod
     def from_settings(cls, bucket_name: str) -> S3StorageProvider:
@@ -117,6 +130,18 @@ class S3StorageProvider:
             Key with prefix prepended
         """
         return f"{self.config.key_prefix}{key}"
+
+    def make_key_prefix(self, *parts: str | None) -> str:
+        """Joins parts as object-store key segments.
+
+        S3 keys are opaque strings with no notion of an absolute path; a leading ``/`` would create an empty top-level
+        path component that confuses tooling and breaks this codebase's URL round-trip in ``utils.s3.parse_s3_url``
+        (which calls ``lstrip("/")``). To keep keys clean we strip leading and trailing slashes from every part, drop
+        empty/None parts, join the rest with ``/``, and append a trailing ``/`` so callers can concatenate filenames.
+        """
+        cleaned = [p.strip("/") for p in parts if p]
+        cleaned = [p for p in cleaned if p]
+        return ("/".join(cleaned) + "/") if cleaned else ""
 
     def _handle_s3_error(self, error: Exception, operation: str, key: str) -> NoReturn:
         """Handles and converts S3 errors to storage exceptions.
@@ -168,11 +193,11 @@ class S3StorageProvider:
             raise StorageAuthenticationError("AWS credentials not found or invalid", key=key, operation=operation)
         elif isinstance(error, BotoCoreError):
             raise StorageConnectionError(
-                f"Connection error during {operation}: {str(error)}", key=key, operation=operation
+                f"Connection error during {operation}: {error!s}", key=key, operation=operation
             )
         else:
             raise S3StorageError(
-                f"Unexpected error during {operation}: {str(error)}",
+                f"Unexpected error during {operation}: {error!s}",
                 key=key,
                 operation=operation,
                 bucket=self.config.bucket_name,
@@ -292,7 +317,7 @@ class S3StorageProvider:
             # Upload the object
             await client.put_object(**upload_params)
 
-            logger.info(f"Successfully stored object: {full_key} ({len(data_bytes)} bytes)")
+            logger.info("Successfully stored object: %s (%s bytes)", full_key, len(data_bytes))
 
             # Return S3 URL
             if self.config.endpoint_url:
@@ -303,7 +328,7 @@ class S3StorageProvider:
             else:
                 return f"https://s3.{self.config.region_name}.amazonaws.com/{self.config.bucket_name}/{full_key}"
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "store", full_key)
 
     async def retrieve(self, key: str) -> Any:
@@ -347,7 +372,7 @@ class S3StorageProvider:
             # Default: return as bytes
             return data_bytes
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "retrieve", full_key)
 
     async def delete(self, key: str) -> bool:
@@ -368,10 +393,10 @@ class S3StorageProvider:
 
             await client.delete_object(Bucket=self.config.bucket_name, Key=full_key)
 
-            logger.info(f"Successfully deleted object: {full_key}")
+            logger.info("Successfully deleted object: %s", full_key)
             return True
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "delete", full_key)
 
     async def exists(self, key: str) -> bool:
@@ -393,9 +418,8 @@ class S3StorageProvider:
         except ClientError as e:
             if e.response["Error"]["Code"] in ("404", "NoSuchKey", "Not Found"):
                 return False
-            else:
-                self._handle_s3_error(e, "exists", full_key)
-        except Exception as e:
+            self._handle_s3_error(e, "exists", full_key)
+        except (NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "exists", full_key)
 
     async def list_keys(self, prefix: str = "") -> AsyncIterator[str]:
@@ -422,7 +446,7 @@ class S3StorageProvider:
                     for obj in page["Contents"]:
                         yield obj["Key"]
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "list_keys", full_prefix)
 
     async def get_metadata(self, key: str) -> dict[str, Any]:
@@ -461,7 +485,7 @@ class S3StorageProvider:
 
             return metadata
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "get_metadata", full_key)
 
     async def copy(self, source_key: str, destination_key: str, metadata: dict[str, Any] | None = None) -> str:
@@ -500,7 +524,7 @@ class S3StorageProvider:
 
             await client.copy_object(**copy_params)
 
-            logger.info(f"Successfully copied object from {full_source} to {full_dest}")
+            logger.info("Successfully copied object from %s to %s", full_source, full_dest)
 
             # Return destination URL
             if self.config.endpoint_url:
@@ -511,7 +535,7 @@ class S3StorageProvider:
             else:
                 return f"https://s3.{self.config.region_name}.amazonaws.com/{self.config.bucket_name}/{full_dest}"
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "copy", f"{full_source} -> {full_dest}")
 
     async def generate_presigned_url(self, key: str, operation: str = "get_object", expiration: int = 3600) -> str:
@@ -538,7 +562,7 @@ class S3StorageProvider:
 
             return url
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "generate_presigned_url", full_key)
 
     async def upload_file(
@@ -576,14 +600,19 @@ class S3StorageProvider:
             if content_disposition:
                 extra_args["ContentDisposition"] = content_disposition
 
-            with open(file_path, "rb") as f:
+            # aioboto3's upload_fileobj requires a sync file-like (it calls f.read() directly), so we cannot use
+            # aiofiles. Offload the blocking open() call to a thread so the event loop stays free.
+            f = await asyncio.to_thread(open, file_path, "rb")
+            try:
                 await client.upload_fileobj(f, self.config.bucket_name, full_key, ExtraArgs=extra_args or None)
+            finally:
+                await asyncio.to_thread(f.close)
 
             s3_url = f"s3://{self.config.bucket_name}/{full_key}"
-            logger.info(f"Successfully uploaded file to {s3_url}")
+            logger.info("Successfully uploaded file to %s", s3_url)
             return s3_url
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError, OSError) as e:
             self._handle_s3_error(e, "upload_file", full_key)
 
     async def store_file(
@@ -595,8 +624,8 @@ class S3StorageProvider:
     ) -> StorageUrls:
         """Uploads a file from disk to S3 and returns both raw and presigned URLs.
 
-        Combines upload_file() and generate_presigned_url() into a single operation
-        that satisfies the StorageProvider protocol.
+        Combines upload_file() and generate_presigned_url() into a single operation that satisfies the StorageProvider
+        protocol.
 
         Args:
             file_path: Local path to the file to upload
@@ -629,38 +658,61 @@ class S3StorageProvider:
             client = await self._get_client()
 
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with open(destination, "wb") as f:
+            # aioboto3's download_fileobj requires a sync file-like (it calls f.write() directly), so we cannot use
+            # aiofiles. Offload the blocking open() call to a thread so the event loop stays free.
+            f = await asyncio.to_thread(open, destination, "wb")
+            try:
                 await client.download_fileobj(self.config.bucket_name, full_key, f)
+            finally:
+                await asyncio.to_thread(f.close)
 
-            logger.info(f"Successfully downloaded {full_key} to {destination}")
+            logger.info("Successfully downloaded %s to %s", full_key, destination)
             return destination
 
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError, OSError) as e:
             self._handle_s3_error(e, "download_file", full_key)
 
     async def download_from_url(self, url: str, destination: Path) -> Path:
         """Downloads a file from a URL (presigned or raw) to a local path.
 
-        ``s3://`` URIs are converted to a presigned HTTPS URL before
-        downloading.  All other URLs (``https://``, ``http://``) are
-        downloaded directly via HTTP GET, making this compatible with
-        presigned URLs from any cloud provider.
+        ``s3://`` URIs are converted to a presigned HTTPS URL before downloading. ``https://`` URLs are downloaded
+        directly via HTTP GET, making this compatible with presigned URLs from any cloud provider.
 
-        Note: ``http://`` URLs are accepted for flexibility but
-        ``checks/utils/multistorage.py:is_remote_path`` intentionally
-        recognises only ``https://`` -- plain HTTP should not appear in
-        normal workflows.
+        Large objects are fetched with **concurrent HTTP Range requests** (``multipart_chunksize`` per part, up to
+        ``max_concurrency`` in flight) whenever the server advertises range support and the object is at least
+        ``multipart_threshold`` bytes. This avoids the single-stream throughput ceiling that previously let
+        sub-gigabyte ``rds_hq.zip`` inputs exceed the download deadline. If range support can't be confirmed (or the
+        ranged transfer errors out) the download transparently falls back to a single streaming GET.
+
+        Timeouts use an **inactivity (``sock_read``) budget rather than aiohttp's default 300s *total* cap**, so a
+        slow-but-progressing transfer of a large object is not killed mid-flight; only a stalled connection fails. Both
+        the read and connect budgets come from :class:`S3Config` (``download_sock_read_timeout`` /
+        ``download_sock_connect_timeout``).
+
+        Local URLs (``file://`` URIs and plain absolute / relative filesystem paths) bypass the network entirely and are
+        symlinked into ``destination`` via :func:`services.framework.storage_providers.utils.local.symlink_local_url`.
+        That lets a single S3-backed input provider mix cloud and local-disk URLs in the same request without flipping
+        the service's ``*_INPUT_STORAGE_TYPE`` setting.
+
+        Plain ``http://`` URLs are rejected: :func:`services.framework.url.security.check_url_security` raises
+        :class:`InsecureUrlError` for any unencrypted HTTP scheme. This aligns with
+        ``checks/utils/multistorage.py:is_remote_path``, which intentionally recognises only ``https://``.
 
         Args:
-            url: ``s3://bucket/key`` URI, or an HTTP(S) URL (e.g. presigned)
+            url: ``s3://bucket/key`` URI, an ``https://`` URL (e.g. presigned), a ``file://`` URI, or a plain filesystem
+                path
             destination: Local file path to write to
 
         Returns:
             Path to the downloaded file
 
         Raises:
+            InsecureUrlError: If ``url`` uses an unencrypted ``http://`` scheme
             S3StorageError: If download fails
         """
+        if is_local_url(url):
+            return symlink_local_url(url, destination)
+
         download_url = url
         s3_key = None
 
@@ -669,19 +721,36 @@ class S3StorageProvider:
             download_url = await self.generate_presigned_url_from_s3_url(url, expiration=1800)
             logger.info("Generated presigned URL for download")
 
-        logger.info(f"Downloading file to {destination}")
+        logger.info("Downloading file to %s", destination)
 
-        # Re-validate DNS right before fetching to mitigate TOCTOU / DNS-rebinding
-        check_url_security(download_url)
+        # Re-validate DNS right before fetching to mitigate TOCTOU / DNS-rebinding. Allowlisted hosts (e.g. an internal
+        # cluster like pbss.s8k.io) skip the private-IP check; TLS cert verification on the fetch remains the backstop.
+        check_url_security(download_url, trusted_hosts=self.config.trusted_internal_hosts)
+
+        # total=None disables aiohttp's default 300s wall-clock cap; sock_read bounds inactivity instead, so a large
+        # object that keeps making progress is not killed just for taking a while.
+        timeout = aiohttp.ClientTimeout(
+            total=None,
+            sock_connect=self.config.download_sock_connect_timeout,
+            sock_read=self.config.download_sock_read_timeout,
+        )
 
         try:
             ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-            async with aiohttp.ClientSession() as session, session.get(download_url, ssl=ssl_ctx) as response:
-                response.raise_for_status()
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                with open(destination, "wb") as file:
-                    async for chunk in response.content.iter_chunked(8192):
-                        file.write(chunk)
+                total_bytes = await self._probe_download_size(session, download_url, ssl_ctx)
+
+                if total_bytes is not None and total_bytes >= self.config.multipart_threshold:
+                    try:
+                        await self._download_ranged(session, download_url, destination, total_bytes, ssl_ctx)
+                    except _RANGED_DOWNLOAD_FALLBACK_ERRORS as ranged_error:
+                        # Any anomaly in the parallel path (a part not honoring Range, a write error, etc.) degrades to
+                        # a single stream, which truncates and rewrites destination from scratch.
+                        logger.warning("Ranged download failed (%s); falling back to single-stream GET", ranged_error)
+                        await self._download_stream(session, download_url, destination, ssl_ctx)
+                else:
+                    await self._download_stream(session, download_url, destination, ssl_ctx)
         except Exception as e:
             if destination.exists():
                 destination.unlink()
@@ -692,8 +761,116 @@ class S3StorageProvider:
                 details=str(e),
             ) from e
 
-        logger.info(f"Downloaded file successfully to {destination}")
+        logger.info("Downloaded file successfully to %s", destination)
         return destination
+
+    async def _probe_download_size(
+        self, session: aiohttp.ClientSession, url: str, ssl_ctx: ssl.SSLContext
+    ) -> int | None:
+        """Probes an object's size and range support with a single ``bytes=0-0`` GET.
+
+        Returns the total object size in bytes when the server honors the range request (HTTP 206 with a parseable
+        ``Content-Range`` total), or ``None`` when range support can't be confirmed — in which case the caller uses a
+        single streaming GET. Never raises: any probe failure simply downgrades to single-stream.
+        """
+        try:
+            # Don't follow redirects: a 3xx could send the fetch to a target check_url_security never saw. A
+            # redirect here simply isn't a 206, so the probe downgrades to the single-stream path (which rejects it).
+            async with session.get(url, headers={"Range": "bytes=0-0"}, ssl=ssl_ctx, allow_redirects=False) as response:
+                if response.status != 206:
+                    return None
+                content_range = response.headers.get("Content-Range")
+                if not content_range or "/" not in content_range:
+                    return None
+                total_str = content_range.rsplit("/", 1)[-1].strip()
+                return int(total_str) if total_str.isdigit() else None
+        except _RANGED_DOWNLOAD_FALLBACK_ERRORS as exc:
+            logger.debug("Size probe failed (%s); using single-stream download", exc)
+            return None
+
+    async def _download_ranged(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        destination: Path,
+        total_bytes: int,
+        ssl_ctx: ssl.SSLContext,
+    ) -> None:
+        """Downloads ``url`` to ``destination`` via concurrent HTTP Range requests.
+
+        The object is split into ``multipart_chunksize`` byte parts fetched with up to ``max_concurrency`` in flight.
+        The destination is preallocated to ``total_bytes`` and each part seeks to its own offset, so the concurrent
+        writers never overlap. Raises if any part fails to honor the range request, letting the caller fall back to a
+        single streaming GET.
+        """
+        chunk_size = self.config.multipart_chunksize
+        ranges: list[tuple[int, int]] = []
+        start = 0
+        while start < total_bytes:
+            end = min(start + chunk_size - 1, total_bytes - 1)
+            ranges.append((start, end))
+            start = end + 1
+
+        await asyncio.to_thread(self._preallocate_file, destination, total_bytes)
+        semaphore = asyncio.Semaphore(self.config.max_concurrency)
+
+        async def fetch_part(part_start: int, part_end: int) -> None:
+            # allow_redirects=False: a redirect would bypass the SSRF check; a 3xx then fails the 206 check below
+            # and falls back to the single-stream path, which rejects redirects outright.
+            async with (
+                semaphore,
+                session.get(
+                    url, headers={"Range": f"bytes={part_start}-{part_end}"}, ssl=ssl_ctx, allow_redirects=False
+                ) as response,
+            ):
+                if response.status != 206:
+                    raise S3StorageError(
+                        f"Range request not honored (status {response.status})",
+                        operation="download_from_url",
+                    )
+                file_handle = await asyncio.to_thread(open, destination, "r+b")
+                try:
+                    await asyncio.to_thread(file_handle.seek, part_start)
+                    bytes_written = 0
+                    async for data in response.content.iter_chunked(1 << 16):
+                        await asyncio.to_thread(file_handle.write, data)
+                        bytes_written += len(data)
+                    # A short read would silently leave the preallocated zero-fill in place, corrupting the file. Detect
+                    # the mismatch (still inside try, so finally closes the handle) and raise so the caller falls back.
+                    expected_size = part_end - part_start + 1
+                    if bytes_written != expected_size:
+                        raise S3StorageError(
+                            f"Range request returned fewer bytes than requested ({bytes_written}/{expected_size})",
+                            operation="download_from_url",
+                        )
+                finally:
+                    await asyncio.to_thread(file_handle.close)
+
+        await asyncio.gather(*(fetch_part(s, e) for s, e in ranges))
+
+    @staticmethod
+    def _preallocate_file(destination: Path, total_bytes: int) -> None:
+        """Creates (or truncates) ``destination`` to ``total_bytes`` so ranged writers can seek to their offsets."""
+        with open(destination, "wb") as file_handle:
+            file_handle.truncate(total_bytes)
+
+    async def _download_stream(
+        self, session: aiohttp.ClientSession, url: str, destination: Path, ssl_ctx: ssl.SSLContext
+    ) -> None:
+        """Downloads ``url`` to ``destination`` with a single streaming GET (the fallback / small-object path)."""
+        # SSRF hardening: aiohttp follows redirects by default, so a validated (or allowlisted) URL could
+        # 3xx-redirect to a private/internal target that check_url_security never saw. Block redirects and reject
+        # any 3xx explicitly (raise_for_status only covers 4xx/5xx) so the validated host is the one we fetch from.
+        async with session.get(url, ssl=ssl_ctx, allow_redirects=False) as response:
+            if 300 <= response.status < 400:
+                raise S3StorageError(
+                    f"Refusing to follow a download redirect (HTTP {response.status})",
+                    operation="download_from_url",
+                )
+            response.raise_for_status()
+            async with aiofiles.open(destination, "wb") as file:
+                async for chunk in response.content.iter_chunked(8192):
+                    await file.write(chunk)
 
     async def generate_presigned_url_from_s3_url(
         self,
@@ -703,9 +880,10 @@ class S3StorageProvider:
     ) -> str:
         """Generates a presigned URL from a raw S3 URL.
 
-        Parses the S3 URL to extract the absolute key and calls the boto3
-        client directly, bypassing ``_full_key`` so the configured
-        ``key_prefix`` is not applied a second time.
+        Parses the S3 URL to extract the bucket and key and calls the boto3 client directly. The bucket from the URL is
+        used (not ``self.config.bucket_name``), so this method works for arbitrary S3 URLs that may point at a different
+        bucket than the one this provider is configured for. ``_full_key`` is bypassed so the configured ``key_prefix``
+        is not applied a second time.
 
         Args:
             s3_url: Raw S3 URL (virtual-hosted, path-style, or s3://)
@@ -725,10 +903,10 @@ class S3StorageProvider:
             client = await self._get_client()
             return await client.generate_presigned_url(
                 operation,
-                Params={"Bucket": self.config.bucket_name, "Key": absolute_key},
+                Params={"Bucket": components.bucket_name, "Key": absolute_key},
                 ExpiresIn=expiration,
             )
-        except Exception as e:
+        except (ClientError, NoCredentialsError, BotoCoreError) as e:
             self._handle_s3_error(e, "generate_presigned_url_from_s3_url", absolute_key)
 
     async def close(self) -> None:
@@ -741,7 +919,7 @@ class S3StorageProvider:
             self._client_ctx = None
             self._session = None
 
-    async def __aenter__(self) -> S3StorageProvider:
+    async def __aenter__(self) -> Self:
         """Async context manager entry."""
         return self
 

@@ -17,9 +17,39 @@ load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
+    name = "auth_test",
+    srcs = ["auth_test.py"],
+    deps = [
+        "//services/framework:auth",
+        requirement("fastapi"),
+        requirement("httpx"),
+        requirement("pytest"),
+    ],
+)
+
+py_test(
+    name = "streaming_test",
+    srcs = ["streaming_test.py"],
+    deps = [
+        "//services/framework:streaming",
+        requirement("pytest"),
+        requirement("pytest-asyncio"),
+    ],
+)
+
+py_test(
+    name = "concurrency_test",
+    srcs = ["concurrency_test.py"],
+    deps = [
+        "//services/framework:concurrency",
+        requirement("pytest"),
+        requirement("pytest-asyncio"),
+    ],
+)
+
+py_test(
     name = "service_base_test",
     srcs = ["service_base_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services/framework:service_base",
         requirement("pytest"),

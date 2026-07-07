@@ -19,7 +19,6 @@ load("@rules_python//python:py_test.bzl", "py_test")
 py_test(
     name = "json_request_handler_test",
     srcs = ["json_request_handler_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services/framework/protocols:request_handler",
         "//services/framework/request_handlers:json_request_handler",

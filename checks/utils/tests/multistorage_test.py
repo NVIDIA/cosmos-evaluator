@@ -23,15 +23,6 @@ from unittest.mock import MagicMock, mock_open, patch
 from checks.utils.multistorage import download_if_remote, is_remote_path, setup_msc_config, validate_uri
 
 
-class _FakeTempFile:
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
 class TestMultiStorage(unittest.TestCase):
     @patch("checks.utils.multistorage.logger.warning")
     def test_setup_msc_config_skips_when_missing(self, mock_warning: MagicMock) -> None:
@@ -52,15 +43,14 @@ class TestMultiStorage(unittest.TestCase):
         config = json.dumps(payload)
         mock_mkstemp.return_value = (123, "/tmp/msc_config_test.json")
 
-        with patch("builtins.open", mock_open()) as mocked_open:
-            with patch.dict(os.environ, {}, clear=True):
-                setup_msc_config(config)
+        with patch("builtins.open", mock_open()) as mocked_open, patch.dict(os.environ, {}, clear=True):
+            setup_msc_config(config)
 
-                mock_mkstemp.assert_called_once()
-                mock_close.assert_called_once_with(123)
-                mocked_open.assert_called_once_with("/tmp/msc_config_test.json", "w")
-                mock_json_dump.assert_called_once()
-                self.assertEqual(os.environ["MSC_CONFIG"], "/tmp/msc_config_test.json")
+            mock_mkstemp.assert_called_once()
+            mock_close.assert_called_once_with(123)
+            mocked_open.assert_called_once_with("/tmp/msc_config_test.json", "w")
+            mock_json_dump.assert_called_once()
+            self.assertEqual(os.environ["MSC_CONFIG"], "/tmp/msc_config_test.json")
 
     def test_is_remote_path(self) -> None:
         self.assertTrue(is_remote_path("s3://bucket/key"))
@@ -74,15 +64,16 @@ class TestMultiStorage(unittest.TestCase):
         self.assertEqual(download_if_remote(path), path)
         mock_msc_open.assert_not_called()
 
-    @patch("checks.utils.multistorage.tempfile.NamedTemporaryFile")
+    @patch("checks.utils.multistorage.os.close")
+    @patch("checks.utils.multistorage.tempfile.mkstemp")
     @patch("checks.utils.multistorage.msc.open")
     def test_download_if_remote_remote_path(
         self,
         mock_msc_open: MagicMock,
-        mock_named_tempfile: MagicMock,
+        mock_mkstemp: MagicMock,
+        mock_close: MagicMock,
     ) -> None:
-        fake_temp = _FakeTempFile("/tmp/fake_download.mp4")
-        mock_named_tempfile.return_value = fake_temp
+        mock_mkstemp.return_value = (123, "/tmp/fake_download.mp4")
 
         src = MagicMock()
         src.read.side_effect = [b"video-bytes", b""]
@@ -92,9 +83,38 @@ class TestMultiStorage(unittest.TestCase):
             output = download_if_remote("s3://bucket/sample.mp4")
 
         self.assertEqual(output, "/tmp/fake_download.mp4")
-        self.assertTrue(fake_temp.closed)
-        mock_named_tempfile.assert_called_once_with(delete=False, suffix=".mp4")
+        mock_mkstemp.assert_called_once_with(suffix=".mp4")
+        mock_close.assert_called_once_with(123)
         mock_msc_open.assert_called_once_with("s3://bucket/sample.mp4", "rb")
+        mocked_open.assert_called_once_with("/tmp/fake_download.mp4", "wb")
+
+    @patch("checks.utils.multistorage.os.remove")
+    @patch("checks.utils.multistorage.os.close")
+    @patch("checks.utils.multistorage.tempfile.mkstemp")
+    @patch("checks.utils.multistorage.msc.open")
+    def test_download_if_remote_cleans_up_temp_file_on_error(
+        self,
+        mock_msc_open: MagicMock,
+        mock_mkstemp: MagicMock,
+        mock_close: MagicMock,
+        mock_remove: MagicMock,
+    ) -> None:
+        mock_mkstemp.return_value = (123, "/tmp/fake_download.mp4")
+
+        src = MagicMock()
+        src.read.side_effect = RuntimeError("read failed")
+        mock_msc_open.return_value.__enter__.return_value = src
+
+        with (
+            patch("builtins.open", mock_open()) as mocked_open,
+            patch("checks.utils.multistorage.os.path.exists", return_value=True),
+            self.assertRaises(RuntimeError),
+        ):
+            download_if_remote("s3://bucket/sample.mp4")
+
+        mock_mkstemp.assert_called_once_with(suffix=".mp4")
+        mock_close.assert_called_once_with(123)
+        mock_remove.assert_called_once_with("/tmp/fake_download.mp4")
         mocked_open.assert_called_once_with("/tmp/fake_download.mp4", "wb")
 
     @patch("checks.utils.multistorage.msc.is_empty")

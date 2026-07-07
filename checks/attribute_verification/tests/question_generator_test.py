@@ -18,9 +18,9 @@
 One test per code branch for 100% coverage without redundant tests.
 """
 
+from collections.abc import AsyncGenerator
 import json
 import logging
-from typing import AsyncGenerator, Optional
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,7 +29,7 @@ import openai
 from checks.attribute_verification.question_generator import LLMQuestionGenerator
 
 
-def _make_mock_completion(content: Optional[str]) -> MagicMock:
+def _make_mock_completion(content: str | None) -> MagicMock:
     """Build a mock chat completion with the given message content."""
     completion = MagicMock()
     completion.choices = [MagicMock()]
@@ -81,7 +81,10 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
 
     def test_parse_llm_response_returns_question_dict(self) -> None:
         """_parse_llm_response extracts and normalizes a question from JSON text."""
-        raw = '{"variable": "color", "value": "red", "question": "What color?", "options": {"A": "red", "B": "blue"}, "correct_answer": "A"}'
+        raw = (
+            '{"variable": "color", "value": "red", "question": "What color?", '
+            '"options": {"A": "red", "B": "blue"}, "correct_answer": "A"}'
+        )
         result = self.generator._parse_llm_response(raw)
         self.assertEqual(result["variable"], "color")
         self.assertEqual(result["value"], "red")
@@ -140,27 +143,29 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
 
     def test_init_uses_placeholder_key_when_env_unset(self) -> None:
         """__init__: BUILD_NVIDIA_API_KEY not set → AsyncOpenAI called with api_key='not-used'."""
-        with patch("checks.attribute_verification.question_generator.AsyncOpenAI") as mock_openai:
-            with patch(
+        with (
+            patch("checks.attribute_verification.question_generator.AsyncOpenAI") as mock_openai,
+            patch(
                 "checks.attribute_verification.question_generator.os.environ.get",
                 return_value=None,
-            ):
-                LLMQuestionGenerator(
-                    system_prompt="",
-                    retry=1,
-                    temperature=0.0,
-                    top_p=0.95,
-                    frequency_penalty=0.0,
-                    presence_penalty=0.0,
-                    max_tokens=2048,
-                    stream=False,
-                    endpoint="http://test",
-                    model="m",
-                    logger=self.logger,
-                )
-                mock_openai.assert_called_once()
-                call_kw = mock_openai.call_args[1]
-                self.assertEqual(call_kw["api_key"], "not-used")
+            ),
+        ):
+            LLMQuestionGenerator(
+                system_prompt="",
+                retry=1,
+                temperature=0.0,
+                top_p=0.95,
+                frequency_penalty=0.0,
+                presence_penalty=0.0,
+                max_tokens=2048,
+                stream=False,
+                endpoint="http://test",
+                model="m",
+                logger=self.logger,
+            )
+            mock_openai.assert_called_once()
+            call_kw = mock_openai.call_args[1]
+            self.assertEqual(call_kw["api_key"], "not-used")
 
     def test_parse_llm_response_after_think_block(self) -> None:
         """_parse_llm_response: result contains </think> → base_text is text after </think>."""
@@ -214,11 +219,15 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         self.assertIn("required fields", str(ctx.exception))
 
     async def test_generate_question_raises_when_content_none(self) -> None:
-        """generate_question: completion.choices[0].message.content is None → Exception."""
+        """generate_question: None content is retryable (structured → manual-parse fallback), so when every
+
+        attempt returns None the call exhausts retries and raises the max-retries error rather than failing
+        immediately on the first None.
+        """
         self.generator.client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(None))
-        with self.assertRaises(Exception) as ctx:
+        with self.assertRaises(RuntimeError) as ctx:
             await self.generator.generate_question("x", "y", ["y", "z"])
-        self.assertIn("No content returned", str(ctx.exception))
+        self.assertIn("Max retries reached", str(ctx.exception))
 
     async def test_generate_question_fallback_when_structured_output_fails(self) -> None:
         """generate_question: first create raises BadRequestError → fallback to manual parse (non-streaming)."""
@@ -259,7 +268,7 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         chunk2.choices = [MagicMock()]
         chunk2.choices[0].delta.content = raw[15:]
 
-        async def _aiter_chunks() -> AsyncGenerator[MagicMock, None]:
+        async def _aiter_chunks() -> AsyncGenerator[MagicMock]:
             yield chunk1
             yield chunk2
 

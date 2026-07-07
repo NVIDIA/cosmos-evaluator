@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Module extension for http_archive with dynamic netrc path support.
+"""
+Module extension for http_archive with dynamic netrc path support.
 
-Uses a custom repository rule to resolve ~ at fetch time (not module resolution time),
-making the extension reproducible and excluding it from MODULE.bazel.lock.
+Wraps Bazel's stock `http_archive` repository rule with one extra capability: the `netrc` attribute is resolved at fetch
+time, expanding `~` to `$HOME` (needed for archives whose download URL requires netrc-based auth from a credentials file
+under the user's home directory). Resolution at fetch time — rather than at module-resolution time — keeps the extension
+reproducible and excludes it from `MODULE.bazel.lock`.
 """
 
 load("@bazel_tools//tools/build_defs/repo:utils.bzl", "read_netrc", "use_netrc")
@@ -69,7 +72,6 @@ _http_archive_with_netrc = repository_rule(
 )
 
 def _http_archive_impl(module_ctx):
-    """Implementation of the http_archive module extension."""
     for mod in module_ctx.modules:
         for archive in mod.tags.archive:
             # Pass through config - netrc resolution happens in repository rule
@@ -95,7 +97,12 @@ _archive_tag = tag_class(
         "name": attr.string(mandatory = True),
         "add_prefix": attr.string(default = ""),
         "auth_patterns": attr.string_dict(default = {}),
-        "build_file": attr.string(default = ""),
+        # Must be `attr.label` (not `attr.string`) so bzlmod resolves the label against the *tag-authoring* module's
+        # repo mapping at tag-parse time. Otherwise, a relative label like `//third_party:BUILD.foo` written in a
+        # consumer module would be re-resolved against the extension-defining module's mapping (i.e. `cosmos_eval`) when
+        # `_http_archive_with_netrc` materializes — and silently point at the wrong file. With `attr.label`, the rule
+        # receives a fully-qualified Label object.
+        "build_file": attr.label(allow_single_file = True),
         "integrity": attr.string(default = ""),
         "netrc": attr.string(default = "", doc = "Path to netrc file. Supports ~/ for home directory."),
         "strip_prefix": attr.string(default = ""),

@@ -30,6 +30,20 @@ from checks.attribute_verification.processor import (
     AttributeVerificationSummary,
 )
 from checks.attribute_verification.run import load_config, main, parse_args, save_results_to_file, validate_args
+from utils import bazel
+
+# Resolve runfiles paths for the bundled sample video and test/config data. The checker lives in the
+# cosmos_eval module, so its data files are placed under the cosmos_eval repo prefix in runfiles; cwd-relative
+# paths do not resolve from an external module, hence the explicit external_repo/source_repo lookups.
+_SAMPLE_VIDEO = (
+    bazel.get_runfiles_path("checks/sample_data/augmented.mp4", external_repo="cosmos_eval", source_repo="") or ""
+)
+_TEST_DATA_CONFIG = bazel.get_runfiles_path(
+    "checks/attribute_verification/tests/data/config.yaml", external_repo="cosmos_eval", source_repo=""
+)
+_TEST_DATA_DIR = str(Path(_TEST_DATA_CONFIG).parent) if _TEST_DATA_CONFIG else ""
+_DEFAULT_CONFIG = bazel.get_runfiles_path("checks/cosmos_evaluator.yaml", external_repo="cosmos_eval", source_repo="")
+_DEFAULT_CONFIG_DIR = str(Path(_DEFAULT_CONFIG).parent) if _DEFAULT_CONFIG else ""
 
 
 class TestValidateArgs(unittest.TestCase):
@@ -47,7 +61,7 @@ class TestValidateArgs(unittest.TestCase):
     def test_validate_args_valid_local_paths(self) -> None:
         """Test validation with valid local paths."""
         args = argparse.Namespace(
-            augmented_video_path="./checks/sample_data/augmented.mp4",
+            augmented_video_path=_SAMPLE_VIDEO,
         )
         self.assertTrue(validate_args(args))
 
@@ -64,7 +78,7 @@ class TestLoadConfig(unittest.TestCase):
 
     def test_load_config_success(self) -> None:
         """Test successful config loading."""
-        config = load_config("config", "./checks/attribute_verification/tests/data")
+        config = load_config("config", _TEST_DATA_DIR)
         self.assertIsNotNone(config)
         assert config is not None
         self.assertIn("metropolis.attribute_verification", config)
@@ -75,14 +89,13 @@ class TestLoadConfig(unittest.TestCase):
 
     def test_load_config_default_location(self) -> None:
         """Test loading config from default location."""
-        config = load_config("config")
+        config = load_config("cosmos_evaluator", _DEFAULT_CONFIG_DIR)
         self.assertIsNotNone(config)
 
     def test_load_config_nonexistent_file(self) -> None:
         """Test loading nonexistent config file."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with self.assertRaises(FileNotFoundError):
-                load_config("nonexistent", tmpdir)
+        with tempfile.TemporaryDirectory() as tmpdir, self.assertRaises(FileNotFoundError):
+            load_config("nonexistent", tmpdir)
 
     def test_load_config_invalid_yaml(self) -> None:
         """Test loading invalid YAML file."""
@@ -187,7 +200,7 @@ class TestParseArgs(unittest.TestCase):
             ],
         ):
             args = parse_args()
-            self.assertEqual(args.config, "config")
+            self.assertEqual(args.config, "cosmos_evaluator")
             self.assertIsNone(args.config_dir)
             self.assertEqual(args.verbose, "INFO")
             self.assertEqual(args.output_dir, "outputs")
@@ -200,47 +213,47 @@ class TestMain(unittest.TestCase):
     def test_main_success(self) -> None:
         """Test successful execution of main."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
-                "sys.argv",
-                [
-                    "run.py",
-                    "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
-                    "--output-dir",
-                    tmpdir,
-                    "--config-dir",
-                    "./checks/attribute_verification/tests/data",
-                    "--config",
-                    "config",
-                ],
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "run.py",
+                        "--augmented-video-path",
+                        _SAMPLE_VIDEO,
+                        "--output-dir",
+                        tmpdir,
+                        "--config-dir",
+                        _TEST_DATA_DIR,
+                        "--config",
+                        "config",
+                    ],
+                ),
+                patch(
+                    "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
+                    return_value={"metropolis.attribute_verification": {}},
+                ),
+                patch(
+                    "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
+                    return_value=AttributeVerificationResult(
+                        clip_id="test_clip_id",
+                        passed=True,
+                        summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
+                        checks=[
+                            AttributeVerificationCheck(
+                                variable="test_variable",
+                                value="test_value",
+                                question="test_question",
+                                options={"test_option": "test_option"},
+                                expected_answer="test_answer",
+                                vlm_answer="test_answer",
+                                passed=True,
+                                error=None,
+                            )
+                        ],
+                    ),
+                ),
             ):
-                with (
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
-                        return_value={"metropolis.attribute_verification": {}},
-                    ),
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
-                        return_value=AttributeVerificationResult(
-                            clip_id="test_clip_id",
-                            passed=True,
-                            summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
-                            checks=[
-                                AttributeVerificationCheck(
-                                    variable="test_variable",
-                                    value="test_value",
-                                    question="test_question",
-                                    options={"test_option": "test_option"},
-                                    expected_answer="test_answer",
-                                    vlm_answer="test_answer",
-                                    passed=True,
-                                    error=None,
-                                )
-                            ],
-                        ),
-                    ),
-                ):
-                    main()
+                main()
 
             output_dir = Path(tmpdir)
             output_files = list(output_dir.glob("*.json"))
@@ -250,110 +263,111 @@ class TestMain(unittest.TestCase):
         """Test main with explicit sample ID."""
         with tempfile.TemporaryDirectory() as tmpdir:
             clip_id = "test_clip_id"
-            with patch(
-                "sys.argv",
-                [
-                    "run.py",
-                    "--clip-id",
-                    clip_id,
-                    "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
-                    "--output-dir",
-                    tmpdir,
-                    "--config-dir",
-                    "./checks/attribute_verification/tests/data",
-                    "--config",
-                    "config",
-                ],
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "run.py",
+                        "--clip-id",
+                        clip_id,
+                        "--augmented-video-path",
+                        _SAMPLE_VIDEO,
+                        "--output-dir",
+                        tmpdir,
+                        "--config-dir",
+                        _TEST_DATA_DIR,
+                        "--config",
+                        "config",
+                    ],
+                ),
+                patch(
+                    "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
+                    return_value={"metropolis.attribute_verification": {}},
+                ),
+                patch(
+                    "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
+                    return_value=AttributeVerificationResult(
+                        clip_id="test_clip_id",
+                        passed=True,
+                        summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
+                        checks=[
+                            AttributeVerificationCheck(
+                                variable="test_variable",
+                                value="test_value",
+                                question="test_question",
+                                options={"test_option": "test_option"},
+                                expected_answer="test_answer",
+                                vlm_answer="test_answer",
+                                passed=True,
+                                error=None,
+                            )
+                        ],
+                    ),
+                ),
             ):
-                with (
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
-                        return_value={"metropolis.attribute_verification": {}},
-                    ),
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
-                        return_value=AttributeVerificationResult(
-                            clip_id="test_clip_id",
-                            passed=True,
-                            summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
-                            checks=[
-                                AttributeVerificationCheck(
-                                    variable="test_variable",
-                                    value="test_value",
-                                    question="test_question",
-                                    options={"test_option": "test_option"},
-                                    expected_answer="test_answer",
-                                    vlm_answer="test_answer",
-                                    passed=True,
-                                    error=None,
-                                )
-                            ],
-                        ),
-                    ),
-                ):
-                    main()
+                main()
 
             output_file = Path(tmpdir) / f"{clip_id}.attribute_verification.results.json"
             self.assertTrue(output_file.exists())
 
     def test_main_missing_env_file(self) -> None:
         """Test main with missing .env file (should warn but continue)."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
                     "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
+                    _SAMPLE_VIDEO,
                     "--output-dir",
                     tmpdir,
                     "--config-dir",
-                    "./checks/attribute_verification/tests/data",
+                    _TEST_DATA_DIR,
                     "--config",
                     "config",
                     "--env-file",
                     "/nonexistent/.env",
                 ],
-            ):
-                # Should not raise exception
-                with (
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
-                        return_value={"metropolis.attribute_verification": {}},
-                    ),
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
-                        return_value=AttributeVerificationResult(
-                            clip_id="test_clip_id",
+            ),
+            patch(
+                "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
+                return_value={"metropolis.attribute_verification": {}},
+            ),
+            patch(
+                "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
+                return_value=AttributeVerificationResult(
+                    clip_id="test_clip_id",
+                    passed=True,
+                    summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
+                    checks=[
+                        AttributeVerificationCheck(
+                            variable="test_variable",
+                            value="test_value",
+                            question="test_question",
+                            options={"test_option": "test_option"},
+                            expected_answer="test_answer",
+                            vlm_answer="test_answer",
                             passed=True,
-                            summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
-                            checks=[
-                                AttributeVerificationCheck(
-                                    variable="test_variable",
-                                    value="test_value",
-                                    question="test_question",
-                                    options={"test_option": "test_option"},
-                                    expected_answer="test_answer",
-                                    vlm_answer="test_answer",
-                                    passed=True,
-                                    error=None,
-                                )
-                            ],
-                        ),
-                    ),
-                ):
-                    main()
+                            error=None,
+                        )
+                    ],
+                ),
+            ),
+        ):
+            # Should not raise exception
+            main()
 
     def test_main_missing_config_file(self) -> None:
         """Test main with missing config file (should warn but continue with empty config)."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
                     "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
+                    _SAMPLE_VIDEO,
                     "--output-dir",
                     tmpdir,
                     "--config-dir",
@@ -361,35 +375,34 @@ class TestMain(unittest.TestCase):
                     "--config",
                     "nonexistent",
                 ],
-            ):
-                # Should not raise exception, uses empty config
-                with (
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
-                        return_value={"metropolis.attribute_verification": {}},
-                    ),
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
-                        return_value=AttributeVerificationResult(
-                            clip_id="test_clip_id",
+            ),
+            patch(
+                "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
+                return_value={"metropolis.attribute_verification": {}},
+            ),
+            patch(
+                "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
+                return_value=AttributeVerificationResult(
+                    clip_id="test_clip_id",
+                    passed=True,
+                    summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
+                    checks=[
+                        AttributeVerificationCheck(
+                            variable="test_variable",
+                            value="test_value",
+                            question="test_question",
+                            options={"test_option": "test_option"},
+                            expected_answer="test_answer",
+                            vlm_answer="test_answer",
                             passed=True,
-                            summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
-                            checks=[
-                                AttributeVerificationCheck(
-                                    variable="test_variable",
-                                    value="test_value",
-                                    question="test_question",
-                                    options={"test_option": "test_option"},
-                                    expected_answer="test_answer",
-                                    vlm_answer="test_answer",
-                                    passed=True,
-                                    error=None,
-                                )
-                            ],
-                        ),
-                    ),
-                ):
-                    main()
+                            error=None,
+                        )
+                    ],
+                ),
+            ),
+        ):
+            # Should not raise exception, uses empty config
+            main()
 
     def test_main_invalid_yaml_config(self) -> None:
         """Test main with invalid YAML config file."""
@@ -404,7 +417,7 @@ class TestMain(unittest.TestCase):
                 [
                     "run.py",
                     "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
+                    _SAMPLE_VIDEO,
                     "--output-dir",
                     tmpdir,
                     "--config-dir",
@@ -426,71 +439,73 @@ class TestMain(unittest.TestCase):
         # Mock get_default_config to avoid config file loading issues
         mock_processor_class.get_default_config.return_value = {"metropolis.attribute_verification": {}}
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
                     "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
+                    _SAMPLE_VIDEO,
                     "--output-dir",
                     tmpdir,
                     "--config-dir",
-                    "./checks/attribute_verification/tests/data",
+                    _TEST_DATA_DIR,
                     "--config",
                     "config",
                 ],
-            ):
-                with self.assertRaises(SystemExit) as cm:
-                    main()
-                self.assertEqual(cm.exception.code, 1)
+            ),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 1)
 
     def test_main_with_verbose_debug(self) -> None:
         """Test main with DEBUG verbose level."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
-                "sys.argv",
-                [
-                    "run.py",
-                    "--augmented-video-path",
-                    "./checks/sample_data/augmented.mp4",
-                    "--output-dir",
-                    tmpdir,
-                    "--config-dir",
-                    "./checks/attribute_verification/tests/data",
-                    "--config",
-                    "config",
-                    "--verbose",
-                    "DEBUG",
-                ],
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "run.py",
+                        "--augmented-video-path",
+                        _SAMPLE_VIDEO,
+                        "--output-dir",
+                        tmpdir,
+                        "--config-dir",
+                        _TEST_DATA_DIR,
+                        "--config",
+                        "config",
+                        "--verbose",
+                        "DEBUG",
+                    ],
+                ),
+                patch(
+                    "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
+                    return_value={"metropolis.attribute_verification": {}},
+                ),
+                patch(
+                    "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
+                    return_value=AttributeVerificationResult(
+                        clip_id="test_clip_id",
+                        passed=True,
+                        summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
+                        checks=[
+                            AttributeVerificationCheck(
+                                variable="test_variable",
+                                value="test_value",
+                                question="test_question",
+                                options={"test_option": "test_option"},
+                                expected_answer="test_answer",
+                                vlm_answer="test_answer",
+                                passed=True,
+                                error=None,
+                            )
+                        ],
+                    ),
+                ),
             ):
-                with (
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.get_default_config",
-                        return_value={"metropolis.attribute_verification": {}},
-                    ),
-                    patch(
-                        "checks.attribute_verification.processor.AttributeVerificationProcessor.process",
-                        return_value=AttributeVerificationResult(
-                            clip_id="test_clip_id",
-                            passed=True,
-                            summary=AttributeVerificationSummary(total_checks=1, passed_checks=1, failed_checks=0),
-                            checks=[
-                                AttributeVerificationCheck(
-                                    variable="test_variable",
-                                    value="test_value",
-                                    question="test_question",
-                                    options={"test_option": "test_option"},
-                                    expected_answer="test_answer",
-                                    vlm_answer="test_answer",
-                                    passed=True,
-                                    error=None,
-                                )
-                            ],
-                        ),
-                    ),
-                ):
-                    main()
+                main()
 
             # Should complete successfully
             output_files = list(Path(tmpdir).glob("*.json"))
@@ -498,27 +513,29 @@ class TestMain(unittest.TestCase):
 
     def test_main_config_none_handling(self) -> None:
         """Test main when config loading returns None."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("checks.attribute_verification.run.load_config") as mock_load:
-                mock_load.return_value = None
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("checks.attribute_verification.run.load_config") as mock_load,
+        ):
+            mock_load.return_value = None
 
-                with patch(
-                    "sys.argv",
-                    [
-                        "run.py",
-                        "--augmented-video-path",
-                        "./checks/sample_data/augmented.mp4",
-                        "--output-dir",
-                        tmpdir,
-                        "--config-dir",
-                        "./checks/attribute_verification/tests/data",
-                        "--config",
-                        "config",
-                    ],
-                ):
-                    with self.assertRaises(SystemExit) as cm:
-                        main()
-                    self.assertEqual(cm.exception.code, 1)
+            with patch(
+                "sys.argv",
+                [
+                    "run.py",
+                    "--augmented-video-path",
+                    _SAMPLE_VIDEO,
+                    "--output-dir",
+                    tmpdir,
+                    "--config-dir",
+                    _TEST_DATA_DIR,
+                    "--config",
+                    "config",
+                ],
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+                self.assertEqual(cm.exception.code, 1)
 
 
 if __name__ == "__main__":

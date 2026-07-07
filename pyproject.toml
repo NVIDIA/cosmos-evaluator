@@ -19,9 +19,19 @@ line-length = 120
 target-version = "py313"
 
 [tool.ruff.lint]
-extend-select = ["I"]
+explicit-preview-rules = true
+extend-select = [
+    "I", # isort
+    "E501", # https://docs.astral.sh/ruff/rules/line-too-long/#line-too-long-e501
+    "PLC0415", # https://docs.astral.sh/ruff/rules/import-outside-top-level/#import-outside-top-level-plc0415
+    "G001", # https://docs.astral.sh/ruff/rules/logging-string-format/#logging-string-format-g001
+    "G002", # https://docs.astral.sh/ruff/rules/logging-percent-format/#logging-percent-format-g002
+    "G003", # https://docs.astral.sh/ruff/rules/logging-string-concat/#logging-string-concat-g003
+    "G004", # https://docs.astral.sh/ruff/rules/logging-f-string/#logging-f-string-g004
+]
+preview = true
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["build", "checks", "services", "utils"]
+known-first-party = ["checks", "database", "docs", "services", "tools", "utils"]
 known-third-party = ["third_party"]

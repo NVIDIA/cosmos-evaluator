@@ -40,7 +40,6 @@ py_library(
         "//checks/attribute_verification:common",
         requirement("openai"),
         requirement("multi-storage-client"),
-        requirement("opencv-python-headless"),
     ],
 )
 
@@ -48,14 +47,12 @@ py_library(
     name = "processor",
     srcs = ["processor.py"],
     data = ["//checks:config"],
-    visibility = [
-        "//checks/attribute_verification/tests:__pkg__",
-        "//services/attribute_verification:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         "//checks/attribute_verification:question_generator",
         "//checks/attribute_verification:vlm_verifier",
         "//checks/utils:config_manager",
+        "//utils:bazel",
         requirement("fastapi"),
     ],
 )
@@ -72,6 +69,7 @@ py_binary(
         ":processor",
         "//checks/utils:config_manager",
         "//checks/utils:multistorage",
+        "//utils:bazel",
         requirement("python-dotenv"),
         requirement("pyyaml"),
     ],

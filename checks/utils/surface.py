@@ -22,9 +22,10 @@ the surface polygon into an image given a camera pose and model.
 """
 
 from contextlib import suppress
-from typing import Tuple
 
 import numpy as np
+from shapely.geometry import MultiPolygon as _ShMultiPolygon
+from shapely.geometry import Polygon as _ShPolygon
 from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
 
 from checks.utils.rasterization import clip_and_project_polygon, rasterize_polygon_with_depth
@@ -39,6 +40,19 @@ class Surface(RDSGeometry):
     that form the boundary of the surface polygon. The polygon is projected to
     image space and filled to create a binary mask and depth mask.
     """
+
+    # Default tracker gate. NOTE: for Surface this is a unitless ``1 - IoU``
+    # threshold rather than a metric distance. Pairs whose XY-projected IoU
+    # falls below ``1 - MATCH_GATE_METERS`` (i.e. cost above the gate) are
+    # rejected. The constant is named ``MATCH_GATE_METERS`` for cross-class
+    # consistency with the tracker; ``1 - IoU`` happens to share a [0, ∞)
+    # range with metric distances and is interchangeable with the gate
+    # plumbing in ``static_object_tracker``.
+    #
+    # Default 0.5 → require IoU ≥ 0.5 (50% overlap). Surfaces in this
+    # dataset (crosswalks) are well-separated enough that a generous
+    # threshold still discriminates between adjacent surfaces.
+    MATCH_GATE_METERS: float = 0.5
 
     def __init__(
         self,
@@ -69,7 +83,7 @@ class Surface(RDSGeometry):
         camera_model: CameraBase,
         image_width: int,
         image_height: int,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute a binary mask and depth mask of the projected surface polygon in image space.
         The boundary polygon is transformed to camera coordinates, clipped to the
@@ -144,3 +158,64 @@ class Surface(RDSGeometry):
             empty_depth[min_y : max_y + 1, min_x : max_x + 1] = local_depth
 
         return empty_mask, empty_depth
+
+    def world_distance(self, other: RDSGeometry) -> float:
+        """
+        ``1 - IoU`` of the two surfaces' XY-projected boundary polygons.
+
+        Surfaces (e.g. crosswalks) are road-surface polygons that lie close
+        to a horizontal plane, so projecting to XY and computing the
+        polygon Intersection-over-Union is a robust association rule:
+
+        - Identical polygons score 0 (perfect match).
+        - Disjoint polygons score 1 (no overlap).
+        - The metric is symmetric and shape-aware — re-tessellation across
+          frames doesn't perturb the score as long as the world footprint
+          is the same, and two adjacent surfaces with the same centroid
+          but different sizes correctly score below 1.
+
+        Self-intersecting / degenerate input polygons are repaired with
+        Shapely's ``buffer(0)`` before computing the IoU; if either
+        polygon still has zero area after that, the metric returns
+        ``+inf`` (the pair can't be meaningfully compared). Returns
+        ``+inf`` for non-Surface inputs.
+        """
+        if not isinstance(other, Surface):
+            return float("inf")
+        a = _make_xy_polygon(self.vertices_world)
+        b = _make_xy_polygon(other.vertices_world)
+        if a is None or b is None:
+            return float("inf")
+        union_area = a.union(b).area
+        if union_area <= 0.0:
+            return float("inf")
+        intersection_area = a.intersection(b).area
+        iou = intersection_area / union_area
+        return float(1.0 - iou)
+
+
+def _make_xy_polygon(vertices: np.ndarray) -> _ShPolygon | None:
+    """Build a valid Shapely polygon from XY-projected world vertices.
+
+    Returns ``None`` when the polygon has fewer than 3 distinct XY vertices
+    or when the repaired polygon has zero area. Self-intersecting input is
+    repaired with ``buffer(0)``, which is Shapely's idiomatic fix for
+    invalid simple polygons; if that yields a ``MultiPolygon`` (e.g. a
+    bowtie split into two triangles), the largest constituent polygon is
+    returned.
+    """
+    xy = np.asarray(vertices, dtype=float)[:, :2]
+    if xy.shape[0] < 3:
+        return None
+    poly: _ShPolygon | None = _ShPolygon(xy)
+    if poly is not None and not poly.is_valid:
+        repaired = poly.buffer(0)
+        if isinstance(repaired, _ShPolygon):
+            poly = repaired
+        elif isinstance(repaired, _ShMultiPolygon) and repaired.geoms:
+            poly = max(repaired.geoms, key=lambda g: g.area)
+        else:
+            poly = None
+    if poly is None or poly.is_empty or poly.area <= 0.0:
+        return None
+    return poly

@@ -10,11 +10,11 @@ Cosmos Evaluator uses **Dazel** — Bazel running inside Docker — for hermetic
 
 ```bash
 # Clone the repository
-git clone https://github.com/nvidia-cosmos/cosmos-evaluator.git
+git clone https://github.com/NVIDIA/cosmos-evaluator.git
 cd cosmos-evaluator
 
 # Source the build environment
-source build/env_setup.sh
+source tools/env_setup.sh
 
 # Verify the build works
 dazel build //...
@@ -26,7 +26,7 @@ macOS requires Colima with specific settings due to filesystem compatibility req
 
 ```bash
 # Clone the repository
-git clone https://github.com/nvidia-cosmos/cosmos-evaluator.git
+git clone https://github.com/NVIDIA/cosmos-evaluator.git
 cd cosmos-evaluator
 
 # Install Colima
@@ -53,11 +53,11 @@ DAZEL_DOCKER_RUN_FLAGS = [f for f in DAZEL_DOCKER_RUN_FLAGS if '--gpus' not in f
 Then build:
 
 ```bash
-source build/env_setup.sh
+source tools/env_setup.sh
 dazel build //...    # ~5 min first build, ~4 sec cached
 ```
 
-> **Note:** GPU-dependent features (Obstacle check's SegFormer/CWIP models) require a Linux machine with an NVIDIA GPU. macOS can run all other checkers and non-GPU code paths.
+> **Note:** GPU-dependent features (Objects check's SegFormer/CWIP models) require a Linux machine with an NVIDIA GPU. macOS can run all other checkers and non-GPU code paths.
 
 
 ## Linting and Formatting
@@ -78,36 +78,37 @@ dazel lint
 # All tests
 dazel test //...
 
-# Specific module tests
-dazel test //checks/obstacle:all
-dazel test //checks/vlm:all
-dazel test //checks/hallucination:all
-dazel test //checks/attribute_verification:all
-dazel test //services/obstacle_correspondence:all
-dazel test //services/vlm:all
-dazel test //services/hallucination:all
-dazel test //services/attribute_verification:all
+# Specific module tests (tests live in each package's tests/ subpackage)
+dazel test //checks/objects/single_view/tests:all
+dazel test //checks/hallucination/tests:all
+dazel test //checks/attribute_verification/tests:all
+dazel test //services/objects/single_view/tests:all
+dazel test //services/hallucination/tests:all
+dazel test //services/attribute_verification/tests:all
 ```
 
 ## Project Structure
 
 ```bash
 cosmos-evaluator/
-├── build/                          # Build infrastructure
 ├── checks/                         # Evaluation modules
 │   ├── attribute_verification/     # Attribute verification check
-│   ├── config.yaml                 # Central configuration
+│   ├── cosmos_evaluator.yaml       # Central configuration
 │   ├── hallucination/              # Hallucination check
-│   ├── obstacle/                   # Object correspondence check
-│   ├── utils/                      # Shared utilities (video I/O, data loading, transforms)
-│   └── vlm/                        # Vision-Language Model checks
+│   ├── objects/single_view/        # Object correspondence check
+│   ├── sample_data/                # Sample fixtures used by tests/docs
+│   └── utils/                      # Shared utilities (video I/O, data loading, transforms)
+├── database/                       # PostgreSQL container + shared DB utilities
 ├── docs/                           # This documentation
 ├── services/                       # REST API microservices
+│   ├── arbitrator/                 # Orchestration coordinator service
 │   ├── attribute_verification/     # Attribute verification service
+│   ├── database/                   # Database REST API service
 │   ├── framework/                  # Base classes and protocols
 │   ├── hallucination/              # Hallucination service
-│   ├── obstacle_correspondence/    # Obstacle check service
-│   └── vlm/                        # VLM check service
+│   └── objects/single_view/        # Single-view objects service
+├── tools/                          # Build infra (dazel, lint, format, env_setup.sh)
+├── utils/                          # Cross-cutting utilities (bazel, environment, s3)
 ├── third_party                     # External dependencies
 ```
 
@@ -116,8 +117,8 @@ cosmos-evaluator/
 Dive into one of the existing checkers, or create your own!
 
 - [Hallucination Check Guide](checks/hallucination.md) — Details on the hallucination checker
-- [Obstacle Check Guide](checks/obstacle.md) — Details on the obstacle checker
-- [VLM Preset Check Guide](checks/vlm-preset.md) — Details on the VLM preset checker
-- [Attribute Verification Check Guide](checks/attribute-verification.md) — Details on the attribute verification checker
-- [Custom Checker Tutorial](tutorials/custom-checker.md) — Build your own check from scratch
+- [Objects Check Guide](checks/objects.md) — Details on the objects checker
+- [Attribute Verification Check Guide](checks/attribute_verification.md) — Details on the attribute verification checker
+- [Custom Checker Tutorial](tutorials/custom_checker.md) — Build your own check from scratch
 - [Service Framework Guide](services/framework.md) — Building and deploying a microservice around your custom check
+- [Orchestration Layer Guide](services/orchestration.md) — Coordinate multiple checkers with the Arbitrator and Database REST API

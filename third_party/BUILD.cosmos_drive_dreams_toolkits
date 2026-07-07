@@ -5,11 +5,11 @@ py_library(
     name = "camera_base",
     srcs = ["third_party/cosmos_drive_dreams_toolkits/utils/camera/base.py"],
     imports = ["third_party/cosmos_drive_dreams_toolkits"],
-    visibility = ["@cosmos_evaluator//checks/utils:__pkg__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":pcd_utils",
         requirement("numpy"),
-        requirement("opencv-python-headless"),
+        "@opencv_python_headless",
         requirement("shapely"),
         requirement("torch"),
     ],
@@ -19,7 +19,7 @@ py_library(
     name = "camera_ftheta",
     srcs = ["third_party/cosmos_drive_dreams_toolkits/utils/camera/ftheta.py"],
     imports = ["third_party/cosmos_drive_dreams_toolkits"],
-    visibility = ["@cosmos_evaluator//checks/utils:__pkg__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":camera_base",
         requirement("numpy"),
@@ -34,7 +34,7 @@ filegroup(
         "third_party/cosmos_drive_dreams_toolkits/config/world_scenario_color_config.json",
         "third_party/cosmos_drive_dreams_toolkits/config/world_scenario_laneline_config.json",
     ],
-    visibility = ["@cosmos_evaluator//checks/utils/models/cwip/visualization:__pkg__"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -74,43 +74,6 @@ py_library(
         requirement("shapely"),
         requirement("torch"),
         requirement("trimesh"),
-    ],
-)
-
-py_library(
-    name = "render_from_rds_hq",
-    srcs = glob([
-        "third_party/cosmos_drive_dreams_toolkits/render_from_rds_hq.py",
-        "third_party/cosmos_drive_dreams_toolkits/utils/**/*.py",
-    ]),
-    data = glob(
-        ["third_party/cosmos_drive_dreams_toolkits/config/**"],
-        allow_empty = True,
-    ),
-    imports = ["third_party/cosmos_drive_dreams_toolkits"],
-    visibility = ["@cosmos_evaluator//checks/utils/world_model:__pkg__"],
-    deps = [
-        requirement("boto3"),
-        requirement("decord"),
-        requirement("einops"),
-        requirement("hydra-core"),
-        requirement("minio"),
-        requirement("moderngl"),
-        requirement("mpire"),
-        requirement("numpy"),
-        requirement("omegaconf"),
-        requirement("opencv-python-headless"),
-        requirement("pymap3d"),
-        requirement("pyproj"),
-        requirement("python-pycg"),
-        requirement("ray"),
-        requirement("scipy"),
-        requirement("shapely"),
-        requirement("termcolor"),
-        requirement("torch"),
-        requirement("tqdm"),
-        requirement("trimesh"),
-        requirement("webdataset"),
     ],
 )
 

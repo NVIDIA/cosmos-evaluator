@@ -22,7 +22,7 @@ using depth buffer compositing.
 """
 
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import numpy as np
 from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
@@ -62,15 +62,14 @@ class SceneRasterizer:
 
     def __init__(
         self,
-        objects: Dict[str, Dict[str, Any]],
+        objects: dict[str, dict[str, Any]],
         camera_to_world_pose: np.ndarray,
         camera_model: CameraBase,
         image_width: int,
         image_height: int,
         logger: logging.Logger,
         depth_tolerance: float = 0.05,
-        min_projected_size: int = 16,
-    ):
+    ) -> None:
         """
         Initialize the SceneRasterizer and compute visibility masks.
 
@@ -78,42 +77,37 @@ class SceneRasterizer:
         This ensures that the camera pose and model are always synced to the object data.
 
         Args:
-            objects: Dictionary mapping object IDs (e.g., track_id) to object info dicts.
-                     Each object dict must have a "geometry" key containing an RDSGeometry
-                     instance. This format matches the output of RdsDataLoader.get_objects_by_class().
+            objects: Dictionary mapping object IDs (e.g., track_id) to object info dicts. Each object dict must have a
+                     "geometry" key containing an RDSGeometry instance. This format matches the output of
+                     RdsDataLoader.get_objects_by_class().
             camera_to_world_pose: 4x4 camera-to-world pose matrix.
             camera_model: Camera model with .ray2pixel_np() method.
             image_width: Output image width in pixels.
             image_height: Output image height in pixels.
             logger: Logger instance for debug output.
-            depth_tolerance: Tolerance for depth comparison when determining visibility.
-                            A pixel is considered visible if its depth is within this
-                            tolerance of the minimum scene depth at that pixel.
-                            Default is 0.05 meters.
-            min_projected_size: Minimum width and height in pixels for an object's
-                               post-occlusion visibility bounding box. Objects whose visible
-                               region is smaller than this in either dimension get an empty
-                               visibility mask (no scores computed). Default is 16 pixels.
+            depth_tolerance: Tolerance for depth comparison when determining visibility. A pixel is considered visible
+                            if its depth is within this tolerance of the minimum scene depth at that pixel. Default is
+                            0.05 meters.
         """
         self._logger = logger
         self._objects = objects
         self._depth_tolerance = depth_tolerance
-        self._min_projected_size = min_projected_size
         self._image_width = image_width
         self._image_height = image_height
 
         # Cached projection results (populated by _project())
-        self._visibility_masks: Dict[str, np.ndarray] = {}
-        self._projected_masks: Dict[str, np.ndarray] = {}
-        self._depth_masks: Dict[str, np.ndarray] = {}
-        self._bboxes: Dict[str, Optional[Tuple[int, int, int, int]]] = {}
+        self._visibility_masks: dict[str, np.ndarray] = {}
+        self._projected_masks: dict[str, np.ndarray] = {}
+        self._depth_masks: dict[str, np.ndarray] = {}
+        self._bboxes: dict[str, tuple[int, int, int, int] | None] = {}
+        self._projection_metadata: dict[str, dict[str, int]] = {}
         self._scene_depth_buffer: np.ndarray = np.array([])
 
         # Compute visibility masks immediately
         self._project(camera_to_world_pose, camera_model, image_width, image_height)
 
     @property
-    def objects(self) -> Dict[str, Dict[str, Any]]:
+    def objects(self) -> dict[str, dict[str, Any]]:
         """Return the collection of objects."""
         return self._objects
 
@@ -141,7 +135,7 @@ class SceneRasterizer:
     @staticmethod
     def _compute_bbox(
         mask: np.ndarray,
-    ) -> Optional[Tuple[int, int, int, int]]:
+    ) -> tuple[int, int, int, int] | None:
         """
         Compute the bounding box of True pixels in a boolean mask.
 
@@ -171,10 +165,10 @@ class SceneRasterizer:
 
         This method:
         1. Projects each object to get its binary mask and depth mask
-        2. Composites all depth masks to create a global scene depth buffer using
-           per-object bounding boxes so only relevant pixels are processed
-        3. Computes visibility masks by comparing each object's depth to the scene depth,
-           again restricted to each object's bounding box
+        2. Composites all depth masks to create a global scene depth buffer using per-object bounding boxes so only
+           relevant pixels are processed
+        3. Computes visibility masks by comparing each object's depth to the scene depth, again restricted to each
+           object's bounding box
 
         Args:
             camera_to_world_pose: 4x4 camera-to-world pose matrix.
@@ -215,12 +209,13 @@ class SceneRasterizer:
                 np.minimum(scene_roi, depth_roi, out=scene_roi)
 
         # Step 2: Compute visibility masks using depth comparison — only within each bbox
-        for obj_id in self._objects.keys():
+        for obj_id in self._objects:
             bbox = self._bboxes[obj_id]
 
             if bbox is None:
                 # No visible pixels — empty visibility mask
                 self._visibility_masks[obj_id] = np.zeros((image_height, image_width), dtype=bool)
+                self._projection_metadata[obj_id] = {"bbox_width": 0, "bbox_height": 0, "visible_area_px": 0}
                 continue
 
             min_x, min_y, max_x, max_y = bbox
@@ -241,16 +236,17 @@ class SceneRasterizer:
             vis_bbox = self._compute_bbox(visibility_mask)
             if vis_bbox is not None:
                 vmin_x, vmin_y, vmax_x, vmax_y = vis_bbox
-                vis_w = vmax_x - vmin_x + 1
-                vis_h = vmax_y - vmin_y + 1
-                if vis_w < self._min_projected_size or vis_h < self._min_projected_size:
-                    self._logger.debug(
-                        "Projected size too small, filtering object %s: bbox dim after occlusion:%dx%d",
-                        obj_id,
-                        vis_w,
-                        vis_h,
-                    )
-                    visibility_mask[:] = False
+                self._projection_metadata[obj_id] = {
+                    "bbox_width": vmax_x - vmin_x + 1,
+                    "bbox_height": vmax_y - vmin_y + 1,
+                    "visible_area_px": int(np.sum(visibility_mask)),
+                }
+            else:
+                self._projection_metadata[obj_id] = {
+                    "bbox_width": 0,
+                    "bbox_height": 0,
+                    "visible_area_px": 0,
+                }
 
             self._visibility_masks[obj_id] = visibility_mask
 
@@ -264,8 +260,7 @@ class SceneRasterizer:
             object_id: The ID of the object to get the visibility mask for.
 
         Returns:
-            Boolean numpy array of shape (image_height, image_width) where True
-            indicates visible pixels of the object.
+            Boolean numpy array of shape (image_height, image_width) where True indicates visible pixels of the object.
 
         Raises:
             KeyError: If object_id is not in the collection.
@@ -285,8 +280,8 @@ class SceneRasterizer:
             object_id: The ID of the object to get the projected mask for.
 
         Returns:
-            Boolean numpy array of shape (image_height, image_width) where True
-            indicates pixels covered by the object's projection (ignoring occlusions).
+            Boolean numpy array of shape (image_height, image_width) where True indicates pixels covered by the
+            object's projection (ignoring occlusions).
 
         Raises:
             KeyError: If object_id is not in the collection.
@@ -306,9 +301,8 @@ class SceneRasterizer:
             object_id: The ID of the object to get the depth mask for.
 
         Returns:
-            Float32 numpy array of shape (image_height, image_width) containing
-            per-pixel depth values in camera space. Pixels not covered by the
-            object have value inf.
+            Float32 numpy array of shape (image_height, image_width) containing per-pixel depth values in camera space.
+            Pixels not covered by the object have value inf.
 
         Raises:
             KeyError: If object_id is not in the collection.
@@ -325,13 +319,12 @@ class SceneRasterizer:
         This is the minimum depth at each pixel across all objects.
 
         Returns:
-            Float32 numpy array of shape (image_height, image_width) containing
-            the minimum depth at each pixel. Pixels not covered by any object
-            have value inf.
+            Float32 numpy array of shape (image_height, image_width) containing the minimum depth at each pixel. Pixels
+            not covered by any object have value inf.
         """
         return self._scene_depth_buffer
 
-    def get_all_visibility_masks(self) -> Dict[str, np.ndarray]:
+    def get_all_visibility_masks(self) -> dict[str, np.ndarray]:
         """
         Get visibility masks for all objects.
 
@@ -366,6 +359,29 @@ class SceneRasterizer:
 
         visible_pixels = np.sum(vis_mask)
         return float(visible_pixels) / float(total_pixels)
+
+    def get_projection_metadata(self, object_id: str) -> dict[str, int]:
+        """
+        Get projection metadata for a specific object.
+
+        Returns the post-occlusion visibility bounding box dimensions and visible pixel count, describing how large
+        this object appears in the image after accounting for occlusions.
+
+        Args:
+            object_id: The ID of the object.
+
+        Returns:
+            Dict with keys:
+                - bbox_width: visibility bbox width in pixels (0 if fully occluded / off-screen)
+                - bbox_height: visibility bbox height in pixels
+                - visible_area_px: count of visible pixels
+
+        Raises:
+            KeyError: If object_id is not in the collection.
+        """
+        if object_id not in self._projection_metadata:
+            raise KeyError(f"Object ID '{object_id}' not found in the collection.")
+        return self._projection_metadata[object_id]
 
     def get_visible_pixel_count(self, object_id: str) -> int:
         """

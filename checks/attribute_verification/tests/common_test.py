@@ -16,13 +16,13 @@
 """Unit tests for the attribute verification common utilities."""
 
 import logging
-from typing import Any, Dict
+from typing import Any
 import unittest
 
 from checks.attribute_verification.common import validate_and_cast_config_params
 
 
-def _param_types(**kwargs: type) -> Dict[str, type]:
+def _param_types(**kwargs: type) -> dict[str, type]:
     """Helper so mypy accepts param_types as Dict[str, type]."""
     return kwargs
 
@@ -34,7 +34,7 @@ class TestAttributeVerificationCommon(unittest.TestCase):
 
     def test_skips_params_not_in_params(self) -> None:
         """Branch: param_name not in params → continue; missing keys omitted from result."""
-        params: Dict[str, Any] = {"a": "1"}
+        params: dict[str, Any] = {"a": "1"}
         param_types = _param_types(a=int, b=int)
         result = validate_and_cast_config_params(params, param_types, self.logger)
         self.assertEqual(result, {"a": 1})

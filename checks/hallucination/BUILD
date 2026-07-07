@@ -30,7 +30,7 @@ py_library(
         "//checks/utils:frame_processing",
         "//checks/utils:multistorage",
         "//checks/utils:types",
-        requirement("opencv_python_headless"),
+        "//checks/utils:video",
     ],
 )
 
@@ -41,7 +41,7 @@ py_library(
         "//checks/hallucination/tests:__pkg__",
     ],
     deps = [
-        requirement("opencv_python_headless"),
+        "@opencv_python_headless",
         requirement("numpy"),
     ],
 )
@@ -57,7 +57,7 @@ py_binary(
     deps = [
         ":processor",
         "//checks/utils:config_manager",
-        "//checks/utils:types",
+        "//checks/utils:multistorage",
         requirement("python-dotenv"),
         requirement("pyyaml"),
     ],

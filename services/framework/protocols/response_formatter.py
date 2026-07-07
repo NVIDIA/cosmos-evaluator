@@ -17,16 +17,16 @@
 Protocol for formatting different types of HTTP responses.
 """
 
-from typing import Any, Dict, Optional, Protocol, TypeVar, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
-ResponseType = TypeVar("ResponseType")
+ResponseType_co = TypeVar("ResponseType_co", covariant=True)
 
 
 @runtime_checkable
-class ResponseFormatter(Protocol[ResponseType]):
+class ResponseFormatter(Protocol[ResponseType_co]):
     """Protocol for formatting different types of HTTP responses."""
 
-    async def format_success(self, data: Any, metadata: Optional[Dict[str, Any]] = None) -> ResponseType:
+    async def format_success(self, data: Any, metadata: dict[str, Any] | None = None) -> ResponseType_co:
         """Formats successful response.
 
         Args:
@@ -36,9 +36,8 @@ class ResponseFormatter(Protocol[ResponseType]):
         Returns:
             Formatted response of type ResponseType
         """
-        pass
 
-    async def format_error(self, error: Exception, status_code: int = 500) -> ResponseType:
+    async def format_error(self, error: Exception, status_code: int = 500) -> ResponseType_co:
         """Formats error response.
 
         Args:
@@ -48,9 +47,8 @@ class ResponseFormatter(Protocol[ResponseType]):
         Returns:
             Formatted error response
         """
-        pass
 
-    async def format_progress(self, progress: float, message: str = "") -> ResponseType:
+    async def format_progress(self, progress: float, message: str = "") -> ResponseType_co:
         """Formats progress response for long-running operations.
 
         Args:
@@ -60,7 +58,6 @@ class ResponseFormatter(Protocol[ResponseType]):
         Returns:
             Formatted progress response
         """
-        pass
 
     def get_content_type(self) -> str:
         """Gets the content type for responses.
@@ -68,4 +65,3 @@ class ResponseFormatter(Protocol[ResponseType]):
         Returns:
             MIME type string
         """
-        pass

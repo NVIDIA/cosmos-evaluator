@@ -13,15 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import runpy
 import unittest
-import unittest.mock as mock
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
 from checks.attribute_verification.processor import AttributeVerificationResult, AttributeVerificationSummary
-from services.attribute_verification.attribute_verification_service import AttributeVerificationService
 from services.attribute_verification.rest_api import app
+from services.attribute_verification.service import AttributeVerificationService
+from services.framework.concurrency import ConcurrencyLimiter
 from services.utils import get_contents_from_runfile
 
 
@@ -97,7 +99,7 @@ class TestAttributeVerificationAPI(unittest.TestCase):
                 "/process",
                 json={
                     "clip_id": "test_clip_id",
-                    "augmented_video_path": "test_augmented_video_path",
+                    "augmented_video_url": "s3://b/test_augmented.mp4",
                 },
             )
         self.assertEqual(response.status_code, 200)
@@ -106,12 +108,76 @@ class TestAttributeVerificationAPI(unittest.TestCase):
         self.assertEqual(data["data"]["clip_id"], "test_clip_id")
         self.assertTrue(data["data"]["passed"])
 
+    def test_process_stream_endpoint_emits_accepted_and_completed(self) -> None:
+        """The streaming endpoint emits an 'accepted' event followed by a 'completed' event with the result."""
+        dummy_result = AttributeVerificationResult(
+            clip_id="stream_clip_id",
+            passed=True,
+            summary=AttributeVerificationSummary(total_checks=2, passed_checks=2, failed_checks=0),
+            checks=[],
+        )
+        with (
+            mock.patch.object(AttributeVerificationService, "validate_input", return_value=True),
+            mock.patch.object(AttributeVerificationService, "process", return_value=dummy_result),
+        ):
+            response = self.client.post(
+                "/process/stream",
+                json={"clip_id": "stream_clip_id", "augmented_video_url": "s3://b/aug.mp4"},
+            )
+        self.assertEqual(response.status_code, 200)
+        events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+        self.assertEqual(events[0]["event"], "accepted")
+        completed = [e for e in events if e["event"] == "completed"]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0]["data"]["clip_id"], "stream_clip_id")
+
+    def test_process_endpoint_over_capacity(self) -> None:
+        """Test process endpoint returns 503 with a Retry-After hint when in-flight capacity is exhausted."""
+        # A limiter with zero slots rejects every request with CapacityError.
+        with mock.patch("services.attribute_verification.rest_api._limiter", ConcurrencyLimiter(0)):
+            response = self.client.post(
+                "/process",
+                json={"clip_id": "x", "augmented_video_url": "s3://b/aug.mp4"},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers.get("retry-after"), "1")
+        self.assertFalse(response.json()["success"])
+
+    def test_process_stream_endpoint_over_capacity(self) -> None:
+        """The streaming endpoint returns 503 with a Retry-After hint (no stream) when capacity is exhausted."""
+        with mock.patch("services.attribute_verification.rest_api._limiter", ConcurrencyLimiter(0)):
+            response = self.client.post(
+                "/process/stream",
+                json={"clip_id": "x", "augmented_video_url": "s3://b/aug.mp4"},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers.get("retry-after"), "1")
+        self.assertFalse(response.json()["success"])
+
+    def test_process_stream_endpoint_emits_error_on_failure(self) -> None:
+        """A processing failure after acceptance yields an 'accepted' event followed by a single 'error' event."""
+        with (
+            mock.patch.object(AttributeVerificationService, "validate_input", return_value=True),
+            mock.patch.object(AttributeVerificationService, "process", side_effect=RuntimeError("boom")),
+        ):
+            response = self.client.post(
+                "/process/stream",
+                json={"clip_id": "stream_clip_id", "augmented_video_url": "s3://b/aug.mp4"},
+            )
+        self.assertEqual(response.status_code, 200)
+        events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+        self.assertEqual(events[0]["event"], "accepted")
+        self.assertFalse([e for e in events if e["event"] == "completed"])
+        errors = [e for e in events if e["event"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("boom", errors[0]["error"])
+
     def test_process_endpoint_service_uninitialized(self) -> None:
         """Test process endpoint when service is unavailable."""
         with mock.patch("services.attribute_verification.rest_api.service", None):
             response = self.client.post(
                 "/process",
-                json={"clip_id": "x", "augmented_video_path": "aug.mp4"},
+                json={"clip_id": "x", "augmented_video_url": "s3://b/aug.mp4"},
             )
         self.assertEqual(response.status_code, 503)
         self.assertFalse(response.json()["success"])
@@ -121,7 +187,7 @@ class TestAttributeVerificationAPI(unittest.TestCase):
         with mock.patch.object(AttributeVerificationService, "validate_input", side_effect=ValueError("bad input")):
             response = self.client.post(
                 "/process",
-                json={"clip_id": "x", "augmented_video_path": "aug.mp4"},
+                json={"clip_id": "x", "augmented_video_url": "s3://b/aug.mp4"},
             )
         self.assertEqual(response.status_code, 400)
         data = response.json()
@@ -136,7 +202,7 @@ class TestAttributeVerificationAPI(unittest.TestCase):
         ):
             response = self.client.post(
                 "/process",
-                json={"clip_id": "error_clip_id", "augmented_video_path": "aug.mp4"},
+                json={"clip_id": "error_clip_id", "augmented_video_url": "s3://b/aug.mp4"},
             )
 
         self.assertEqual(response.status_code, 500)

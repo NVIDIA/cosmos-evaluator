@@ -17,18 +17,50 @@ load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
+    name = "config_manager_test",
+    srcs = ["config_manager_test.py"],
+    deps = [
+        "//checks/utils:config_manager",
+        requirement("pyyaml"),
+    ],
+)
+
+py_test(
+    name = "multistorage_test",
+    srcs = ["multistorage_test.py"],
+    deps = ["//checks/utils:multistorage"],
+)
+
+py_test(
+    name = "utils_types_test",
+    srcs = ["utils_types_test.py"],
+    deps = [
+        "//checks/utils:types",
+        requirement("pydantic"),
+    ],
+)
+
+py_test(
+    name = "frame_processing_test",
+    srcs = ["frame_processing_test.py"],
+    deps = [
+        "//checks/utils:frame_processing",
+        requirement("numpy"),
+    ],
+)
+
+py_test(
     name = "cli_common_test",
     srcs = ["cli_common_test.py"],
-    tags = ["no-mypy"],
     deps = ["//checks/utils:cli_common"],
 )
 
 py_test(
     name = "cuboid_test",
     srcs = ["cuboid_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:cuboid",
+        "//checks/utils:polyline",
         requirement("numpy"),
     ],
 )
@@ -36,9 +68,9 @@ py_test(
 py_test(
     name = "polyline_test",
     srcs = ["polyline_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:polyline",
+        "//checks/utils:surface",
         requirement("numpy"),
     ],
 )
@@ -46,9 +78,20 @@ py_test(
 py_test(
     name = "surface_test",
     srcs = ["surface_test.py"],
-    tags = ["no-mypy"],
     deps = [
+        "//checks/utils:cuboid",
         "//checks/utils:surface",
+        requirement("numpy"),
+    ],
+)
+
+py_test(
+    name = "static_object_tracker_test",
+    srcs = ["static_object_tracker_test.py"],
+    deps = [
+        "//checks/utils:cuboid",
+        "//checks/utils:polyline",
+        "//checks/utils:static_object_tracker",
         requirement("numpy"),
     ],
 )
@@ -56,7 +99,6 @@ py_test(
 py_test(
     name = "scene_rasterizer_test",
     srcs = ["scene_rasterizer_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:rds_geometry",
         "//checks/utils:scene_rasterizer",
@@ -67,7 +109,6 @@ py_test(
 py_test(
     name = "rasterization_test",
     srcs = ["rasterization_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:coord_transforms",
         "//checks/utils:rasterization",
@@ -76,19 +117,8 @@ py_test(
 )
 
 py_test(
-    name = "config_manager_test",
-    srcs = ["config_manager_test.py"],
-    tags = ["no-mypy"],
-    deps = [
-        "//checks/utils:config_manager",
-        requirement("pyyaml"),
-    ],
-)
-
-py_test(
     name = "coord_transforms_test",
     srcs = ["coord_transforms_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:coord_transforms",
         "//checks/utils:cuboid",
@@ -99,10 +129,10 @@ py_test(
 py_test(
     name = "cv2_video_dataset_test",
     srcs = ["cv2_video_dataset_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:cv2_video_dataset",
-        requirement("opencv_python_headless"),
+        "//checks/utils:video",
+        "@opencv_python_headless",
         requirement("numpy"),
         requirement("torch"),
     ],
@@ -111,7 +141,6 @@ py_test(
 py_test(
     name = "video_helper_test",
     srcs = ["video_helper_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:overlay_video_helper",
         "//checks/utils:video",
@@ -121,7 +150,6 @@ py_test(
 py_test(
     name = "onnx_test",
     srcs = ["onnx_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:onnx",
         requirement("onnxruntime_gpu"),
@@ -131,16 +159,20 @@ py_test(
 py_test(
     name = "profiler_test",
     srcs = ["profiler_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:profiler",
     ],
 )
 
 py_test(
+    name = "object_class_names_test",
+    srcs = ["object_class_names_test.py"],
+    deps = ["//checks/utils:object_class_names"],
+)
+
+py_test(
     name = "rds_data_loader_test",
     srcs = ["rds_data_loader_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:rds_data_loader",
         requirement("numpy"),
@@ -150,7 +182,6 @@ py_test(
 py_test(
     name = "segformer_test",
     srcs = ["segformer_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//checks/utils:segformer",
         requirement("numpy"),
@@ -159,31 +190,46 @@ py_test(
 )
 
 py_test(
-    name = "frame_processing_test",
-    srcs = ["frame_processing_test.py"],
-    data = ["//checks:config"],
+    name = "utils_rds_geometry_test",
+    srcs = ["utils_rds_geometry_test.py"],
     deps = [
-        "//checks/utils:config_manager",
-        "//checks/utils:frame_processing",
+        "//checks/utils:rds_geometry",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
         requirement("numpy"),
     ],
 )
 
 py_test(
-    name = "wm_bev_render_test",
-    srcs = ["wm_bev_render_test.py"],
-    tags = ["no-mypy"],
+    name = "video_keyframes_writer_test",
+    srcs = ["video_keyframes_writer_test.py"],
     deps = [
-        "//checks/utils/world_model:bev_render",
+        "//checks/utils:video",
         requirement("numpy"),
-        requirement("opencv_python_headless"),
+        "@opencv_python_headless",
     ],
 )
 
 py_test(
-    name = "multistorage_test",
-    srcs = ["multistorage_test.py"],
+    name = "overlay_video_helper_extra_test",
+    srcs = ["overlay_video_helper_extra_test.py"],
     deps = [
-        "//checks/utils:multistorage",
+        "//checks/utils:overlay_video_helper",
+        requirement("numpy"),
+        "@opencv_python_headless",
+    ],
+)
+
+py_test(
+    name = "perturbation_loader_test",
+    srcs = ["perturbation_loader_test.py"],
+    deps = ["//checks/utils:perturbation_schema"],
+)
+
+py_test(
+    name = "perturbation_applier_test",
+    srcs = ["perturbation_applier_test.py"],
+    deps = [
+        "//checks/utils:rds_data_loader",
+        requirement("numpy"),
     ],
 )

@@ -37,7 +37,7 @@ class Settings(SettingsBase):
     )
 
 
-@lru_cache()
+@lru_cache
 def get_settings() -> Settings:
     """Get the settings instance."""
     return Settings(_env_file=SettingsBase.get_env_files())

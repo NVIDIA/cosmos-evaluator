@@ -22,7 +22,8 @@ from unittest import mock
 from pydantic import ValidationError
 
 from services.attribute_verification.settings import Settings, get_settings
-from services.settings_base import Environment, LogLevel
+from services.settings_base import LogLevel
+from utils.environment import Environment
 
 
 class TestSettings(unittest.TestCase):
@@ -34,6 +35,13 @@ class TestSettings(unittest.TestCase):
             s = Settings()
         self.assertEqual(s.env, Environment.LOCAL)
         self.assertEqual(s.log_level, LogLevel.INFO)
+        self.assertEqual(s.process_concurrency_limit, 4)
+
+    def test_process_concurrency_limit_override(self) -> None:
+        """Test process_concurrency_limit can be overridden via environment variable."""
+        with mock.patch.dict(os.environ, {"ATTRIBUTE_VERIFICATION_PROCESS_CONCURRENCY_LIMIT": "2"}):
+            s = Settings()
+            self.assertEqual(s.process_concurrency_limit, 2)
 
     def test_env_override_production(self) -> None:
         """Test environment variables override defaults to production."""
@@ -71,7 +79,7 @@ class TestSettings(unittest.TestCase):
 
     def test_env_prefix_case_insensitive(self) -> None:
         """Test environment variables are case-insensitive."""
-        with mock.patch.dict(os.environ, {"cosmos_evaluator_env": "production"}):
+        with mock.patch.dict(os.environ, {"attribute_verification_env": "production"}):
             s = Settings()
             self.assertEqual(s.env, Environment.PROD)
 

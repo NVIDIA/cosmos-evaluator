@@ -13,21 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import sys
-from typing import Tuple
-
+import cv2
 import numpy as np
-
-# OpenCV's loader can recurse under PEX layouts unless it replaces sys.path[0].
-sys.OpenCV_REPLACE_SYS_PATH_0 = True  # type: ignore[attr-defined]
-import cv2  # noqa: E402
 
 
 def hallucination_counts(
     orig_mask: np.ndarray,
     aug_mask: np.ndarray,
     dist_tol_px: float,
-) -> Tuple[int, int]:
+) -> tuple[int, int]:
     """
     Count hallucinated pixels.
 

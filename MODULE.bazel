@@ -13,48 +13,64 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Define our project's Bazel module
+# Bazel module definition for Cosmos Evaluator.
 module(
-    name = "cosmos_evaluator",
-    version = "0.1",
+    name = "cosmos_eval",
+    version = "1.0",
 )
 
-bazel_dep(name = "aspect_rules_lint", version = "2.2.0", dev_dependency = True)  # Formatting/linting rules
-bazel_dep(name = "buildifier_prebuilt", version = "8.2.1.2", dev_dependency = True)  # Buildifier for formatting Bazel files
-bazel_dep(name = "rules_multirun", version = "0.13.0", dev_dependency = True)  # Multirun for running targets concurrently
-bazel_dep(name = "rules_mypy", version = "0.40.0", dev_dependency = True)  # Mypy for type checking
-
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")  # Tar/mtree utilities for OCI image layer splitting
-bazel_dep(name = "rules_distroless", version = "0.6.2")  # Bazel-native Debian package management for OCI images
-bazel_dep(name = "rules_oci", version = "2.2.7")  # Open Containers Initiative rules
-bazel_dep(name = "rules_pex", version = "0.1.1")  # PEX rules for building python executables inside distroless images
+bazel_dep(name = "aspect_rules_lint", version = "2.6.0")  # Formatting/linting rules (v2.7.x has a bug in Ruff aspect)
+bazel_dep(name = "buildifier_prebuilt", version = "8.5.1.2")  # Buildifier for formatting Bazel files
+bazel_dep(name = "platforms", version = "1.0.0")  # @platforms//os constraints (target_compatible_with on vendored wheel)
+bazel_dep(name = "rules_distroless", version = "0.8.0")  # Bazel-native Debian package management for OCI images
+bazel_dep(name = "rules_multirun", version = "0.14.0")  # Multirun for running targets concurrently
+bazel_dep(name = "rules_mypy", version = "0.41.0")  # Mypy for type checking
+bazel_dep(name = "rules_oci", version = "2.3.0")  # Open Containers Initiative rules
 bazel_dep(name = "rules_pkg", version = "1.2.0")  # For creating tar archives
-bazel_dep(name = "rules_python", version = "1.8.5")  # Python rules for building and testing
-bazel_dep(name = "rules_shell", version = "0.6.1")  # Shell rules for building and testing
+bazel_dep(name = "rules_python", version = "2.0.3")  # Python rules for building and testing
+bazel_dep(name = "rules_shell", version = "0.8.0")  # Shell rules for building and testing
 
-# Python toolchain setup
+# Python toolchain.
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.toolchain(
     configure_coverage_tool = True,
     python_version = "3.13",
 )
 
-# PEX toolchain setup
-pex = use_extension("@rules_pex//pex:extensions.bzl", "pex")
-pex.toolchain(
-    name = "pex_toolchains",
-    python_version = "3.13",
+# Pin the 3.13 line to a CPython build that fixes CVE-2026-6100 (use-after-free in the lzma/bz2/gzip
+# decompressors under memory pressure). rules_python 2.0.3's bundled 3.13 toolchain resolves to 3.13.13, which is
+# still < 3.13.14 (the first fixed 3.13 patch). We override to the 20260610 python-build-standalone release that
+# ships 3.13.14. single_version_override adds 3.13.14 to the available versions and the explicit minor_mapping below
+# repoints every `python_version = "3.13"` reference (toolchain, pip.parse) at it. SHA256s are the `install_only`
+# (non-stripped) tarballs, since rules_python's get_release_info resolves build=install_only / ext=tar.gz for these
+# platforms.
+# TODO(kudesai): Drop both blocks once a rules_python bump maps 3.13 to >= 3.13.14 on its own.
+python.single_version_override(
+    python_version = "3.13.14",
+    sha256 = {
+        "aarch64-apple-darwin": "0e255968ed96255df59b6bc9504545260c11de3171e48f7640668d88154945ba",
+        "aarch64-unknown-linux-gnu": "fe5b366ecf26fe565113b195a03ea18d7030f2dab691c0bed41cf19318100be2",
+        "x86_64-apple-darwin": "592d3d807a493e4e21dbc972f81d1b2ece6381a7e687bcf0da68555a1282d49a",
+        "x86_64-unknown-linux-gnu": "31ebbb024fecb446d7f25a5b59ca1d4955597ca3f5b4b76f55b30a8987eb61c9",
+    },
+    urls = ["20260610/cpython-{python_version}+20260610-{platform}-{build}.{ext}"],
 )
-use_repo(pex, "pex_toolchains")
+python.override(
+    minor_mapping = {"3.13": "3.13.14"},
+)
 
-register_toolchains("@pex_toolchains//:all")
-
-# Use an extension to call the pip_repository rule that invokes pip, with incremental set.
-# Accepts a locked/compiled requirements file and installs the dependencies listed within.
-# Those dependencies become available in a generated requirements.bzl file.
+# Python pip extension for resolving requirements.txt from requirements.in.
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
-pip.parse(
+use_repo(pip, "pypi")
+
+# Dev-tagged extension for resolving requirements.txt from requirements.in in consumer modules
+pip_dev = use_extension("@rules_python//python/extensions:pip.bzl", "pip", dev_dependency = True)
+pip_dev.parse(
     timeout = 1800,  # 30 minutes
+    # Register the PyTorch cu128 index with the bzlmod SimpleAPI resolver so it can match the +cu128 wheel hashes
+    # in requirements.txt. Without this, rules_python only queries pypi.org/simple and warns on every cu128 hash.
+    experimental_extra_index_urls = ["https://download.pytorch.org/whl/cu128"],
     extra_pip_args = [
         "--retries=3",
         "--extra-index-url=https://download.pytorch.org/whl/cu128",
@@ -64,20 +80,23 @@ pip.parse(
     requirements_lock = "//:requirements.txt",
 )
 
-# Imports the pip toolchain generated by the given module extension into the scope of the current module.
-use_repo(pip, "pypi")
-
-# Improve mypy's type checking with available type stubs
+# Improve mypy's type checking with available type stubs.
 types = use_extension("@rules_mypy//mypy:types.bzl", "types")
-types.requirements(
+use_repo(types, "pip_types")
+
+# Dev-tagged extension for resolving requirements.txt from requirements.in in consumer modules
+types_dev = use_extension("@rules_mypy//mypy:types.bzl", "types", dev_dependency = True)
+types_dev.requirements(
     name = "pip_types",
     pip_requirements = "@pypi//:requirements.bzl",
     requirements_txt = "//:requirements.txt",
 )
-use_repo(types, "pip_types")
 
-# Add external repo dependencies
-# Custom http_archive extension (supports ~/ in netrc paths)
+# Custom http_archive extension. Wraps Bazel's stock http_archive with one extra capability — the netrc attribute is
+# resolved at fetch time, expanding `~` to the user's home directory (needed for archives whose download URL requires
+# netrc-based auth from a credentials file under $HOME). Consumer modules that want to add their own archives can
+# `use_extension("@cosmos_eval//third_party:http_archive.bzl", "http_archive")` and contribute their own
+# `http_archive.archive(...)` tags; bzlmod merges all tags into a single extension run.
 http_archive = use_extension("//third_party:http_archive.bzl", "http_archive")
 http_archive.archive(
     name = "cosmos_drive_dreams_toolkits",
@@ -87,45 +106,67 @@ http_archive.archive(
     strip_prefix = "Cosmos-Drive-Dreams-908ba8f65463a222e46127222d669e40b778986d/cosmos-drive-dreams-toolkits",
     url = "https://github.com/nv-tlabs/Cosmos-Drive-Dreams/archive/908ba8f65463a222e46127222d669e40b778986d.zip",
 )
+http_archive.archive(
+    name = "detectron2",
+    add_prefix = "third_party/detectron2",
+    build_file = "//third_party:BUILD.detectron2",
+    integrity = "sha256-/XHLB2/1MTPjgk0c/PwSzWR4TT1rFBPRURBdQG9+Z2I=",
+    strip_prefix = "detectron2-a1ce2f956a1d2212ad672e3c47d53405c2fe4312/detectron2",
+    url = "https://github.com/facebookresearch/detectron2/archive/a1ce2f956a1d2212ad672e3c47d53405c2fe4312.zip",
+)
+http_archive.archive(
+    name = "perception_models",
+    add_prefix = "third_party/perception_models/core/vision_encoder",
+    build_file = "//third_party:BUILD.perception_models",
+    integrity = "sha256-wSU5jokSdGekgFNKrND5KhKYd/60gBuXoaQwRTvmvM0=",
+    strip_prefix = "perception_models-430a0121bd30e92df635bd59f724b2c52aa5bdd7/core/vision_encoder",
+    url = "https://github.com/facebookresearch/perception_models/archive/430a0121bd30e92df635bd59f724b2c52aa5bdd7.zip",
+)
 use_repo(
     http_archive,
     "cosmos_drive_dreams_toolkits",
+    "detectron2",
+    "perception_models",
 )
 
-### Base Images for Microservices ###
-# Below images are available for use as the base image for microservices. Choose the image that meets the
-# minimum requirements for the microservice.
-oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
+# Custom local_wheel extension. Extracts a committed local wheel (tracked via Git LFS) into its own repo and overlays
+# a hand-written BUILD file — the wheel analog of the http_archive extension above. Used to vendor a custom-built
+# opencv-python-headless wheel compiled WITH_FFMPEG=OFF (strict LGPL: no bundled FFmpeg) that cannot come from PyPI.
+# See third_party/local_wheel.bzl, third_party/opencv/build_wheel.sh, and third_party/opencv/BUILD.opencv.
+local_wheel = use_extension("//third_party:local_wheel.bzl", "local_wheel")
+local_wheel.wheel(
+    name = "opencv_python_headless",
+    src = "//third_party/opencv:opencv_python_headless-4.13.0.92+noffmpeg-cp313-cp313-manylinux_2_28_x86_64.whl",
+    build_file = "//third_party/opencv:BUILD.opencv",
+)
+use_repo(local_wheel, "opencv_python_headless")
 
-# CUDA CUDNN base image
+### Base Images for Microservices ###
+# Below images are available for use as the base image for microservices. Choose the image that meets the minimum
+# requirements for the microservice.
+
+# Standard Ubuntu 22.04 (jammy) base image
+oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
+oci.pull(
+    name = "ubuntu_22_04_image",
+    # jammy-20260217 ships gpgv 2.2.27-3ubuntu2.5, which carries the CVE-2025-68973 fix (gnupg OOB write in
+    # armor_filter); the prior jammy-20251013 pin shipped the vulnerable 2.2.27-3ubuntu2.4.
+    digest = "sha256:d60df2cd85036996175abc357b530d59675b598c6e585403c01f9ec7ead0daf1",
+    image = "nvcr.io/nvidia/base/ubuntu:jammy-20260217",
+    platforms = ["linux/amd64"],
+)
+
+# CUDA CUDNN base image (for GPU microservices, e.g. objects/single_view)
 oci.pull(
     name = "cuda_cudnn_image",
     digest = "sha256:59e0e4376a0f16d10b03d3a14344b80a866a1674cb4948cb318291387ac05010",
     image = "nvcr.io/nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04",
     platforms = ["linux/amd64"],
 )
-
-# Standard Ubuntu 22.04 base image (for non-GPU microservices)
-oci.pull(
-    name = "ubuntu_22_04_image",
-    digest = "sha256:fb4fe7a2351bd191ed80b9deb85bd699eeedb7ad56e3a9c9a2193c34f6e346e1",
-    image = "nvcr.io/nvidia/base/ubuntu:jammy-20251013",
-    platforms = ["linux/amd64"],
-)
-
-# NVIDIA distroless Python 3.13 base image (for non-GPU microservices)
-oci.pull(
-    name = "nvidia_distroless_python_313_image",
-    digest = "sha256:f47f80dbac70ecf7f8dc0a58b4aeab884814d0338034c8ba23bd124dac1900b5",
-    image = "nvcr.io/nvidia/distroless/python:3.13-v4.0.2",
-    platforms = ["linux/amd64"],
-)
 use_repo(
     oci,
     "cuda_cudnn_image",
     "cuda_cudnn_image_linux_amd64",
-    "nvidia_distroless_python_313_image",
-    "nvidia_distroless_python_313_image_linux_amd64",
     "ubuntu_22_04_image",
     "ubuntu_22_04_image_linux_amd64",
 )
@@ -134,41 +175,23 @@ use_repo(
 # Resolves and downloads .deb packages at build time, producing tar layers that are added to OCI images via rules_oci.
 apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
 apt.install(
-    name = "obstacle_correspondence_packages",
-    lock = "//services/obstacle_correspondence:packages.lock.json",
-    manifest = "//services/obstacle_correspondence:packages.yaml",
-    mergedusr = True,
-)
-apt.install(
-    name = "vlm_packages",
-    lock = "//services/vlm:packages.lock.json",
-    manifest = "//services/vlm:packages.yaml",
-    mergedusr = True,
-)
-apt.install(
     name = "hallucination_packages",
     lock = "//services/hallucination:packages.lock.json",
     manifest = "//services/hallucination:packages.yaml",
     mergedusr = True,
 )
 apt.install(
-    name = "attribute_verification_packages",
-    lock = "//services/attribute_verification:packages.lock.json",
-    manifest = "//services/attribute_verification:packages.yaml",
+    name = "objects_packages",
+    lock = "//services/objects/single_view:packages.lock.json",
+    manifest = "//services/objects/single_view:packages.yaml",
     mergedusr = True,
 )
-use_repo(
-    apt,
-    "attribute_verification_packages",
-    "hallucination_packages",
-    "obstacle_correspondence_packages",
-    "vlm_packages",
-)
+use_repo(apt, "hallucination_packages", "objects_packages")
 
-### Pre-downloaded .deb packages for microservice images ###
-# These packages come from NVIDIA's flat apt repo which rules_distroless cannot resolve.
-# Pre-downloading the .deb files eliminates the need for apt-get update/install at container
-# startup, saving ~2 minutes of network I/O per container launch.
+### Pre-downloaded .deb packages for GPU microservice images ###
+# These packages come from NVIDIA's flat apt repo which rules_distroless cannot resolve. Pre-downloading the .deb files
+# eliminates the need for apt-get update/install at container startup, saving ~2 minutes of network I/O per launch.
+# They are bundled into the //services:cuda_debs_layer tar and installed via dpkg -i in each GPU image's startup script.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
 http_file(

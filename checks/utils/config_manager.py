@@ -15,7 +15,7 @@
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 
@@ -26,31 +26,43 @@ logger = logging.getLogger(__name__)
 
 class ConfigManager:
     """
-    A configuration manager for Cosmos Evaluator that loads and manages YAML configuration files.
+    A configuration manager that loads and manages YAML configuration files.
 
     This class provides easy access to configuration parameters from YAML files.
     """
 
-    def __init__(self, config_dir: Optional[str] = None):
+    def __init__(self, config_dir: str | None = None) -> None:
         """
         Initialize the config manager.
 
         Args:
-            config_dir: Path to the configuration directory. If None, defaults to
-                       checks/config relative to the current working directory.
+            config_dir: Path to the configuration directory. If None, each config is resolved by name from Bazel
+                       runfiles at load time (see ``_resolve_config_path``), so no module-specific config filename is
+                       hardcoded here and the manager works standalone in any module.
         """
-        if config_dir:
-            config_dir = Path(config_dir)
-        else:
-            config_path = bazel.get_runfiles_path("checks/config.yaml")
-            if not config_path:
-                raise FileNotFoundError("Configuration file not found: checks/config.yaml")
-            config_dir = Path(config_path).parent
+        self._config_dir: Path | None = Path(config_dir) if config_dir else None
+        self._configs: dict[str, Any] = {}
 
-        self._config_dir = config_dir
-        self._configs: Dict[str, Any] = {}
+    def _resolve_config_path(self, config_name: str) -> Path:
+        """
+        Resolve the path to ``<config_name>.yaml``.
 
-    def load_config(self, config_name: str) -> Dict[str, Any]:
+        If an explicit ``config_dir`` was provided, look there. Otherwise resolve ``checks/<config_name>.yaml``
+        from Bazel runfiles: the two-stage runfiles lookup finds the file in whichever module bundles it (the
+        consuming root module or the cosmos_eval module itself), so no module-specific filename is hardcoded.
+
+        Raises:
+            FileNotFoundError: If the config file cannot be located in runfiles.
+        """
+        if self._config_dir is not None:
+            return self._config_dir / f"{config_name}.yaml"
+
+        runfiles_path = bazel.get_runfiles_path(f"checks/{config_name}.yaml")
+        if not runfiles_path:
+            raise FileNotFoundError(f"Configuration file not found: checks/{config_name}.yaml")
+        return Path(runfiles_path)
+
+    def load_config(self, config_name: str) -> dict[str, Any]:
         """
         Load a configuration file by name.
 
@@ -71,7 +83,7 @@ class ConfigManager:
         if config_name in self._configs:
             return self._configs[config_name]
 
-        config_path = self._config_dir / f"{config_name}.yaml"
+        config_path = self._resolve_config_path(config_name)
 
         if not config_path.exists():
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
@@ -86,7 +98,7 @@ class ConfigManager:
         except yaml.YAMLError as e:
             raise yaml.YAMLError(f"Error parsing YAML file {config_path}: {e}") from e
 
-    def reload_config(self, config_name: str) -> Dict[str, Any]:
+    def reload_config(self, config_name: str) -> dict[str, Any]:
         """
         Force reload a configuration file, even if it was previously loaded.
 
@@ -101,11 +113,16 @@ class ConfigManager:
 
         return self.load_config(config_name)
 
-    def list_configs(self) -> List[str]:
+    def list_configs(self) -> list[str]:
         """
         List all available configuration files.
+
+        Only meaningful when an explicit ``config_dir`` was provided; without one, configs are resolved by name from
+        runfiles and there is no single directory to enumerate, so an empty list is returned.
 
         Returns:
             List of configuration file names (without .yaml extension)
         """
+        if self._config_dir is None:
+            return []
         return [file_path.stem for file_path in self._config_dir.glob("*.yaml")]

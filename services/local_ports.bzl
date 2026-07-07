@@ -14,8 +14,9 @@
 # limitations under the License.
 
 LOCAL_PORTS = {
-    "obstacle_correspondence": 8082,
-    "vlm": 8083,
-    "hallucination": 8085,
+    "arbitrator": 8080,
     "attribute_verification": 8086,
+    "database": 8087,
+    "hallucination": 8085,
+    "objects_single_view": 8082,
 }

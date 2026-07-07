@@ -22,10 +22,11 @@ with configuration management and command line argument parsing.
 
 import argparse
 import json
+import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
+from typing import Any
 import uuid
 
 from dotenv import load_dotenv
@@ -34,6 +35,8 @@ import yaml
 from checks.hallucination.processor import HallucinationProcessor
 from checks.utils.config_manager import ConfigManager
 from checks.utils.multistorage import setup_msc_config, validate_uri
+
+logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,8 +53,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--config",
         type=str,
-        default="config",
-        help="Configuration file name (without .yaml extension, defaults to 'config')",
+        default="cosmos_evaluator",
+        help="Configuration file name (without .yaml extension, defaults to 'cosmos_evaluator')",
     )
     parser.add_argument(
         "--config-dir",
@@ -89,14 +92,14 @@ def validate_args(args: argparse.Namespace) -> bool:
     return validate_uri(args.augmented_video_path) and validate_uri(args.original_video_path)
 
 
-def load_config(config_name: str = "config", config_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def load_config(config_name: str = "cosmos_evaluator", config_dir: str | None = None) -> dict[str, Any] | None:
     """Load configuration from the specified config file."""
     config_manager = ConfigManager(config_dir)
     config = config_manager.load_config(config_name)
     return config
 
 
-def save_results_to_file(results: Dict[str, Any], clip_id: str, output_dir: str) -> str:
+def save_results_to_file(results: dict[str, Any], clip_id: str, output_dir: str) -> str:
     """
     Save processing results to a JSON file.
 
@@ -157,22 +160,16 @@ def main() -> None:
     try:
         processor = HallucinationProcessor(params=config, verbose=args.verbose)
         result = processor.process(args.clip_id, args.original_video_path, args.augmented_video_path)
-        save_results_to_file(result.model_dump(), args.clip_id, args.output_dir)
-        print(
-            f"\nCheck complete, results saved to: bazel-out/k8-fastbuild/bin/checks/hallucination/run.runfiles/_main/{args.output_dir}/{args.clip_id}.hallucination.results.json"
-        )
+        saved_path = save_results_to_file(result.model_dump(), args.clip_id, args.output_dir)
+        print(f"\nCheck complete, results saved to: {saved_path}")
         print(f"\nHallucination score: {result.score}")
         print(f"Threshold: {result.threshold}")
         print(f"Passed: {result.passed}")
         print(f"Total frames: {result.total_frames}")
         print(f"Total hallucinated pixels: {result.total_hallucinated_dynamic_pixels}")
         print(f"Total augmented dynamic pixels: {result.total_augmented_dynamic_pixels}")
-    except Exception as e:
-        import traceback
-
-        print(f"Error processing sample: {e}")
-        if args.verbose == "DEBUG":
-            traceback.print_exc()
+    except Exception:
+        logger.exception("Error processing sample")
         sys.exit(1)
 
 

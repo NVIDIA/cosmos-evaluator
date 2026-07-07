@@ -14,10 +14,10 @@
 # limitations under the License.
 
 import unittest
-import unittest.mock as mock
+from unittest import mock
 
 from checks.hallucination.processor import HallucinationResult
-from services.hallucination.hallucination_service import HallucinationRequest, HallucinationService
+from services.hallucination.service import HallucinationRequest, HallucinationService
 
 
 class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
@@ -42,7 +42,7 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
             augmented_video_path="s3://bucket/augmented_video.mp4",
         )
 
-        with mock.patch("services.hallucination.hallucination_service.validate_uri", return_value=True):
+        with mock.patch("services.hallucination.service.validate_uri", return_value=True):
             result = await self.service.validate_input(request)
             self.assertTrue(result)
 
@@ -53,17 +53,19 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
             original_video_path="/tmp/original_video.mp4",
             augmented_video_path="/tmp/augmented_video.mp4",
         )
-        with mock.patch(
-            "services.hallucination.hallucination_service.validate_uri",
-            side_effect=[True, False],
+        with (
+            mock.patch(
+                "services.hallucination.service.validate_uri",
+                side_effect=[True, False],
+            ),
+            self.assertRaises(ValueError),
         ):
-            with self.assertRaises(ValueError):
-                await self.service.validate_input(request)
+            await self.service.validate_input(request)
 
     async def test_get_default_config_fallback_empty(self) -> None:
         """Test config extraction fallback when key is missing."""
         with mock.patch(
-            "services.hallucination.hallucination_service.HallucinationProcessor.get_default_config",
+            "services.hallucination.service.HallucinationProcessor.get_default_config",
             return_value={},
         ):
             cfg = await HallucinationService.get_default_config()
@@ -89,7 +91,7 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
         )
         with (
             mock.patch.object(HallucinationService, "get_default_config", return_value={"threshold": 0.5}),
-            mock.patch("services.hallucination.hallucination_service.HallucinationProcessor") as mock_processor_cls,
+            mock.patch("services.hallucination.service.HallucinationProcessor") as mock_processor_cls,
         ):
             mock_processor_cls.return_value.process.return_value = expected
             result = await self.service.process(request)
@@ -119,7 +121,7 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(
                 HallucinationService, "get_default_config", return_value={"enabled": True, "threshold": 0.5}
             ),
-            mock.patch("services.hallucination.hallucination_service.HallucinationProcessor") as mock_processor_cls,
+            mock.patch("services.hallucination.service.HallucinationProcessor") as mock_processor_cls,
         ):
             mock_processor_cls.return_value.process.return_value = expected
             await self.service.process(request)

@@ -22,12 +22,13 @@ import numpy as np
 from numpy.testing import assert_array_almost_equal, assert_array_equal
 
 from checks.utils.cuboid import Cuboid
+from checks.utils.polyline import Polyline
 
 
 class TestCuboid(unittest.TestCase):
     """Test cases for Cuboid class."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         # Sample 4x4 transformation matrix (identity with translation)
         self.sample_pose = np.array(
@@ -40,13 +41,13 @@ class TestCuboid(unittest.TestCase):
         # Create test cuboid
         self.cuboid = Cuboid(self.sample_pose, self.sample_lwh)
 
-    def test_init(self):
+    def test_init(self) -> None:
         """Test Cuboid initialization."""
         self.assertTrue(np.allclose(self.cuboid.object_to_world_pose, self.sample_pose))
         self.assertTrue(np.allclose(self.cuboid.lwh, self.sample_lwh))
         self.assertEqual(self.cuboid.corners.shape, (8, 3))
 
-    def test_init_with_lists(self):
+    def test_init_with_lists(self) -> None:
         """Test Cuboid initialization with list inputs."""
         pose_list = self.sample_pose.tolist()
         lwh_list = self.sample_lwh.tolist()
@@ -56,7 +57,7 @@ class TestCuboid(unittest.TestCase):
         assert_array_almost_equal(cuboid.object_to_world_pose, self.sample_pose)
         assert_array_almost_equal(cuboid.lwh, self.sample_lwh)
 
-    def test_compute_corners_identity_pose(self):
+    def test_compute_corners_identity_pose(self) -> None:
         """Test corner computation with identity pose."""
         identity_pose = np.eye(4)
         lwh = np.array([2.0, 2.0, 2.0])
@@ -79,7 +80,7 @@ class TestCuboid(unittest.TestCase):
 
         assert_array_almost_equal(cuboid.corners, expected_corners)
 
-    def test_compute_corners_with_translation(self):
+    def test_compute_corners_with_translation(self) -> None:
         """Test corner computation with translation."""
         # Translate by (5, 10, 2)
         corners = self.cuboid.corners
@@ -90,7 +91,7 @@ class TestCuboid(unittest.TestCase):
         expected_center = np.array([5.0, 10.0, 2.0])
         assert_array_almost_equal(center, expected_center)
 
-    def test_compute_corners_with_rotation(self):
+    def test_compute_corners_with_rotation(self) -> None:
         """Test corner computation with rotation."""
         # Create rotation around Z-axis by 90 degrees
         angle = np.pi / 2
@@ -111,13 +112,13 @@ class TestCuboid(unittest.TestCase):
         self.assertAlmostEqual(np.max(y_coords) - np.min(y_coords), 2.0, places=6)
         self.assertAlmostEqual(np.max(x_coords) - np.min(x_coords), 1.0, places=6)
 
-    def test_get_center_point(self):
+    def test_get_center_point(self) -> None:
         """Test getting center point."""
         center = self.cuboid.get_center_point()
         expected_center = np.array([5.0, 10.0, 2.0])
         assert_array_almost_equal(center, expected_center)
 
-    def test_get_dimensions(self):
+    def test_get_dimensions(self) -> None:
         """Test getting dimensions."""
         dimensions = self.cuboid.get_dimensions()
         assert_array_almost_equal(dimensions, self.sample_lwh)
@@ -127,7 +128,7 @@ class TestCuboid(unittest.TestCase):
         self.assertNotEqual(self.cuboid.lwh[0], 999)
 
     @patch("checks.utils.cuboid.CameraBase.transform_points_np")
-    def test_compute_projected_mask_basic(self, mock_transform):
+    def test_compute_projected_mask_basic(self, mock_transform: MagicMock) -> None:
         """Test computing projected mask (static)."""
         # Mock camera transformations
         mock_transform.return_value = np.array(
@@ -174,7 +175,7 @@ class TestCuboid(unittest.TestCase):
         self.assertEqual(mock_fillpoly.call_count, 6)
 
     @patch("checks.utils.cuboid.CameraBase.transform_points_np")
-    def test_get_projected_mask_behind_camera(self, mock_transform):
+    def test_get_projected_mask_behind_camera(self, mock_transform: MagicMock) -> None:
         """Test projected mask when cuboid is behind camera."""
         # Mock camera transformation with negative z (behind camera)
         mock_transform.return_value = np.array(
@@ -208,7 +209,7 @@ class TestCuboid(unittest.TestCase):
         self.assertTrue(np.all(np.isinf(depth_mask)))
 
     @patch("checks.utils.cuboid.CameraBase.transform_points_np")
-    def test_get_projected_mask_partial_behind_camera(self, mock_transform):
+    def test_get_projected_mask_partial_behind_camera(self, mock_transform: MagicMock) -> None:
         """Test projected mask when some corners are behind camera."""
         # Mock camera transformation with some negative z values
         mock_transform.return_value = np.array(
@@ -243,12 +244,130 @@ class TestCuboid(unittest.TestCase):
         self.assertEqual(depth_mask.shape, (image_height, image_width))
         self.assertEqual(depth_mask.dtype, np.float32)
 
-    def test_corners_shape_and_type(self):
+    def _in_frame_fraction(self, cam_corners: np.ndarray, width: int, height: int) -> float:
+        """Compute compute_in_frame_fraction with transform_points_np patched to return
+        ``cam_corners`` (the 8 camera-frame corners) and an identity ray2pixel that takes
+        x, y straight from the 3D camera-space points."""
+        cam = MagicMock()
+        cam.ray2pixel_np.side_effect = lambda pts: np.asarray(pts, dtype=float)[:, :2]
+        with patch(
+            "checks.utils.cuboid.CameraBase.transform_points_np",
+            return_value=np.asarray(cam_corners, dtype=float),
+        ):
+            return Cuboid.compute_in_frame_fraction(self.cuboid.corners, np.eye(4), cam, width, height)
+
+    def test_in_frame_fraction_fully_inside_is_one(self) -> None:
+        """A cuboid whose projection lies fully within the image returns exactly 1.0."""
+        corners = np.array(
+            [
+                [100, 100, 5],
+                [100, 300, 5],
+                [300, 100, 5],
+                [300, 300, 5],
+                [150, 150, 5],
+                [150, 250, 5],
+                [250, 150, 5],
+                [250, 250, 5],
+            ],
+            dtype=float,
+        )
+        self.assertEqual(self._in_frame_fraction(corners, 640, 480), 1.0)
+
+    def test_in_frame_fraction_half_out_right_edge(self) -> None:
+        """x spanning [0, 1278] in a 640-wide image keeps 639/1278 = 0.5 in-frame."""
+        corners = np.array(
+            [
+                [0, 100, 5],
+                [0, 300, 5],
+                [1278, 100, 5],
+                [1278, 300, 5],
+                [600, 150, 5],
+                [600, 250, 5],
+                [1278, 150, 5],
+                [0, 250, 5],
+            ],
+            dtype=float,
+        )
+        self.assertAlmostEqual(self._in_frame_fraction(corners, 640, 480), 0.5, places=3)
+
+    def test_in_frame_fraction_mostly_outside_is_small(self) -> None:
+        """A cuboid projecting mostly past the right edge yields a small fraction."""
+        corners = np.array(
+            [
+                [600, 100, 5],
+                [600, 300, 5],
+                [1200, 100, 5],
+                [1200, 300, 5],
+                [800, 150, 5],
+                [900, 250, 5],
+                [1000, 150, 5],
+                [1100, 250, 5],
+            ],
+            dtype=float,
+        )
+        frac = self._in_frame_fraction(corners, 640, 480)
+        self.assertGreater(frac, 0.0)
+        self.assertLess(frac, 0.1)
+
+    def test_in_frame_fraction_behind_camera_is_zero(self) -> None:
+        """A cuboid entirely behind the near plane does not project: fraction 0.0."""
+        corners = np.full((8, 3), [100.0, 100.0, -1.0], dtype=float)
+        self.assertEqual(self._in_frame_fraction(corners, 640, 480), 0.0)
+
+    @patch("checks.utils.cuboid.CameraBase.transform_points_np")
+    def test_in_frame_fraction_instance_delegates(self, mock_transform: MagicMock) -> None:
+        """Instance ``in_frame_fraction`` delegates to the static method on self.corners."""
+        mock_transform.return_value = np.array(
+            [
+                [100, 100, 5],
+                [100, 300, 5],
+                [300, 100, 5],
+                [300, 300, 5],
+                [150, 150, 5],
+                [150, 250, 5],
+                [250, 150, 5],
+                [250, 250, 5],
+            ],
+            dtype=float,
+        )
+        cam = MagicMock()
+        cam.ray2pixel_np.side_effect = lambda pts: np.asarray(pts, dtype=float)[:, :2]
+        self.assertEqual(self.cuboid.in_frame_fraction(np.eye(4), cam, 640, 480), 1.0)
+
+    @patch("checks.utils.cuboid.CameraBase.transform_points_np")
+    def test_compute_projected_mask_offscreen_clamped(self, mock_transform: MagicMock) -> None:
+        """Refactor-safety: faces past the right edge are clamped to the image (no OOB),
+        producing a non-empty mask confined to x in [600, W-1]."""
+        mock_transform.return_value = np.array(
+            [
+                [600, 200, 5],
+                [600, 300, 5],
+                [800, 200, 5],
+                [800, 300, 5],
+                [600, 200, 5],
+                [600, 300, 5],
+                [800, 200, 5],
+                [800, 300, 5],
+            ],
+            dtype=float,
+        )
+        cam = MagicMock()
+        cam.ray2pixel_np.side_effect = lambda pts: np.asarray(pts, dtype=float)[:, :2]
+        mask, depth = Cuboid.compute_projected_mask(self.cuboid.corners, np.eye(4), cam, 640, 480)
+        self.assertEqual(mask.shape, (480, 640))
+        self.assertTrue(np.any(mask))
+        cols = np.where(mask.any(axis=0))[0]
+        self.assertGreaterEqual(int(cols.min()), 600)
+        self.assertLessEqual(int(cols.max()), 639)
+        self.assertFalse(np.any(mask[:, :600]))  # clamped: nothing left of x=600
+        self.assertTrue(np.any(np.isfinite(depth)))
+
+    def test_corners_shape_and_type(self) -> None:
         """Test that corners have correct shape and type."""
         self.assertEqual(self.cuboid.corners.shape, (8, 3))
         self.assertTrue(np.issubdtype(self.cuboid.corners.dtype, np.floating))
 
-    def test_face_definitions(self):
+    def test_face_definitions(self) -> None:
         """Test that the cuboid defines faces correctly."""
         # This is indirectly tested through the projected mask function
         # We test that the face definitions are consistent by checking
@@ -270,7 +389,7 @@ class TestCuboid(unittest.TestCase):
                 self.assertGreaterEqual(corner_idx, 0)
                 self.assertLess(corner_idx, 8)
 
-    def test_cuboid_symmetry(self):
+    def test_cuboid_symmetry(self) -> None:
         """Test cuboid symmetry properties."""
         # For a cuboid centered at origin with identity pose
         identity_pose = np.eye(4)
@@ -292,7 +411,7 @@ class TestCuboid(unittest.TestCase):
         self.assertAlmostEqual(y_span, 2.0, places=6)  # width
         self.assertAlmostEqual(z_span, 1.0, places=6)  # height
 
-    def test_compute_pose_and_lwh_from_corners_identity(self):
+    def test_compute_pose_and_lwh_from_corners_identity(self) -> None:
         """Recovered pose/LWH from axis-aligned corners should match inputs (up to axis signs)."""
         identity_pose = np.eye(4)
         lwh = np.array([4.0, 2.0, 1.0])  # strictly descending so PCA axis order is deterministic
@@ -326,7 +445,7 @@ class TestCuboid(unittest.TestCase):
 
         assert_array_almost_equal(sort_rows(recon), sort_rows(corners))
 
-    def test_compute_pose_and_lwh_from_corners_with_rotation_and_translation(self):
+    def test_compute_pose_and_lwh_from_corners_with_rotation_and_translation(self) -> None:
         """Recovered pose/LWH should match a rotated + translated cuboid (up to axis signs)."""
         # Build a generic rotation (Z then Y) and translation
         theta_z = np.deg2rad(30.0)
@@ -380,16 +499,59 @@ class TestCuboid(unittest.TestCase):
 
         assert_array_almost_equal(sort_rows(recon), sort_rows(corners))
 
-    def test_compute_pose_and_lwh_from_corners_invalid_inputs(self):
+    def test_compute_pose_and_lwh_from_corners_invalid_inputs(self) -> None:
         """Function should raise ValueError on invalid shapes or None input."""
         with self.assertRaises(ValueError):
-            Cuboid.compute_pose_and_lwh_from_corners(None)
+            Cuboid.compute_pose_and_lwh_from_corners(None)  # type: ignore[arg-type]
 
         with self.assertRaises(ValueError):
             Cuboid.compute_pose_and_lwh_from_corners(np.zeros((7, 3)))
 
         with self.assertRaises(ValueError):
             Cuboid.compute_pose_and_lwh_from_corners(np.zeros((8, 2)))
+
+
+class TestCuboidWorldDistance(unittest.TestCase):
+    """Tracker-facing world_distance metric."""
+
+    def _pose(self, x: float, y: float = 0.0, z: float = 0.0) -> np.ndarray:
+        pose = np.eye(4)
+        pose[0, 3] = x
+        pose[1, 3] = y
+        pose[2, 3] = z
+        return pose
+
+    def test_match_gate_default(self) -> None:
+        """Default gate is 0.75 m and is exposed both as class attr and instance attr."""
+        self.assertEqual(Cuboid.MATCH_GATE_METERS, 0.75)
+        c = Cuboid(self._pose(0.0), np.array([1.0, 1.0, 1.0]))
+        self.assertEqual(c.MATCH_GATE_METERS, 0.75)
+
+    def test_identical_geometry_zero_distance(self) -> None:
+        """world_distance to a copy is exactly 0."""
+        a = Cuboid(self._pose(5.0), np.array([4.0, 2.0, 1.8]))
+        b = Cuboid(self._pose(5.0), np.array([4.0, 2.0, 1.8]))
+        self.assertEqual(a.world_distance(b), 0.0)
+
+    def test_center_offset_recovers_offset(self) -> None:
+        """Same lwh, translated centers: distance equals translation magnitude."""
+        lwh = np.array([4.0, 2.0, 1.8])
+        a = Cuboid(self._pose(0.0), lwh)
+        b = Cuboid(self._pose(0.6, 0.8, 0.0), lwh)  # offset magnitude = 1.0
+        self.assertAlmostEqual(a.world_distance(b), 1.0, places=6)
+
+    def test_size_mismatch_adds_half_weighted_term(self) -> None:
+        """Same center but different lwh: distance is 0.5 * ||delta_lwh||."""
+        a = Cuboid(self._pose(0.0), np.array([1.0, 1.0, 1.0]))
+        b = Cuboid(self._pose(0.0), np.array([2.0, 1.0, 1.0]))
+        # delta_lwh = [1, 0, 0], so 0.5 * 1.0 = 0.5
+        self.assertAlmostEqual(a.world_distance(b), 0.5, places=6)
+
+    def test_cross_type_returns_inf(self) -> None:
+        """A non-Cuboid ``other`` yields +inf so cross-type matches never bind."""
+        c = Cuboid(self._pose(0.0), np.array([1.0, 1.0, 1.0]))
+        p = Polyline(np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]))
+        self.assertEqual(c.world_distance(p), float("inf"))
 
 
 if __name__ == "__main__":

@@ -14,12 +14,10 @@
 # limitations under the License.
 
 """
-Cuboid geometry module for obstacle correspondence processing.
+Cuboid geometry module for object processing.
 
 This module handles 3D cuboid geometry and projection operations.
 """
-
-from typing import Tuple
 
 import numpy as np
 from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
@@ -35,6 +33,10 @@ class Cuboid(RDSGeometry):
     A cuboid is defined by its center pose (4x4 transformation matrix)
     and its dimensions (length, width, height).
     """
+
+    # Default tracker gate (meters). Cuboid statics (traffic lights, signs)
+    # have small physical extents and stable centers, so a tight gate suffices.
+    MATCH_GATE_METERS: float = 0.75
 
     def __init__(self, object_to_world_pose: np.ndarray, lwh: np.ndarray):
         """
@@ -86,7 +88,7 @@ class Cuboid(RDSGeometry):
         camera_model: CameraBase,
         image_width: int,
         image_height: int,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute a binary mask and depth mask of the projected cuboid in image space.
 
@@ -111,42 +113,15 @@ class Cuboid(RDSGeometry):
         empty_mask = np.zeros((image_height, image_width), dtype=bool)
         empty_depth = np.full((image_height, image_width), np.inf, dtype=np.float32)
 
-        # Project all 8 corners to camera frame
-        world_to_camera_pose = np.linalg.inv(camera_to_world_pose)
-        camera_frame_cuboid_corners = CameraBase.transform_points_np(corners, world_to_camera_pose)
-
-        # Near-plane threshold for clipping behind-camera geometry.
-        eps = 1e-6
-
-        # Early out: if ALL corners are behind the camera, skip entirely.
-        if np.all(camera_frame_cuboid_corners[:, 2] < eps):
-            return empty_mask, empty_depth
-
-        # Define cuboid faces as lists of corner indices
-        faces = [
-            [0, 1, 3, 2],  # back face
-            [4, 5, 7, 6],  # front face
-            [0, 1, 5, 4],  # right face
-            [2, 3, 7, 6],  # left face
-            [1, 3, 7, 5],  # top face
-            [0, 2, 6, 4],  # bottom face
-        ]
-
-        # First pass: clip and project each face, collecting results and 2D vertices
-        # for bounding box computation.  clip_and_project_polygon handles
-        # early-out for fully-behind faces and skips clipping when unnecessary.
-        face_data = []
-        all_2d_points = []
-        for face in faces:
-            result = clip_and_project_polygon(camera_frame_cuboid_corners[face], camera_model.ray2pixel_np, near_z=eps)
-            if result is None:
-                continue
-            pts, pts_z = result
-            face_data.append((pts, pts_z))
-            all_2d_points.append(pts)
-
+        # Project the cuboid faces to 2D image space (near-plane clipped). Shared with
+        # compute_in_frame_fraction via _project_faces so the corner-transform + per-face
+        # clip lives in exactly one place.
+        face_data = Cuboid._project_faces(corners, camera_to_world_pose, camera_model)
         if not face_data:
             return empty_mask, empty_depth
+
+        # Collect 2D vertices across faces for the overall bounding box.
+        all_2d_points = [pts for pts, _ in face_data]
 
         # Compute overall bounding box from all projected vertices, clamped to image
         all_pts = np.vstack(all_2d_points)
@@ -180,9 +155,109 @@ class Cuboid(RDSGeometry):
 
         return mask, depth_mask
 
+    @staticmethod
+    def _project_faces(
+        corners: np.ndarray,
+        camera_to_world_pose: np.ndarray,
+        camera_model: CameraBase,
+    ) -> list[tuple[np.ndarray, np.ndarray]] | None:
+        """
+        Project the six cuboid faces to 2D image space with near-plane clipping.
+
+        Shared by :meth:`compute_projected_mask` (which rasterizes the faces) and
+        :meth:`compute_in_frame_fraction` (which only needs the 2D vertices), so the
+        corner-transform + per-face near-plane clip lives in exactly one place.
+
+        Args:
+            corners: 8x3 array of cuboid corner coordinates in world coordinates.
+            camera_to_world_pose: 4x4 camera-to-world pose matrix.
+            camera_model: Camera model with .ray2pixel_np() method.
+
+        Returns:
+            A list of ``(pts_2d, pts_z)`` per visible face — ``pts_2d`` an Nx2 array of
+            pixel coordinates and ``pts_z`` the matching N camera-space depths — or
+            ``None`` if the cuboid is entirely behind the near plane or projects to no
+            faces.
+        """
+        # Project all 8 corners to camera frame
+        world_to_camera_pose = np.linalg.inv(camera_to_world_pose)
+        camera_frame_cuboid_corners = CameraBase.transform_points_np(corners, world_to_camera_pose)
+
+        # Near-plane threshold for clipping behind-camera geometry.
+        eps = 1e-6
+
+        # Early out: if ALL corners are behind the camera, skip entirely.
+        if np.all(camera_frame_cuboid_corners[:, 2] < eps):
+            return None
+
+        # Define cuboid faces as lists of corner indices
+        faces = [
+            [0, 1, 3, 2],  # back face
+            [4, 5, 7, 6],  # front face
+            [0, 1, 5, 4],  # right face
+            [2, 3, 7, 6],  # left face
+            [1, 3, 7, 5],  # top face
+            [0, 2, 6, 4],  # bottom face
+        ]
+
+        # Clip and project each face. clip_and_project_polygon handles early-out for
+        # fully-behind faces and skips clipping when unnecessary.
+        face_data: list[tuple[np.ndarray, np.ndarray]] = []
+        for face in faces:
+            result = clip_and_project_polygon(camera_frame_cuboid_corners[face], camera_model.ray2pixel_np, near_z=eps)
+            if result is None:
+                continue
+            face_data.append(result)
+
+        return face_data or None
+
+    @staticmethod
+    def compute_in_frame_fraction(
+        corners: np.ndarray,
+        camera_to_world_pose: np.ndarray,
+        camera_model: CameraBase,
+        image_width: int,
+        image_height: int,
+    ) -> float:
+        """
+        Fraction of the projected cuboid's bounding box that lies inside the image.
+
+        This is a projected-**bounding-box** in-frame fraction — a cheap proxy — and
+        **not** a true visible-surface / mask-area fraction. It compares the
+        axis-aligned bounding box of the (near-plane-clipped) projected cuboid vertices
+        against the image rectangle ``[0, W-1] x [0, H-1]`` (the same bounds
+        :meth:`compute_projected_mask` clamps to).
+
+        Returns:
+            ``1.0`` when the projection lies fully inside the frame (clamped bbox equals
+            the unclamped bbox), a smaller value when the cuboid is truncated by the
+            frame edge, and ``0.0`` when it does not project (entirely behind the near
+            plane) or the projection is degenerate.
+        """
+        face_data = Cuboid._project_faces(corners, camera_to_world_pose, camera_model)
+        if not face_data:
+            return 0.0
+
+        all_pts = np.vstack([pts for pts, _ in face_data])
+        unclamped_min_x = float(np.min(all_pts[:, 0]))
+        unclamped_max_x = float(np.max(all_pts[:, 0]))
+        unclamped_min_y = float(np.min(all_pts[:, 1]))
+        unclamped_max_y = float(np.max(all_pts[:, 1]))
+
+        unclamped_area = (unclamped_max_x - unclamped_min_x) * (unclamped_max_y - unclamped_min_y)
+        if unclamped_area <= 0.0:
+            return 0.0
+
+        # In-frame bbox = intersection of the unclamped bbox with [0, W-1] x [0, H-1].
+        clamped_w = max(0.0, min(float(image_width - 1), unclamped_max_x) - max(0.0, unclamped_min_x))
+        clamped_h = max(0.0, min(float(image_height - 1), unclamped_max_y) - max(0.0, unclamped_min_y))
+        clamped_area = clamped_w * clamped_h
+
+        return float(min(1.0, clamped_area / unclamped_area))
+
     def get_projected_mask(
         self, camera_to_world_pose: np.ndarray, camera_model: CameraBase, image_width: int, image_height: int
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute a binary mask and depth mask of the projected cuboid in image space.
 
@@ -201,6 +276,19 @@ class Cuboid(RDSGeometry):
         """
         return self.compute_projected_mask(self.corners, camera_to_world_pose, camera_model, image_width, image_height)
 
+    def in_frame_fraction(
+        self, camera_to_world_pose: np.ndarray, camera_model: CameraBase, image_width: int, image_height: int
+    ) -> float:
+        """
+        Fraction of this cuboid's projected bounding box that lies inside the image.
+
+        See :meth:`compute_in_frame_fraction`. Returns ``1.0`` when fully in-frame, a
+        smaller value when truncated by the frame edge, and ``0.0`` when not projected.
+        """
+        return self.compute_in_frame_fraction(
+            self.corners, camera_to_world_pose, camera_model, image_width, image_height
+        )
+
     def get_center_point(self) -> np.ndarray:
         """
         Get the center point of the cuboid in world coordinates.
@@ -218,6 +306,21 @@ class Cuboid(RDSGeometry):
             Length, width, height as numpy array
         """
         return self.lwh.copy()
+
+    def world_distance(self, other: RDSGeometry) -> float:
+        """
+        Center-to-center distance with a half-weighted size-mismatch penalty.
+
+        Cuboid statics are small and have stable poses, so center distance is
+        the dominant term; the size term breaks ties between two nearby
+        cuboids of different physical sizes. Returns ``+inf`` for non-Cuboid
+        inputs.
+        """
+        if not isinstance(other, Cuboid):
+            return float("inf")
+        center_dist = float(np.linalg.norm(self.get_center_point() - other.get_center_point()))
+        size_dist = float(np.linalg.norm(self.lwh.flatten() - other.lwh.flatten()))
+        return center_dist + 0.5 * size_dist
 
     @staticmethod
     def compute_pose_and_lwh_from_corners(corners_world: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

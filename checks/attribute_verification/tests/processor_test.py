@@ -15,13 +15,15 @@
 
 """Unit tests for the attribute verification processor."""
 
-from typing import Any
+from typing import Any, cast
 import unittest
 from unittest.mock import MagicMock
 
 import openai
 
 from checks.attribute_verification.processor import AttributeVerificationProcessor, AttributeVerificationResult
+from checks.attribute_verification.question_generator import LLMQuestionGenerator
+from checks.attribute_verification.vlm_verifier import VLMVerifier
 
 
 def _make_openai_status_error_response(status_code: int = 404) -> MagicMock:
@@ -37,8 +39,8 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Set up the test processor."""
         self.processor = AttributeVerificationProcessor({})
-        self.processor.question_generator = _DummyQuestionGenerator()  # type: ignore[assignment]
-        self.processor.vlm_verifier = _DummyVLMVerifier()  # type: ignore[assignment]
+        self.processor.question_generator = cast(LLMQuestionGenerator, _DummyQuestionGenerator())
+        self.processor.vlm_verifier = cast(VLMVerifier, _DummyVLMVerifier())
 
     def test_deep_merge(self) -> None:
         """Test the deep merge method."""
@@ -122,13 +124,13 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
     def _make_processor_with_dummy_question_generator(self) -> AttributeVerificationProcessor:
         """Return a processor with dummy VLM verifier; caller sets question_generator."""
         processor = AttributeVerificationProcessor({})
-        processor.vlm_verifier = _DummyVLMVerifier()  # type: ignore[assignment]
+        processor.vlm_verifier = cast(VLMVerifier, _DummyVLMVerifier())
         return processor
 
     def _make_processor_with_dummy_vlm_verifier(self) -> AttributeVerificationProcessor:
         """Return a processor with dummy question generator; caller sets vlm_verifier."""
         processor = AttributeVerificationProcessor({})
-        processor.question_generator = _DummyQuestionGenerator()  # type: ignore[assignment]
+        processor.question_generator = cast(LLMQuestionGenerator, _DummyQuestionGenerator())
         return processor
 
     # --- generate_questions error tests ---
@@ -136,7 +138,7 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
     async def test_process_generate_questions_runtime_error(self) -> None:
         """RuntimeError from generate_questions is propagated as-is."""
         processor = self._make_processor_with_dummy_question_generator()
-        processor.question_generator = _RaisingQuestionGenerator(RuntimeError("LLM failed"))  # type: ignore[assignment]
+        processor.question_generator = cast(LLMQuestionGenerator, _RaisingQuestionGenerator(RuntimeError("LLM failed")))
 
         with self.assertRaises(RuntimeError) as ctx:
             await processor.process("test_clip", "test_video.mp4")
@@ -151,7 +153,7 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
             response=_make_openai_status_error_response(404),
             body=None,
         )
-        processor.question_generator = _RaisingQuestionGenerator(exc)  # type: ignore[assignment]
+        processor.question_generator = cast(LLMQuestionGenerator, _RaisingQuestionGenerator(exc))
 
         with self.assertRaises(Exception) as ctx:
             await processor.process("test_clip", "test_video.mp4")
@@ -166,7 +168,7 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
             response=_make_openai_status_error_response(401),
             body=None,
         )
-        processor.question_generator = _RaisingQuestionGenerator(exc)  # type: ignore[assignment]
+        processor.question_generator = cast(LLMQuestionGenerator, _RaisingQuestionGenerator(exc))
 
         with self.assertRaises(Exception) as ctx:
             await processor.process("test_clip", "test_video.mp4")
@@ -181,7 +183,7 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
             response=_make_openai_status_error_response(403),
             body=None,
         )
-        processor.question_generator = _RaisingQuestionGenerator(exc)  # type: ignore[assignment]
+        processor.question_generator = cast(LLMQuestionGenerator, _RaisingQuestionGenerator(exc))
 
         with self.assertRaises(Exception) as ctx:
             await processor.process("test_clip", "test_video.mp4")
@@ -191,7 +193,7 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
     async def test_process_generate_questions_unexpected_error(self) -> None:
         """Generic Exception from generate_questions is propagated as-is."""
         processor = self._make_processor_with_dummy_question_generator()
-        processor.question_generator = _RaisingQuestionGenerator(ValueError("unexpected"))  # type: ignore[assignment]
+        processor.question_generator = cast(LLMQuestionGenerator, _RaisingQuestionGenerator(ValueError("unexpected")))
 
         with self.assertRaises(ValueError) as ctx:
             await processor.process("test_clip", "test_video.mp4")
@@ -200,70 +202,98 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
 
     # --- verify_question error tests ---
 
+    def _assert_recorded_failure(self, result: AttributeVerificationResult, expected_in_error: str) -> None:
+        """Common assertions for the per-question failure pattern.
+
+        After the asyncio.gather fix, each ``_verify_one`` failure is recorded on its check
+        (``passed=False``, ``error`` populated) instead of cancelling the whole batch.
+        ``_DummyQuestionGenerator`` yields multiple questions; when ``_RaisingVLMVerifier``
+        raises on every call, every check fails with the same error.
+        """
+        self.assertFalse(result.passed)
+        self.assertGreaterEqual(len(result.checks), 1)
+        for check in result.checks:
+            self.assertFalse(check.passed)
+            self.assertEqual(check.vlm_answer, "")
+            self.assertIsNotNone(check.error)
+            self.assertIn(expected_in_error, str(check.error))
+
     async def test_process_verify_question_runtime_error_recorded_as_failed_check(self) -> None:
-        """RuntimeError from verify_question now propagates from _verify_one."""
+        """RuntimeError from verify_question is captured on the check, not raised."""
         processor = self._make_processor_with_dummy_vlm_verifier()
-        processor.vlm_verifier = _RaisingVLMVerifier(RuntimeError("Max retries reached"))  # type: ignore[assignment]
+        processor.vlm_verifier = cast(VLMVerifier, _RaisingVLMVerifier(RuntimeError("Max retries reached")))
 
-        with self.assertRaises(RuntimeError) as ctx:
-            await processor.process("test_clip", "test_video.mp4")
-
-        self.assertIn("Max retries reached", str(ctx.exception))
+        result = await processor.process("test_clip", "test_video.mp4")
+        self._assert_recorded_failure(result, "Max retries reached")
 
     async def test_process_verify_question_not_found_error(self) -> None:
-        """openai.NotFoundError from verify_question is re-raised as Exception with VLM endpoint message."""
+        """openai.NotFoundError from verify_question is captured on the check, not raised."""
         processor = self._make_processor_with_dummy_vlm_verifier()
         exc = openai.NotFoundError(
             "not found",
             response=_make_openai_status_error_response(404),
             body=None,
         )
-        processor.vlm_verifier = _RaisingVLMVerifier(exc)  # type: ignore[assignment]
+        processor.vlm_verifier = cast(VLMVerifier, _RaisingVLMVerifier(exc))
 
-        with self.assertRaises(Exception) as ctx:
-            await processor.process("test_clip", "test_video.mp4")
-
-        self.assertIn("VLM endpoint was not found", str(ctx.exception))
+        result = await processor.process("test_clip", "test_video.mp4")
+        self._assert_recorded_failure(result, "not found")
 
     async def test_process_verify_question_authentication_error(self) -> None:
-        """openai.AuthenticationError from verify_question is re-raised as Exception with API key message."""
+        """openai.AuthenticationError from verify_question is captured on the check, not raised."""
         processor = self._make_processor_with_dummy_vlm_verifier()
         exc = openai.AuthenticationError(
             "unauthorized",
             response=_make_openai_status_error_response(401),
             body=None,
         )
-        processor.vlm_verifier = _RaisingVLMVerifier(exc)  # type: ignore[assignment]
+        processor.vlm_verifier = cast(VLMVerifier, _RaisingVLMVerifier(exc))
 
-        with self.assertRaises(Exception) as ctx:
-            await processor.process("test_clip", "test_video.mp4")
-
-        self.assertIn("API key is invalid", str(ctx.exception))
+        result = await processor.process("test_clip", "test_video.mp4")
+        self._assert_recorded_failure(result, "unauthorized")
 
     async def test_process_verify_question_permission_denied_error(self) -> None:
-        """openai.PermissionDeniedError from verify_question is re-raised as Exception with API key message."""
+        """openai.PermissionDeniedError from verify_question is captured on the check, not raised."""
         processor = self._make_processor_with_dummy_vlm_verifier()
         exc = openai.PermissionDeniedError(
             "forbidden",
             response=_make_openai_status_error_response(403),
             body=None,
         )
-        processor.vlm_verifier = _RaisingVLMVerifier(exc)  # type: ignore[assignment]
+        processor.vlm_verifier = cast(VLMVerifier, _RaisingVLMVerifier(exc))
 
-        with self.assertRaises(Exception) as ctx:
-            await processor.process("test_clip", "test_video.mp4")
-
-        self.assertIn("does not have permission", str(ctx.exception))
+        result = await processor.process("test_clip", "test_video.mp4")
+        self._assert_recorded_failure(result, "forbidden")
 
     async def test_process_verify_question_unexpected_error(self) -> None:
-        """Generic Exception from verify_question is propagated as-is."""
+        """Generic Exception from verify_question is captured on the check, not raised."""
         processor = self._make_processor_with_dummy_vlm_verifier()
-        processor.vlm_verifier = _RaisingVLMVerifier(Exception("VLM crashed"))  # type: ignore[assignment]
+        processor.vlm_verifier = cast(VLMVerifier, _RaisingVLMVerifier(Exception("VLM crashed")))
 
-        with self.assertRaises(Exception) as ctx:
-            await processor.process("test_clip", "test_video.mp4")
+        result = await processor.process("test_clip", "test_video.mp4")
+        self._assert_recorded_failure(result, "VLM crashed")
 
-        self.assertIn("VLM crashed", str(ctx.exception))
+    async def test_process_verify_question_one_failure_does_not_cancel_others(self) -> None:
+        """A single failing question must not cancel sibling _verify_one tasks (asyncio.gather).
+
+        ``_DummyQuestionGenerator`` returns two questions; the first verify call crashes and the
+        second succeeds. We assert the batch completes and the second check is still scored.
+        """
+        processor = self._make_processor_with_dummy_vlm_verifier()
+        processor.vlm_verifier = cast(
+            VLMVerifier,
+            _PartiallyFailingVLMVerifier(exceptions_in_order=[Exception("first verify crashed"), None]),
+        )
+
+        result = await processor.process("test_clip", "test_video.mp4")
+        self.assertEqual(len(result.checks), 2)
+        self.assertFalse(result.passed)
+        first, second = result.checks
+        self.assertFalse(first.passed)
+        self.assertIsNotNone(first.error)
+        self.assertIn("first verify crashed", str(first.error))
+        self.assertTrue(second.passed)
+        self.assertIsNone(second.error)
 
 
 class _DummyQuestionGenerator:
@@ -325,6 +355,28 @@ class _RaisingVLMVerifier:
         correct_answer: str,
     ) -> tuple[bool, str]:
         raise self._exc
+
+
+class _PartiallyFailingVLMVerifier:
+    """VLM verifier that raises ``exceptions_in_order[i]`` (or succeeds when ``None``) per call."""
+
+    def __init__(self, exceptions_in_order: list[BaseException | None]) -> None:
+        self._exceptions = exceptions_in_order
+        self._idx = 0
+
+    async def verify_question(
+        self,
+        augmented_video_path: str,
+        question: str,
+        options: dict,
+        correct_answer: str,
+    ) -> tuple[bool, str]:
+        idx = self._idx
+        self._idx += 1
+        exc = self._exceptions[idx] if idx < len(self._exceptions) else None
+        if exc is not None:
+            raise exc
+        return True, correct_answer
 
 
 if __name__ == "__main__":

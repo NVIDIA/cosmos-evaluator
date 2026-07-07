@@ -23,7 +23,7 @@ The implementation is split across:
 
 ## Prerequisites and Compute Requirements
 
-* **S3 Bucket and Credentials**: S3 is used to store the input videos for the hallucination checker. Set up the hallucination `.env` file with this information if you haven't already by following the instructions in the [Getting Started Guide](../getting-started.md#hallucination-check).
+* **S3 Bucket and Credentials**: S3 is used to store the input videos for the hallucination checker. Set up the hallucination `.env` file with this information if you haven't already by following the instructions in the [Getting Started Guide](../getting_started.md#hallucination-check).
 * **Checker Compute Requirements**: This checker container is CPU-only, and any linux machine will be able to run it. This checker is rather CPU-heavy, so machines with a more powerful CPU and more available CPU cores will be able to complete the checks faster, and run more requests in parallel.
 
 ## Inputs
@@ -38,7 +38,7 @@ It is simplest to use remote URIs such as `s3://...` for video inputs when testi
 
 ## Configuration
 
-Configuration lives in `checks/config.yaml` under `metropolis.hallucination`.
+Configuration lives in `checks/cosmos_evaluator.yaml` under `metropolis.hallucination`.
 
 This file acts as both the default configuration file for the CLI, as well as provides the default configuration values for the service container.
 
@@ -57,7 +57,7 @@ The service request also accepts an optional `verbose` value of `DEBUG`, `INFO`,
 
 ### Run the Checker
 
-> Note: Before running this command, ensure that you have already gone through the steps from the [Getting Started](../getting-started.md) and [Customization](../customization.md) guides. Both the .env file and the build system setup must be complete before this command will work.
+> Note: Before running this command, ensure that you have already gone through the steps from the [Getting Started](../getting_started.md) and [Customization](../customization.md) guides. Both the .env file and the build system setup must be complete before this command will work.
 
 From the `cosmos-evaluator` (repo root) directory, run this command:
 
@@ -72,7 +72,7 @@ The documented CLI supports these options:
 - **--clip-id** (optional): Clip identifier for the run. If omitted, the CLI generates a UUID automatically.
 - **--augmented-video-path** (required): URI to the augmented video file being evaluated.
 - **--original-video-path** (required): URI to the original reference video.
-- **--config** (optional): Configuration file name to load, without the `.yaml` extension. Defaults to `config`.
+- **--config** (optional): Configuration file name to load, without the `.yaml` extension. Defaults to `cosmos_evaluator`.
 - **--config-dir** (optional): Optional path to the directory containing the configuration file.
 - **--verbose** (optional): Logging level for the run. Supported values are `DEBUG`, `INFO`, `WARNING`, and `ERROR`. Defaults to `INFO`.
 - **--env-file** (optional): Path to the `.env` file to load before processing. Defaults to `checks/hallucination/.env`.
@@ -116,8 +116,8 @@ The service exposes these endpoints:
 The `POST /process` request body includes:
 
 * **clip_id** (required): This can be set to any arbitrary string, and is used to identify the video in the results
-* **original_video_path** (required): Remote path for the original video
-* **augmented_video_path** (required): Remote path for the augmented video
+* **original_video_url** (required): Remote path (or local/mounted path) for the original video
+* **augmented_video_url** (required): Remote path (or local/mounted path) for the augmented video
 * **config** (optional): Dictionary with any config values which should be altered from the default value. Defaults to {}.
 * **verbose** (optional): Logging level for the run. Supported values are `DEBUG`, `INFO`, `WARNING`, and `ERROR`. Defaults to `INFO`.
 
@@ -139,5 +139,5 @@ dazel run //services/hallucination:image_load
 Finally, run the loaded container:
 
 ```bash
-docker run --env-file=checks/hallucination/.env -p 8080:8080 hallucination-checker:1.0.0
+docker run --env-file=checks/hallucination/.env -p 8080:8080 hallucination-checker:1.1.0
 ```

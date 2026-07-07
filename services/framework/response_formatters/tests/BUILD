@@ -19,7 +19,6 @@ load("@rules_python//python:py_test.bzl", "py_test")
 py_test(
     name = "json_response_formatter_test",
     srcs = ["json_response_formatter_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services/framework/protocols:response_formatter",
         "//services/framework/response_formatters:json_response_formatter",
@@ -32,7 +31,6 @@ py_test(
 py_test(
     name = "streaming_response_formatter_test",
     srcs = ["streaming_response_formatter_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services/framework/protocols:response_formatter",
         "//services/framework/response_formatters:streaming_response_formatter",

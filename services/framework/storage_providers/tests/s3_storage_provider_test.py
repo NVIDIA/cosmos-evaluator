@@ -14,15 +14,18 @@
 # limitations under the License.
 
 import asyncio
-from datetime import datetime
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 import json
+from pathlib import Path
 import sys
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from botocore.exceptions import ClientError, NoCredentialsError
 import pytest
 
-from services.framework.protocols.storage_provider import StorageProvider
+from services.framework.protocols.storage_provider import StorageProvider, StorageUrls
 from services.framework.storage_providers.config import S3Config
 from services.framework.storage_providers.exceptions import (
     S3StorageError,
@@ -37,7 +40,7 @@ from services.framework.storage_providers.s3_storage_provider import S3StoragePr
 class TestS3Config:
     """Tests suite for S3Config."""
 
-    def test_config_initialization_minimal(self):
+    def test_config_initialization_minimal(self) -> None:
         """Tests S3Config with minimal required parameters."""
         config = S3Config(bucket_name="test-bucket")
 
@@ -48,12 +51,12 @@ class TestS3Config:
         assert config.storage_class == "STANDARD"
         assert config.key_prefix == ""
 
-    def test_config_key_prefix(self):
+    def test_config_key_prefix(self) -> None:
         """Tests S3Config key_prefix field."""
         config = S3Config(bucket_name="test-bucket", key_prefix="my/prefix/")
         assert config.key_prefix == "my/prefix/"
 
-    def test_config_initialization_full(self):
+    def test_config_initialization_full(self) -> None:
         """Tests S3Config with all parameters."""
         config = S3Config(
             bucket_name="test-bucket",
@@ -77,8 +80,11 @@ class TestS3Config:
         )
 
         assert config.bucket_name == "test-bucket"
+        assert config.aws_access_key_id is not None
         assert config.aws_access_key_id.get_secret_value() == "test-key"
+        assert config.aws_secret_access_key is not None
         assert config.aws_secret_access_key.get_secret_value() == "test-secret"
+        assert config.aws_session_token is not None
         assert config.aws_session_token.get_secret_value() == "test-token"
         assert config.region_name == "us-west-2"
         assert config.endpoint_url == "https://custom-s3.example.com"
@@ -95,7 +101,7 @@ class TestS3Config:
         assert config.storage_class == "REDUCED_REDUNDANCY"
         assert config.enable_versioning is True
 
-    def test_get_boto3_config(self):
+    def test_get_boto3_config(self) -> None:
         """Tests boto3 config generation."""
         config = S3Config(
             bucket_name="test-bucket",
@@ -116,7 +122,7 @@ class TestS3Config:
         assert boto3_config["use_ssl"] is False
         assert boto3_config["verify"] is False
 
-    def test_get_transfer_config(self):
+    def test_get_transfer_config(self) -> None:
         """Tests transfer config generation."""
         MULTIPART_THRESHOLD = 128 * 1024 * 1024
         MULTIPART_CHUNKSIZE = 32 * 1024 * 1024
@@ -141,31 +147,31 @@ class TestS3StorageProvider:
     """Tests suite for S3StorageProvider."""
 
     @pytest.fixture
-    def config(self):
+    def config(self) -> S3Config:
         """Provides a standard S3 config."""
         return S3Config(bucket_name="test-bucket", region_name="us-east-1")
 
     @pytest.fixture
-    def provider(self, config):
+    def provider(self, config: S3Config) -> S3StorageProvider:
         """Provides an S3 storage provider."""
         return S3StorageProvider(config)
 
     @pytest.fixture
-    def mock_client(self):
+    def mock_client(self) -> AsyncMock:
         """Provides a mock S3 client."""
         return AsyncMock()
 
-    def test_storage_provider_implements_protocol(self, provider):
+    def test_storage_provider_implements_protocol(self, provider: S3StorageProvider) -> None:
         assert isinstance(provider, StorageProvider)
 
-    def test_provider_initialization(self, provider, config):
+    def test_provider_initialization(self, provider: S3StorageProvider, config: S3Config) -> None:
         """Tests that provider initializes correctly."""
         assert provider.config == config
         assert provider._session is None
         assert provider._client is None
 
     @pytest.mark.asyncio
-    async def test_get_client_creation(self, provider):
+    async def test_get_client_creation(self, provider: S3StorageProvider) -> None:
         """Tests S3 client creation."""
         with patch("services.framework.storage_providers.s3_storage_provider.aioboto3") as mock_aioboto3:
             mock_session = AsyncMock()
@@ -184,7 +190,7 @@ class TestS3StorageProvider:
             mock_session.client.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_get_client_reuse(self, provider):
+    async def test_get_client_reuse(self, provider: S3StorageProvider) -> None:
         """Tests that S3 client is reused."""
         mock_client = AsyncMock()
         provider._client = mock_client
@@ -194,7 +200,7 @@ class TestS3StorageProvider:
         assert client == mock_client
 
     @pytest.mark.asyncio
-    async def test_concurrent_client_access(self, provider):
+    async def test_concurrent_client_access(self, provider: S3StorageProvider) -> None:
         """Tests that concurrent client access is properly synchronized."""
         with patch("services.framework.storage_providers.s3_storage_provider.aioboto3") as mock_aioboto3:
             mock_session = AsyncMock()
@@ -213,29 +219,71 @@ class TestS3StorageProvider:
             assert mock_session.client.call_count == 1
             assert all(c == mock_client for c in clients)
 
-    def test_full_key_no_prefix(self, provider):
+    def test_full_key_no_prefix(self, provider: S3StorageProvider) -> None:
         """Tests _full_key with no key_prefix configured."""
         assert provider._full_key("some/key.txt") == "some/key.txt"
 
-    def test_full_key_with_prefix(self):
+    def test_full_key_with_prefix(self) -> None:
         """Tests _full_key with key_prefix configured."""
         config = S3Config(bucket_name="test-bucket", key_prefix="my/prefix/")
         prov = S3StorageProvider(config)
         assert prov._full_key("file.json") == "my/prefix/file.json"
 
-    def test_full_key_empty_key(self):
+    def test_full_key_empty_key(self) -> None:
         """Tests _full_key with empty key."""
         config = S3Config(bucket_name="test-bucket", key_prefix="prefix/")
         prov = S3StorageProvider(config)
         assert prov._full_key("") == "prefix/"
 
+    def test_make_key_prefix_no_parts(self, provider: S3StorageProvider) -> None:
+        """No parts -> empty prefix."""
+        assert provider.make_key_prefix() == ""
+
+    def test_make_key_prefix_all_none(self, provider: S3StorageProvider) -> None:
+        """All None parts -> empty prefix."""
+        assert provider.make_key_prefix(None, None) == ""
+
+    def test_make_key_prefix_all_empty(self, provider: S3StorageProvider) -> None:
+        """All empty parts -> empty prefix."""
+        assert provider.make_key_prefix("", "") == ""
+
+    def test_make_key_prefix_only_slashes(self, provider: S3StorageProvider) -> None:
+        """Parts that strip to nothing are skipped (no stray '/')."""
+        assert provider.make_key_prefix("/", "//") == ""
+
+    def test_make_key_prefix_strips_leading_slash(self, provider: S3StorageProvider) -> None:
+        """Leading slashes on the user prefix are stripped (S3 keys are not absolute paths)."""
+        assert provider.make_key_prefix("/tmp/x", "egomotion", "cam_front") == "tmp/x/egomotion/cam_front/"
+
+    def test_make_key_prefix_strips_trailing_slash(self, provider: S3StorageProvider) -> None:
+        """Trailing slashes are normalised."""
+        assert provider.make_key_prefix("/tmp/x/", "egomotion", "cam_front") == "tmp/x/egomotion/cam_front/"
+
+    def test_make_key_prefix_relative_first_part(self, provider: S3StorageProvider) -> None:
+        """Relative first part joins normally."""
+        assert (
+            provider.make_key_prefix("my-team/run-42", "egomotion", "cam_front")
+            == "my-team/run-42/egomotion/cam_front/"
+        )
+
+    def test_make_key_prefix_skips_none_and_empty(self, provider: S3StorageProvider) -> None:
+        """None and empty parts are skipped without doubling separators."""
+        assert provider.make_key_prefix("foo", None, "bar", "", "baz") == "foo/bar/baz/"
+
+    def test_make_key_prefix_strips_repeated_slashes(self, provider: S3StorageProvider) -> None:
+        """Per-segment strip removes any number of leading/trailing slashes."""
+        assert provider.make_key_prefix("///foo///", "//bar//") == "foo/bar/"
+
+    def test_make_key_prefix_preserves_inner_slashes(self, provider: S3StorageProvider) -> None:
+        """Multi-level segments keep their inner slashes; only outer ones are stripped."""
+        assert provider.make_key_prefix("my-team/run-42") == "my-team/run-42/"
+
+    def test_make_key_prefix_single_segment_gets_trailing_slash(self, provider: S3StorageProvider) -> None:
+        assert provider.make_key_prefix("foo") == "foo/"
+
     @pytest.mark.asyncio
-    async def test_store_file_combines_upload_and_presign(self):
+    async def test_store_file_combines_upload_and_presign(self) -> None:
         """Tests store_file returns StorageUrls with raw and presigned URLs."""
-        from pathlib import Path
-
-        from services.framework.protocols.storage_provider import StorageUrls
-
         config = S3Config(bucket_name="test-bucket", key_prefix="output/")
         prov = S3StorageProvider(config)
 
@@ -259,7 +307,7 @@ class TestS3StorageProvider:
         mock_client.generate_presigned_url.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_store_applies_key_prefix(self, mock_client):
+    async def test_store_applies_key_prefix(self, mock_client: AsyncMock) -> None:
         """Tests that store() prepends key_prefix to the key."""
         config = S3Config(bucket_name="test-bucket", key_prefix="prefix/")
         prov = S3StorageProvider(config)
@@ -272,7 +320,7 @@ class TestS3StorageProvider:
         assert call_args.kwargs["Key"] == "prefix/file.txt"
 
     @pytest.mark.asyncio
-    async def test_exists_applies_key_prefix(self, mock_client):
+    async def test_exists_applies_key_prefix(self, mock_client: AsyncMock) -> None:
         """Tests that exists() prepends key_prefix to the key."""
         config = S3Config(bucket_name="test-bucket", key_prefix="prefix/")
         prov = S3StorageProvider(config)
@@ -285,7 +333,7 @@ class TestS3StorageProvider:
         assert call_args.kwargs["Key"] == "prefix/file.txt"
 
     @pytest.mark.asyncio
-    async def test_generate_presigned_url_applies_key_prefix(self, mock_client):
+    async def test_generate_presigned_url_applies_key_prefix(self, mock_client: AsyncMock) -> None:
         """Tests that generate_presigned_url() prepends key_prefix to the key."""
         config = S3Config(bucket_name="test-bucket", key_prefix="prefix/")
         prov = S3StorageProvider(config)
@@ -298,7 +346,7 @@ class TestS3StorageProvider:
         assert call_args.kwargs["Params"]["Key"] == "prefix/file.txt"
 
     @pytest.mark.asyncio
-    async def test_concurrent_store_operations(self, provider, mock_client):
+    async def test_concurrent_store_operations(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests that concurrent store operations work correctly."""
         provider._client = mock_client
         mock_client.put_object = AsyncMock()
@@ -310,43 +358,43 @@ class TestS3StorageProvider:
         assert len(results) == 10
         assert mock_client.put_object.call_count == 10
 
-    def test_prepare_data_for_storage_bytes(self, provider):
+    def test_prepare_data_for_storage_bytes(self, provider: S3StorageProvider) -> None:
         """Tests data preparation with bytes input."""
         data = b"test data"
         result = provider._prepare_data_for_storage(data)
         assert result == data
 
-    def test_prepare_data_for_storage_string(self, provider):
+    def test_prepare_data_for_storage_string(self, provider: S3StorageProvider) -> None:
         """Tests data preparation with string input."""
         data = "test string"
         result = provider._prepare_data_for_storage(data)
         assert result == data.encode("utf-8")
 
-    def test_prepare_data_for_storage_dict(self, provider):
+    def test_prepare_data_for_storage_dict(self, provider: S3StorageProvider) -> None:
         """Tests data preparation with dict input."""
         data = {"key": "value", "number": 42}
         result = provider._prepare_data_for_storage(data)
         expected = json.dumps(data, ensure_ascii=False).encode("utf-8")
         assert result == expected
 
-    def test_prepare_data_for_storage_list(self, provider):
+    def test_prepare_data_for_storage_list(self, provider: S3StorageProvider) -> None:
         """Tests data preparation with list input."""
         data = [1, 2, 3, "test"]
         result = provider._prepare_data_for_storage(data)
         expected = json.dumps(data, ensure_ascii=False).encode("utf-8")
         assert result == expected
 
-    def test_prepare_data_for_storage_other(self, provider):
+    def test_prepare_data_for_storage_other(self, provider: S3StorageProvider) -> None:
         """Tests data preparation with other types."""
         data = 42
         result = provider._prepare_data_for_storage(data)
         assert result == b"42"
 
-    def test_prepare_metadata(self, provider):
+    def test_prepare_metadata(self, provider: S3StorageProvider) -> None:
         """Tests metadata preparation."""
         metadata = {
             "user_id": "123",
-            "upload_time": datetime.now(),
+            "upload_time": datetime.now(tz=UTC),
             "tags": ["tag1", "tag2"],
             "complex_data": {"nested": "value"},
         }
@@ -358,7 +406,7 @@ class TestS3StorageProvider:
         assert "tags" in result
         assert "complex-data" in result
 
-    def test_prepare_metadata_empty(self, provider):
+    def test_prepare_metadata_empty(self, provider: S3StorageProvider) -> None:
         """Tests metadata preparation with empty input."""
         result = provider._prepare_metadata(None)
         assert result == {}
@@ -366,15 +414,15 @@ class TestS3StorageProvider:
         result = provider._prepare_metadata({})
         assert result == {}
 
-    def test_determine_content_type_string(self, provider):
+    def test_determine_content_type_string(self, provider: S3StorageProvider) -> None:
         """Tests content type determination for strings."""
         assert provider._determine_content_type("test", "key") == "text/plain; charset=utf-8"
 
-    def test_determine_content_type_dict(self, provider):
+    def test_determine_content_type_dict(self, provider: S3StorageProvider) -> None:
         """Tests content type determination for dicts."""
         assert provider._determine_content_type({"key": "value"}, "key") == "application/json; charset=utf-8"
 
-    def test_determine_content_type_by_extension(self, provider):
+    def test_determine_content_type_by_extension(self, provider: S3StorageProvider) -> None:
         """Tests content type determination by file extension."""
         assert provider._determine_content_type(b"data", "file.json") == "application/json"
         assert provider._determine_content_type(b"data", "file.txt") == "text/plain"
@@ -383,12 +431,12 @@ class TestS3StorageProvider:
         assert provider._determine_content_type(b"data", "file.png") == "image/png"
         assert provider._determine_content_type(b"data", "file.pdf") == "application/pdf"
 
-    def test_determine_content_type_default(self, provider):
+    def test_determine_content_type_default(self, provider: S3StorageProvider) -> None:
         """Tests default content type determination."""
         assert provider._determine_content_type(b"data", "unknown.unknownextension123") == "application/octet-stream"
 
     @pytest.mark.asyncio
-    async def test_store_success(self, provider, mock_client):
+    async def test_store_success(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests successful data storage."""
         provider._client = mock_client
         mock_client.put_object = AsyncMock()
@@ -406,7 +454,7 @@ class TestS3StorageProvider:
         assert call_args["StorageClass"] == "STANDARD"
 
     @pytest.mark.asyncio
-    async def test_store_with_metadata(self, provider, mock_client):
+    async def test_store_with_metadata(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests data storage with metadata."""
         provider._client = mock_client
         mock_client.put_object = AsyncMock()
@@ -423,7 +471,7 @@ class TestS3StorageProvider:
         assert call_args["Metadata"]["category"] == "test"
 
     @pytest.mark.asyncio
-    async def test_store_with_encryption(self, provider, mock_client):
+    async def test_store_with_encryption(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests data storage with server-side encryption."""
         provider.config.server_side_encryption = "AES256"
         provider._client = mock_client
@@ -435,7 +483,7 @@ class TestS3StorageProvider:
         assert call_args["ServerSideEncryption"] == "AES256"
 
     @pytest.mark.asyncio
-    async def test_store_with_kms_encryption(self, provider, mock_client):
+    async def test_store_with_kms_encryption(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests data storage with KMS encryption."""
         provider.config.server_side_encryption = "aws:kms"
         provider.config.kms_key_id = "test-key-id"
@@ -449,7 +497,7 @@ class TestS3StorageProvider:
         assert call_args["SSEKMSKeyId"] == "test-key-id"
 
     @pytest.mark.asyncio
-    async def test_store_with_custom_endpoint(self, provider, mock_client):
+    async def test_store_with_custom_endpoint(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests data storage with custom endpoint URL."""
         provider.config.endpoint_url = "https://custom-s3.example.com"
         provider._client = mock_client
@@ -460,14 +508,14 @@ class TestS3StorageProvider:
         assert result == "https://custom-s3.example.com/test-bucket/test/key.txt"
 
     @pytest.mark.asyncio
-    async def test_retrieve_json_data(self, provider, mock_client):
+    async def test_retrieve_json_data(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests retrieving JSON data."""
         provider._client = mock_client
 
         test_data = {"message": "test", "number": 42}
         json_data = json.dumps(test_data).encode("utf-8")
 
-        mock_response = {"Body": AsyncMock(), "ContentType": "application/json"}
+        mock_response: dict[str, Any] = {"Body": AsyncMock(), "ContentType": "application/json"}
         mock_response["Body"].read = AsyncMock(return_value=json_data)
         mock_client.get_object = AsyncMock(return_value=mock_response)
 
@@ -477,13 +525,13 @@ class TestS3StorageProvider:
         mock_client.get_object.assert_called_once_with(Bucket="test-bucket", Key="test/key.json")
 
     @pytest.mark.asyncio
-    async def test_retrieve_text_data(self, provider, mock_client):
+    async def test_retrieve_text_data(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests retrieving text data."""
         provider._client = mock_client
 
         test_data = "test string content"
 
-        mock_response = {"Body": AsyncMock(), "ContentType": "text/plain"}
+        mock_response: dict[str, Any] = {"Body": AsyncMock(), "ContentType": "text/plain"}
         mock_response["Body"].read = AsyncMock(return_value=test_data.encode("utf-8"))
         mock_client.get_object = AsyncMock(return_value=mock_response)
 
@@ -492,13 +540,13 @@ class TestS3StorageProvider:
         assert result == test_data
 
     @pytest.mark.asyncio
-    async def test_retrieve_binary_data(self, provider, mock_client):
+    async def test_retrieve_binary_data(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests retrieving binary data."""
         provider._client = mock_client
 
         test_data = b"binary data content"
 
-        mock_response = {"Body": AsyncMock(), "ContentType": "application/octet-stream"}
+        mock_response: dict[str, Any] = {"Body": AsyncMock(), "ContentType": "application/octet-stream"}
         mock_response["Body"].read = AsyncMock(return_value=test_data)
         mock_client.get_object = AsyncMock(return_value=mock_response)
 
@@ -507,7 +555,7 @@ class TestS3StorageProvider:
         assert result == test_data
 
     @pytest.mark.asyncio
-    async def test_delete_success(self, provider, mock_client):
+    async def test_delete_success(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests successful data deletion."""
         provider._client = mock_client
         mock_client.delete_object = AsyncMock()
@@ -518,7 +566,7 @@ class TestS3StorageProvider:
         mock_client.delete_object.assert_called_once_with(Bucket="test-bucket", Key="test/key.txt")
 
     @pytest.mark.asyncio
-    async def test_exists_true(self, provider, mock_client):
+    async def test_exists_true(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests exists check when object exists."""
         provider._client = mock_client
         mock_client.head_object = AsyncMock()
@@ -530,7 +578,7 @@ class TestS3StorageProvider:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("error_code", ["404", "NoSuchKey", "Not Found"])
-    async def test_exists_false(self, provider, mock_client, error_code):
+    async def test_exists_false(self, provider: S3StorageProvider, mock_client: AsyncMock, error_code: str) -> None:
         """Tests exists check when object doesn't exist."""
         provider._client = mock_client
 
@@ -542,7 +590,7 @@ class TestS3StorageProvider:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_list_keys(self, provider, mock_client):
+    async def test_list_keys(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests listing storage keys."""
         provider._client = mock_client
 
@@ -556,7 +604,7 @@ class TestS3StorageProvider:
             {},  # Empty page to end iteration
         ]
 
-        async def mock_paginate(*args, **kwargs):
+        async def mock_paginate(*args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
             for page in mock_pages:
                 yield page
 
@@ -570,14 +618,14 @@ class TestS3StorageProvider:
         mock_client.get_paginator.assert_called_once_with("list_objects_v2")
 
     @pytest.mark.asyncio
-    async def test_get_metadata(self, provider, mock_client):
+    async def test_get_metadata(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests getting object metadata."""
         provider._client = mock_client
 
         mock_response = {
             "ContentLength": 1024,
             "ContentType": "application/json",
-            "LastModified": datetime(2025, 1, 1, 12, 0, 0),
+            "LastModified": datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
             "ETag": '"abc123"',
             "StorageClass": "STANDARD",
             "ServerSideEncryption": "AES256",
@@ -597,7 +645,7 @@ class TestS3StorageProvider:
         assert metadata["version_id"] == "v1.0"
 
     @pytest.mark.asyncio
-    async def test_copy_success(self, provider, mock_client):
+    async def test_copy_success(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests successful object copy."""
         provider._client = mock_client
         mock_client.copy_object = AsyncMock()
@@ -614,7 +662,7 @@ class TestS3StorageProvider:
         assert call_args["Key"] == "dest/key.txt"
 
     @pytest.mark.asyncio
-    async def test_copy_with_metadata(self, provider, mock_client):
+    async def test_copy_with_metadata(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests object copy with new metadata."""
         provider._client = mock_client
         mock_client.copy_object = AsyncMock()
@@ -627,7 +675,7 @@ class TestS3StorageProvider:
         assert "new-field" in call_args["Metadata"]
 
     @pytest.mark.asyncio
-    async def test_generate_presigned_url(self, provider, mock_client):
+    async def test_generate_presigned_url(self, provider: S3StorageProvider, mock_client: AsyncMock) -> None:
         """Tests presigned URL generation."""
         provider._client = mock_client
         expected_url = "https://test-bucket.s3.amazonaws.com/test/key.txt?signature=..."
@@ -640,7 +688,7 @@ class TestS3StorageProvider:
             "get_object", Params={"Bucket": "test-bucket", "Key": "test/key.txt"}, ExpiresIn=3600
         )
 
-    def test_handle_s3_error_no_such_bucket(self, provider):
+    def test_handle_s3_error_no_such_bucket(self, provider: S3StorageProvider) -> None:
         """Tests S3 error handling for NoSuchBucket."""
         error_response = {"Error": {"Code": "NoSuchBucket", "Message": "Bucket does not exist"}}
         error = ClientError(error_response, "PutObject")
@@ -651,7 +699,7 @@ class TestS3StorageProvider:
         assert "Bucket 'test-bucket' does not exist" in str(exc_info.value)
         assert exc_info.value.aws_error_code == "NoSuchBucket"
 
-    def test_handle_s3_error_no_such_key(self, provider):
+    def test_handle_s3_error_no_such_key(self, provider: S3StorageProvider) -> None:
         """Tests S3 error handling for NoSuchKey."""
         error_response = {"Error": {"Code": "NoSuchKey", "Message": "Key does not exist"}}
         error = ClientError(error_response, "GetObject")
@@ -661,7 +709,7 @@ class TestS3StorageProvider:
 
         assert "Object 'test/key.txt' not found" in str(exc_info.value)
 
-    def test_handle_s3_error_access_denied(self, provider):
+    def test_handle_s3_error_access_denied(self, provider: S3StorageProvider) -> None:
         """Tests S3 error handling for AccessDenied."""
         error_response = {"Error": {"Code": "AccessDenied", "Message": "Access denied"}}
         error = ClientError(error_response, "PutObject")
@@ -671,7 +719,7 @@ class TestS3StorageProvider:
 
         assert "Access denied" in str(exc_info.value)
 
-    def test_handle_s3_error_quota_exceeded(self, provider):
+    def test_handle_s3_error_quota_exceeded(self, provider: S3StorageProvider) -> None:
         """Tests S3 error handling for QuotaExceeded."""
         error_response = {"Error": {"Code": "QuotaExceeded", "Message": "Quota exceeded"}}
         error = ClientError(error_response, "PutObject")
@@ -681,7 +729,7 @@ class TestS3StorageProvider:
 
         assert "Storage quota exceeded" in str(exc_info.value)
 
-    def test_handle_s3_error_no_credentials(self, provider):
+    def test_handle_s3_error_no_credentials(self, provider: S3StorageProvider) -> None:
         """Tests S3 error handling for NoCredentialsError."""
         error = NoCredentialsError()
 
@@ -691,7 +739,7 @@ class TestS3StorageProvider:
         assert "AWS credentials not found" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_close(self, provider):
+    async def test_close(self, provider: S3StorageProvider) -> None:
         """Tests closing the provider."""
         mock_client = AsyncMock()
         mock_client_ctx = AsyncMock()
@@ -708,7 +756,7 @@ class TestS3StorageProvider:
         assert provider._session is None
 
     @pytest.mark.asyncio
-    async def test_context_manager(self, provider):
+    async def test_context_manager(self, provider: S3StorageProvider) -> None:
         """Tests async context manager functionality."""
         with patch.object(provider, "close") as mock_close:
             async with provider as h:
@@ -716,7 +764,7 @@ class TestS3StorageProvider:
 
             mock_close.assert_called_once()
 
-    def test_multiple_provider_instances(self):
+    def test_multiple_provider_instances(self) -> None:
         """Tests that multiple provider instances work independently."""
         config1 = S3Config(bucket_name="bucket1", region_name="us-east-1")
         config2 = S3Config(bucket_name="bucket2", region_name="us-west-2")
@@ -734,7 +782,7 @@ class TestS3StorageProviderNewMethods:
     """Tests for newly added S3StorageProvider methods."""
 
     @pytest.fixture
-    def config(self):
+    def config(self) -> S3Config:
         """Provides a standard S3 config."""
         return S3Config(
             bucket_name="test-bucket",
@@ -744,21 +792,21 @@ class TestS3StorageProviderNewMethods:
         )
 
     @pytest.fixture
-    def provider(self, config):
+    def provider(self, config: S3Config) -> S3StorageProvider:
         """Provides an S3 storage provider."""
         return S3StorageProvider(config)
 
     @pytest.fixture
-    def mock_client(self):
+    def mock_client(self) -> AsyncMock:
         """Provides a mock S3 client."""
         return AsyncMock()
 
-    def test_default_constants(self):
+    def test_default_constants(self) -> None:
         """Tests default class constants."""
         assert S3StorageProvider.DEFAULT_PRESIGNED_URL_EXPIRATION == 43200
 
     @pytest.mark.asyncio
-    async def test_upload_file(self, provider, mock_client, tmp_path):
+    async def test_upload_file(self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path) -> None:
         """Tests uploading a file from disk."""
         provider._client = mock_client
         mock_client.upload_fileobj = AsyncMock()
@@ -777,7 +825,9 @@ class TestS3StorageProviderNewMethods:
         assert call_args[1]["ExtraArgs"]["ContentType"] == "application/json"
 
     @pytest.mark.asyncio
-    async def test_upload_file_with_content_disposition(self, provider, mock_client, tmp_path):
+    async def test_upload_file_with_content_disposition(
+        self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path
+    ) -> None:
         """Tests uploading a file with content disposition."""
         provider._client = mock_client
         mock_client.upload_fileobj = AsyncMock()
@@ -793,7 +843,7 @@ class TestS3StorageProviderNewMethods:
         assert call_args[1]["ExtraArgs"]["ContentDisposition"] == "attachment"
 
     @pytest.mark.asyncio
-    async def test_download_file(self, provider, mock_client, tmp_path):
+    async def test_download_file(self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path) -> None:
         """Tests downloading a file to disk."""
         provider._client = mock_client
         mock_client.download_fileobj = AsyncMock()
@@ -808,7 +858,9 @@ class TestS3StorageProviderNewMethods:
         assert call_args[0][1] == "results/test.json"
 
     @pytest.mark.asyncio
-    async def test_download_file_creates_parent_dirs(self, provider, mock_client, tmp_path):
+    async def test_download_file_creates_parent_dirs(
+        self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path
+    ) -> None:
         """Tests that download_file creates parent directories."""
         provider._client = mock_client
         mock_client.download_fileobj = AsyncMock()
@@ -819,7 +871,9 @@ class TestS3StorageProviderNewMethods:
         assert destination.parent.exists()
 
     @pytest.mark.asyncio
-    async def test_generate_presigned_url_from_s3_url(self, provider, mock_client):
+    async def test_generate_presigned_url_from_s3_url(
+        self, provider: S3StorageProvider, mock_client: AsyncMock
+    ) -> None:
         """Tests generating presigned URL from an S3 URL."""
         provider._client = mock_client
         expected_url = "https://test-bucket.s3.amazonaws.com/path/file.mp4?signature=..."
@@ -831,7 +885,9 @@ class TestS3StorageProviderNewMethods:
         mock_client.generate_presigned_url.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_generate_presigned_url_from_virtual_hosted_url(self, provider, mock_client):
+    async def test_generate_presigned_url_from_virtual_hosted_url(
+        self, provider: S3StorageProvider, mock_client: AsyncMock
+    ) -> None:
         """Tests generating presigned URL from a virtual-hosted S3 URL."""
         provider._client = mock_client
         expected_url = "https://presigned.url"
@@ -844,7 +900,32 @@ class TestS3StorageProviderNewMethods:
         assert result == expected_url
 
     @pytest.mark.asyncio
-    async def test_download_from_url_presigned(self, provider, tmp_path):
+    async def test_generate_presigned_url_from_s3_url_uses_bucket_from_url(
+        self, provider: S3StorageProvider, mock_client: AsyncMock
+    ) -> None:
+        """The bucket parsed from the URL must override ``self.config.bucket_name``.
+
+        Regression test: this method previously presigned against
+        ``self.config.bucket_name``, which meant arbitrary S3 URLs could not
+        be downloaded by an ``S3StorageProvider`` configured for a different
+        bucket. Now that the input download path can point at any S3 bucket
+        independently of the provider's output bucket, we must use the
+        bucket parsed out of the URL.
+        """
+        provider._client = mock_client
+        mock_client.generate_presigned_url = AsyncMock(return_value="https://presigned.url")
+
+        # Provider is configured for ``test-bucket`` (see config fixture above)
+        # but the URL points at a different bucket entirely.
+        await provider.generate_presigned_url_from_s3_url("s3://other-bucket/path/file.mp4")
+
+        mock_client.generate_presigned_url.assert_called_once()
+        params = mock_client.generate_presigned_url.call_args.kwargs["Params"]
+        assert params["Bucket"] == "other-bucket", "Should presign against the URL's bucket, not config.bucket_name"
+        assert params["Key"] == "path/file.mp4"
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_presigned(self, provider: S3StorageProvider, tmp_path: Path) -> None:
         """Tests downloading from a presigned URL."""
         destination = tmp_path / "downloaded.mp4"
         presigned_url = (
@@ -855,9 +936,10 @@ class TestS3StorageProviderNewMethods:
         )
 
         mock_response = AsyncMock()
+        mock_response.status = 200
         mock_response.raise_for_status = MagicMock()
 
-        async def mock_iter_chunked(size):
+        async def mock_iter_chunked(size: int) -> AsyncIterator[bytes]:
             yield b"video data chunk 1"
             yield b"video data chunk 2"
 
@@ -886,7 +968,89 @@ class TestS3StorageProviderNewMethods:
         assert destination.read_bytes() == b"video data chunk 1video data chunk 2"
 
     @pytest.mark.asyncio
-    async def test_download_from_url_raw_s3(self, provider, mock_client, tmp_path):
+    async def test_download_from_url_sets_inactivity_timeout(self, provider: S3StorageProvider, tmp_path: Path) -> None:
+        """ClientSession is built with an inactivity (sock_read) timeout instead of aiohttp's default total cap."""
+        destination = tmp_path / "f.bin"
+        url = "https://bucket.s3.amazonaws.com/f.bin?X-Amz-Signature=abc"
+
+        mock_response = AsyncMock()
+        mock_response.status = 200  # range not honored -> single-stream path
+        mock_response.raise_for_status = MagicMock()
+
+        async def iter_chunked(size: int) -> AsyncIterator[bytes]:
+            yield b"data"
+
+        mock_response.content.iter_chunked = iter_chunked
+        get_cm = AsyncMock(__aenter__=AsyncMock(return_value=mock_response), __aexit__=AsyncMock(return_value=None))
+        mock_session = AsyncMock()
+        mock_session.get = MagicMock(return_value=get_cm)
+        session_cm = AsyncMock(__aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=None))
+
+        with patch(
+            "services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession",
+            return_value=session_cm,
+        ) as mock_client_session:
+            await provider.download_from_url(url, destination)
+
+        timeout = mock_client_session.call_args.kwargs["timeout"]
+        assert timeout.total is None, "must disable aiohttp's default 300s total cap"
+        assert timeout.sock_read == provider.config.download_sock_read_timeout
+        assert timeout.sock_connect == provider.config.download_sock_connect_timeout
+        assert destination.read_bytes() == b"data"
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_multipart_reassembles(self, tmp_path: Path) -> None:
+        """A range-capable, over-threshold object is fetched via concurrent ranged GETs and reassembled byte-exact."""
+        payload = bytes(range(256)) * 4096  # 1 MiB of deterministic bytes
+        total = len(payload)
+        # Tiny threshold + chunk so the download fans out into many parts.
+        config = S3Config(bucket_name="test-bucket", multipart_threshold=1024, multipart_chunksize=4096)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "big.bin"
+        url = "https://bucket.s3.amazonaws.com/big.bin?X-Amz-Signature=abc"
+
+        def make_cm(status: int, headers: dict[str, str], body: bytes) -> AsyncMock:
+            response = AsyncMock()
+            response.status = status
+            response.headers = headers
+            response.raise_for_status = MagicMock()
+
+            async def iter_chunked(size: int) -> AsyncIterator[bytes]:
+                for i in range(0, len(body), size):
+                    yield body[i : i + size]
+
+            response.content.iter_chunked = iter_chunked
+            return AsyncMock(__aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=None))
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            assert allow_redirects is False, "download GETs must not follow redirects (SSRF guard)"
+            byte_range = (headers or {}).get("Range", "")
+            assert byte_range.startswith("bytes="), "every GET in the ranged path must carry a Range header"
+            start_s, end_s = byte_range[len("bytes=") :].split("-")
+            start, end = int(start_s), int(end_s)
+            if (start, end) == (0, 0):  # size probe
+                return make_cm(206, {"Content-Range": f"bytes 0-0/{total}"}, payload[0:1])
+            return make_cm(206, {"Content-Range": f"bytes {start}-{end}/{total}"}, payload[start : end + 1])
+
+        mock_session = AsyncMock()
+        mock_session.get = MagicMock(side_effect=session_get)
+        session_cm = AsyncMock(__aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=None))
+
+        with patch(
+            "services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession",
+            return_value=session_cm,
+        ):
+            result = await provider.download_from_url(url, destination)
+
+        assert result == destination
+        assert destination.read_bytes() == payload
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_raw_s3(
+        self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path
+    ) -> None:
         """Tests downloading from a raw S3 URL (generates presigned first)."""
         provider._client = mock_client
         destination = tmp_path / "downloaded.mp4"
@@ -895,9 +1059,10 @@ class TestS3StorageProviderNewMethods:
         mock_client.generate_presigned_url = AsyncMock(return_value="https://presigned.url/path/file.mp4?sig=abc")
 
         mock_response = AsyncMock()
+        mock_response.status = 200
         mock_response.raise_for_status = MagicMock()
 
-        async def mock_iter_chunked(size):
+        async def mock_iter_chunked(size: int) -> AsyncIterator[bytes]:
             yield b"data"
 
         mock_response.content.iter_chunked = mock_iter_chunked
@@ -924,7 +1089,89 @@ class TestS3StorageProviderNewMethods:
         assert result == destination
         mock_client.generate_presigned_url.assert_called_once()
 
-    def test_from_settings(self):
+    @pytest.mark.asyncio
+    async def test_download_from_url_rejects_redirect(self, provider: S3StorageProvider, tmp_path: Path) -> None:
+        """A 3xx on the download is refused, not followed — a redirect can't bypass the SSRF check (TOCTOU guard)."""
+        destination = tmp_path / "redirected.mp4"
+        url = "https://bucket.s3.amazonaws.com/file.mp4?X-Amz-Signature=abc"
+
+        mock_response = AsyncMock()
+        mock_response.status = 302  # a redirect to a (potentially private) target
+        mock_response.headers = {}
+        mock_response.raise_for_status = MagicMock()
+        get_cm = AsyncMock(__aenter__=AsyncMock(return_value=mock_response), __aexit__=AsyncMock(return_value=None))
+        mock_session = AsyncMock()
+        mock_session.get = MagicMock(return_value=get_cm)
+        session_cm = AsyncMock(__aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=None))
+
+        with (
+            patch(
+                "services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession",
+                return_value=session_cm,
+            ),
+            pytest.raises(S3StorageError, match="redirect"),
+        ):
+            await provider.download_from_url(url, destination)
+
+        # The GET was issued with redirects disabled, and the refused 3xx left no file behind.
+        assert mock_session.get.call_args.kwargs.get("allow_redirects") is False
+        assert not destination.exists()
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_local_absolute_path(
+        self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path
+    ) -> None:
+        """Local absolute paths bypass boto3/aiohttp and are symlinked into destination."""
+        provider._client = mock_client
+        mock_client.generate_presigned_url = AsyncMock()
+        src = tmp_path / "src.bin"
+        src.write_bytes(b"local-path-payload")
+        destination = tmp_path / "out" / "downloaded.bin"
+
+        with patch(
+            "services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession"
+        ) as mock_session_cls:
+            result = await provider.download_from_url(str(src), destination)
+
+        assert result == destination
+        assert destination.is_symlink()
+        assert destination.read_bytes() == b"local-path-payload"
+        mock_session_cls.assert_not_called()
+        mock_client.generate_presigned_url.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_file_uri(
+        self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path
+    ) -> None:
+        """``file://`` URIs are treated like local paths - no network calls."""
+        provider._client = mock_client
+        mock_client.generate_presigned_url = AsyncMock()
+        src = tmp_path / "src.bin"
+        src.write_bytes(b"file-uri-payload")
+        destination = tmp_path / "downloaded.bin"
+
+        with patch(
+            "services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession"
+        ) as mock_session_cls:
+            result = await provider.download_from_url(f"file://{src}", destination)
+
+        assert result == destination
+        assert destination.is_symlink()
+        assert destination.read_bytes() == b"file-uri-payload"
+        mock_session_cls.assert_not_called()
+        mock_client.generate_presigned_url.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_local_missing_source_raises(
+        self, provider: S3StorageProvider, tmp_path: Path
+    ) -> None:
+        """A local URL pointing at a missing file raises FileNotFoundError, not S3StorageError."""
+        destination = tmp_path / "downloaded.bin"
+
+        with pytest.raises(FileNotFoundError):
+            await provider.download_from_url(str(tmp_path / "does-not-exist.bin"), destination)
+
+    def test_from_settings(self) -> None:
         """Tests factory method from_settings."""
         mock_settings = MagicMock()
         mock_settings.storage_access_key = "test-access-key"
@@ -939,7 +1186,7 @@ class TestS3StorageProviderNewMethods:
         assert provider.config.bucket_name == "my-bucket"
         assert provider.config.region_name == "us-west-2"
 
-    def test_from_settings_default_region(self):
+    def test_from_settings_default_region(self) -> None:
         """Tests from_settings with no region falls back to us-east-1."""
         mock_settings = MagicMock()
         mock_settings.storage_access_key = "test-access-key"

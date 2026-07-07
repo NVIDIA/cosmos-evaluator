@@ -22,7 +22,6 @@ get_projected_mask() interface.
 """
 
 from abc import ABC, abstractmethod
-from typing import Tuple
 
 import numpy as np
 from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
@@ -35,7 +34,17 @@ class RDSGeometry(ABC):
     All RDS geometry types (Cuboid, Polyline, Surface) inherit from this class
     and must implement the get_projected_mask() method for projecting the
     geometry into image space.
+
+    Subclasses also expose a ``world_distance(other)`` method used by the static
+    object tracker to associate per-frame detections with canonical or
+    previously-seen tracks. The default implementation returns ``+inf`` so
+    cross-type comparisons never match; each concrete subclass overrides
+    ``world_distance`` for instances of its own type and falls back to ``+inf``
+    otherwise. Each subclass also exposes ``MATCH_GATE_METERS`` as the default
+    upper bound for a match in tracking.
     """
+
+    MATCH_GATE_METERS: float = float("inf")
 
     @abstractmethod
     def get_projected_mask(
@@ -44,7 +53,7 @@ class RDSGeometry(ABC):
         camera_model: CameraBase,
         image_width: int,
         image_height: int,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute a binary mask and depth mask of the projected geometry in image space.
 
@@ -62,3 +71,42 @@ class RDSGeometry(ABC):
                   Pixels outside the mask have value inf.
         """
         raise NotImplementedError("Subclasses must implement get_projected_mask()")
+
+    def world_distance(self, other: "RDSGeometry") -> float:
+        """
+        Compute a scalar distance between two geometries in world coordinates,
+        used to associate static detections across frames.
+
+        The default implementation returns ``+inf`` so cross-type comparisons do
+        not match. Each concrete subclass overrides this for instances of its
+        own type, returning a finite value when the geometries are comparable
+        and falling back to ``+inf`` otherwise.
+
+        Args:
+            other: Another geometry to compare against.
+
+        Returns:
+            A non-negative distance, or ``+inf`` for incompatible types.
+        """
+        return float("inf")
+
+    def in_frame_fraction(
+        self,
+        camera_to_world_pose: np.ndarray,
+        camera_model: CameraBase,
+        image_width: int,
+        image_height: int,
+    ) -> float:
+        """
+        Fraction of the projected geometry's bounding box inside the image frame.
+
+        Returns the share of the projected bounding box that lies within
+        ``[0, W-1] x [0, H-1]`` — ``1.0`` when fully in-frame, smaller when truncated by
+        the frame edge, ``0.0`` when it does not project. This is a
+        projected-bounding-box fraction, not a visible-surface fraction.
+
+        The base implementation returns ``1.0`` so geometries without a meaningful
+        frame-edge concept are never gated; only concrete types that can be truncated
+        (e.g. :class:`Cuboid`) override it.
+        """
+        return 1.0

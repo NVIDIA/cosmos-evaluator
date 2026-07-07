@@ -6,16 +6,17 @@ This document will show you how to get started with running the different checke
 
 ## What's Included
 
-This release includes four evaluation checks and the service framework to run them:
+This release includes three evaluation checks and the service framework to run them:
 
 | Check | What It Does |
 |-------|-------------|
 | **Hallucination Check** | This checker looks for hallucinated movement in an augmented video. It compares movement masks between original and augmented videos, and detects new hallucinated moving objects, or removed moving objects in the augmented video. |
-| **Obstacle Check** | Evaluates object detection correspondence between world model ground truth and generated video. Scores how well objects (vehicles, pedestrians, infrastructure) in the generated video match their expected positions. |
-| **VLM Preset Check** | Uses a Vision-Language Model to verify that generated video matches specified environment conditions (weather, time of day, geography, road surface). |
+| **Objects Check** | Evaluates object detection correspondence between world model ground truth and generated video. Scores how well objects (vehicles, pedestrians, infrastructure) in the generated video match their expected positions. |
 | **Attribute Verification Check** | Uses a Vision-Language Model to verify that the augmented video contains certain attributes using a LLM question-and-answer based approach. |
 
 All checks are available as **REST API microservices** using the included service framework. They can also be used programmatically via their Python APIs. Advanced users can build custom checks on top of the framework.
+
+Beyond running checkers individually, the release also includes an **orchestration layer**: an **Arbitrator** service that coordinates multiple checkers per request, a **Database REST API** for durable result recording, and a **PostgreSQL** container for storage. See the [Orchestration Layer guide](docs/services/orchestration.md) for details.
 
 ## Architecture Diagram
 
@@ -23,7 +24,7 @@ All checks are available as **REST API microservices** using the included servic
 
 ## Getting Started
 
-To get started with the Cosmos Evaluator, and for more information about what is offered, please visit the documentation in the [Getting Started Guide](docs/getting-started.md).
+To get started with the Cosmos Evaluator, and for more information about what is offered, please visit the documentation in the [Getting Started Guide](docs/getting_started.md).
 
 Other documentation for this repository may be found under the docs/ directory.
 

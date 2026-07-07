@@ -13,11 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
     name = "bazel_test",
     srcs = ["bazel_test.py"],
-    tags = ["no-mypy"],
     deps = ["//utils:bazel"],
+)
+
+py_test(
+    name = "utils_s3_test",
+    srcs = ["utils_s3_test.py"],
+    deps = [
+        "//utils:s3",
+        requirement("boto3"),
+    ],
 )

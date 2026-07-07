@@ -1,0 +1,28 @@
+load("@pypi//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
+
+py_library(
+    name = "utils",
+    srcs = [
+        "third_party/detectron2/utils/file_io.py",
+        "third_party/detectron2/utils/registry.py",
+    ],
+    imports = ["third_party"],
+)
+
+py_library(
+    name = "config",
+    srcs = [
+        "third_party/detectron2/config/instantiate.py",
+        "third_party/detectron2/config/lazy.py",
+    ],
+    imports = ["third_party"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":utils",
+        requirement("cloudpickle"),
+        requirement("fvcore"),
+        requirement("omegaconf"),
+        requirement("pyyaml"),
+    ],
+)

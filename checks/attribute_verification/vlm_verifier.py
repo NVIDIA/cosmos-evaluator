@@ -19,9 +19,10 @@ import logging
 import os
 import re
 import shutil
-import sys
+import subprocess
 import tempfile
 import time
+from typing import ClassVar
 
 import multistorageclient as msc
 import openai
@@ -30,16 +31,16 @@ from openai.types.chat import ChatCompletionMessageParam
 
 from checks.attribute_verification.common import validate_and_cast_config_params
 
-# OpenCV's loader can recurse under PEX layouts unless it replaces sys.path[0].
-sys.OpenCV_REPLACE_SYS_PATH_0 = True  # type: ignore[attr-defined]
-import cv2  # noqa: E402
+# Hard cap on the ffmpeg first-frame extraction so a stuck or corrupt input cannot hang the verifier (and, by extension,
+# the inflight request) indefinitely.
+_FFMPEG_TIMEOUT_SECONDS = 30
 
 
 class VLMVerifier:
     """Verify video attributes using VLM on first frame."""
 
     # Define expected parameter types for validation
-    _PARAM_TYPES = {
+    _PARAM_TYPES: ClassVar[dict[str, type]] = {
         "retry": int,
         "temperature": float,
         "top_p": float,
@@ -78,7 +79,7 @@ class VLMVerifier:
         }
 
         self.logger = logger
-        self.logger.info(f"Initializing VLMVerifier with params: {params}")
+        self.logger.info("Initializing VLMVerifier with params: %s", params)
         validated_params = validate_and_cast_config_params(params, self._PARAM_TYPES, logger)
 
         self.system_prompt = validated_params["system_prompt"]
@@ -128,8 +129,8 @@ class VLMVerifier:
             "endpoint": endpoint,
             "model": model,
         }
-        logger.info(f"Config params: {config_params}")
-        logger.info(f"Creating VLMVerifier from config with params: {params}")
+        logger.info("Config params: %s", config_params)
+        logger.info("Creating VLMVerifier from config with params: %s", params)
 
         validated_params = validate_and_cast_config_params(params, cls._PARAM_TYPES, logger)
 
@@ -148,7 +149,11 @@ class VLMVerifier:
 
     def _extract_first_frame(self, video_path: str, output_image_path: str) -> bool:
         """
-        Extract the first frame from a video file.
+        Extract the first frame from a video file using the repo's packaged FFmpeg binary.
+
+        We shell out to ``ffmpeg`` (the LGPL 8.1.2 NVENC/OpenH264 build packaged in
+        cosmos_eval/third_party/ffmpeg and shipped on PATH via //services:ffmpeg_layer) instead of opencv's
+        bundled decoder, so this checker shares a single, controlled FFmpeg build with the other AV checkers.
 
         Args:
             video_path: Path to the video file
@@ -158,28 +163,47 @@ class VLMVerifier:
             bool: True if successful, False otherwise
         """
         try:
-            # Open the video file
-            cap = cv2.VideoCapture(video_path)
+            result = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    video_path,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "2",
+                    output_image_path,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_FFMPEG_TIMEOUT_SECONDS,
+            )
 
-            if not cap.isOpened():
-                self.logger.error(f"Failed to open video: {video_path}")
+            if result.returncode != 0:
+                self.logger.error("ffmpeg failed to extract first frame from %s: %s", video_path, result.stderr.strip())
                 return False
 
-            # Read the first frame
-            ret, frame = cap.read()
-            cap.release()
-
-            if not ret:
-                self.logger.error(f"Failed to read first frame from: {video_path}")
+            if not os.path.exists(output_image_path) or os.path.getsize(output_image_path) == 0:
+                self.logger.error("ffmpeg produced no output frame for: %s", video_path)
                 return False
 
-            # Save the frame as an image
-            cv2.imwrite(output_image_path, frame)
-            self.logger.debug(f"Extracted first frame to: {output_image_path}")
+            self.logger.debug("Extracted first frame to: %s", output_image_path)
             return True
 
-        except Exception as e:
-            self.logger.error(f"Error extracting first frame: {e}")
+        except subprocess.TimeoutExpired:
+            self.logger.error(
+                "ffmpeg timed out after %ss extracting first frame from %s", _FFMPEG_TIMEOUT_SECONDS, video_path
+            )
+            return False
+        except (OSError, subprocess.SubprocessError):
+            self.logger.exception("Error extracting first frame")
             return False
 
     def _format_question(self, question: str, options: dict) -> str:
@@ -221,17 +245,17 @@ class VLMVerifier:
         def _prepare_frame() -> str:
             """Download video and extract first frame; return base64-encoded JPEG bytes."""
             if not msc.is_file(video_path):
-                raise Exception(f"Video file not found: {video_path}")
+                raise FileNotFoundError(f"Video file not found: {video_path}")
 
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_video_path = os.path.join(temp_dir, "video.mp4")
                 with msc.open(video_path, "rb") as src, open(temp_video_path, "wb") as dst:
                     shutil.copyfileobj(src, dst)
-                self.logger.debug(f"Downloaded video to {temp_video_path}")
+                self.logger.debug("Downloaded video to %s", temp_video_path)
 
                 temp_image_path = os.path.join(temp_dir, "first_frame.jpg")
                 if not self._extract_first_frame(temp_video_path, temp_image_path):
-                    raise Exception("Failed to extract first frame from video")
+                    raise RuntimeError("Failed to extract first frame from video")
 
                 with open(temp_image_path, "rb") as image_file:
                     return base64.b64encode(image_file.read()).decode()
@@ -255,7 +279,7 @@ class VLMVerifier:
                     },
                 ]
 
-                self.logger.info(f"VLM endpoint call starting (model={self.model})")
+                self.logger.info("VLM endpoint call starting (model=%s)", self.model)
                 _vlm_t0 = time.perf_counter()
                 chat_response = await self.client.chat.completions.create(
                     model=self.model,
@@ -266,12 +290,12 @@ class VLMVerifier:
                     max_tokens=self.max_tokens,
                     stream=self.stream,
                 )
-                self.logger.info(f"VLM endpoint call completed in {(time.perf_counter() - _vlm_t0) * 1000:.0f}ms")
+                self.logger.info("VLM endpoint call completed in %.0fms", (time.perf_counter() - _vlm_t0) * 1000)
                 assistant_message = chat_response.choices[0].message
-                self.logger.debug(f"VLM response: {assistant_message.content}")
+                self.logger.debug("VLM response: %s", assistant_message.content)
 
                 if assistant_message.content is None:
-                    raise Exception("Unable to get content from VLM response")
+                    raise RuntimeError("Unable to get content from VLM response")
                 # Extract answer - look for single letter A, B, C, or D
                 answer_match = re.search(r"\b([A-D])\b", assistant_message.content.upper())
                 if answer_match:
@@ -281,13 +305,13 @@ class VLMVerifier:
                     vlm_answer = assistant_message.content.strip().upper()
                     if vlm_answer not in ["A", "B", "C", "D"]:
                         self.logger.warning(
-                            f"Could not parse clear answer from VLM response: {assistant_message.content}"
+                            "Could not parse clear answer from VLM response: %s", assistant_message.content
                         )
                         vlm_answer = "UNKNOWN"
 
                 is_correct = vlm_answer == correct_answer.upper()
                 self.logger.debug(
-                    f"Question verification: expected={correct_answer}, got={vlm_answer}, correct={is_correct}"
+                    "Question verification: expected=%s, got=%s, correct=%s", correct_answer, vlm_answer, is_correct
                 )
 
                 return is_correct, vlm_answer
@@ -303,15 +327,17 @@ class VLMVerifier:
                 if retries_remaining > 0:
                     retries_remaining -= 1
                     self.logger.info(
-                        f"Retrying failed call to VLM. Retries remaining: {retries_remaining}/{self.max_retries}"
+                        "Retrying failed call to VLM. Retries remaining: %s/%s", retries_remaining, self.max_retries
                     )
                     # Continue the while loop to retry
                 else:
                     self.logger.exception(
-                        f"Max retries reached. VLM failed to verify question after {self.max_retries + 1} total attempts",
+                        "Max retries reached. VLM failed to verify question after %s total attempts",
+                        self.max_retries + 1,
                         exc_info=False,
                     )
                     raise RuntimeError(
-                        f"Max retries reached. VLM failed to verify question after {self.max_retries + 1} total attempts"
+                        f"Max retries reached. VLM failed to verify question after "
+                        f"{self.max_retries + 1} total attempts"
                     ) from e
         return False, "UNKNOWN"

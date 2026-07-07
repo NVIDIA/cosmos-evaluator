@@ -13,11 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import datetime, timezone
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
 import json
-from typing import Any, AsyncIterator, Dict, Iterator, Optional, Union
+import os
+from typing import Any
 
 import aiofiles
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .json_response_formatter import JsonResponseFormatter
@@ -39,7 +42,7 @@ class StreamingResponseFormatter:
         self.newline_delimited = newline_delimited
         self._json_formatter = JsonResponseFormatter()
 
-    async def format_success(self, data: Any, metadata: Optional[Dict[str, Any]] = None) -> StreamingResponse:
+    async def format_success(self, data: Any, metadata: dict[str, Any] | None = None) -> StreamingResponse:
         """Formats successful streaming response.
 
         Args:
@@ -50,18 +53,18 @@ class StreamingResponseFormatter:
             StreamingResponse with data chunks
         """
 
-        async def generate_chunks():
+        async def generate_chunks() -> AsyncIterator[bytes]:
             # Send metadata first if enabled and provided
             if self.include_metadata and metadata:
                 metadata_chunk = {
                     "type": "metadata",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                     "metadata": metadata,
                 }
                 yield self._format_chunk(metadata_chunk)
 
             # Send start marker
-            start_chunk = {"type": "start", "timestamp": datetime.now(timezone.utc).isoformat()}
+            start_chunk = {"type": "start", "timestamp": datetime.now(UTC).isoformat()}
             yield self._format_chunk(start_chunk)
 
             # Stream data
@@ -87,7 +90,7 @@ class StreamingResponseFormatter:
             # Send end marker
             end_chunk = {
                 "type": "end",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "total_chunks": chunk_count,
             }
             yield self._format_chunk(end_chunk)
@@ -126,10 +129,10 @@ class StreamingResponseFormatter:
             StreamingResponse with progress updates
         """
 
-        async def generate_progress():
+        async def generate_progress() -> AsyncIterator[bytes]:
             progress_chunk = {
                 "type": "progress",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "progress": {
                     "percentage": min(100.0, max(0.0, progress)),
                     "message": message,
@@ -148,7 +151,7 @@ class StreamingResponseFormatter:
         """Gets content type for streaming responses."""
         return "application/x-ndjson"
 
-    def _format_chunk(self, chunk: Dict[str, Any]) -> bytes:
+    def _format_chunk(self, chunk: dict[str, Any]) -> bytes:
         """Formats a single chunk for streaming.
 
         Args:
@@ -163,7 +166,7 @@ class StreamingResponseFormatter:
         return json_str.encode("utf-8")
 
     async def format_server_sent_events(
-        self, data: Union[AsyncIterator[Any], Iterator[Any]], event_type: str = "data", retry_ms: Optional[int] = None
+        self, data: AsyncIterator[Any] | Iterator[Any], event_type: str = "data", retry_ms: int | None = None
     ) -> StreamingResponse:
         """Formats Server-Sent Events (SSE) response.
 
@@ -176,10 +179,10 @@ class StreamingResponseFormatter:
             StreamingResponse formatted for SSE
         """
 
-        async def generate_sse():
+        async def generate_sse() -> AsyncIterator[bytes]:
             # Send retry directive if specified
             if retry_ms is not None:
-                yield f"retry: {retry_ms}\n\n".encode("utf-8")
+                yield f"retry: {retry_ms}\n\n".encode()
 
             # Stream events
             event_id = 0
@@ -229,40 +232,37 @@ class StreamingResponseFormatter:
     ) -> StreamingResponse:
         """Formats chunked file download response.
 
+        Performs an existence check up-front so a missing file produces an HTTP 404 rather than a 200 with an in-band
+        JSON error payload (which would corrupt binary downloads).
+
         Args:
             file_path: Path to file
             content_type: MIME content type
 
         Returns:
             StreamingResponse for file download
+
+        Raises:
+            HTTPException: 404 if ``file_path`` does not exist
         """
-
-        async def generate_file_chunks():
-            try:
-                async with aiofiles.open(file_path, "rb") as file:
-                    while True:
-                        chunk = await file.read(self.chunk_size)
-                        if not chunk:
-                            break
-                        yield chunk
-            except FileNotFoundError:
-                # Handle file not found
-                error_chunk = json.dumps({"error": "File not found", "path": file_path}).encode("utf-8")
-                yield error_chunk
-
-        # Get file size for Content-Length header
         try:
-            import os
-
             file_size = os.path.getsize(file_path)
-            headers = {"Content-Length": str(file_size), "Content-Type": content_type}
-        except (OSError, FileNotFoundError):
-            headers = {"Content-Type": content_type}
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=f"File not found: {file_path}") from e
 
+        async def generate_file_chunks() -> AsyncIterator[bytes]:
+            async with aiofiles.open(file_path, "rb") as file:
+                while True:
+                    chunk = await file.read(self.chunk_size)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        headers = {"Content-Length": str(file_size), "Content-Type": content_type}
         return StreamingResponse(generate_file_chunks(), media_type=content_type, headers=headers)
 
     async def format_log_stream(
-        self, log_generator: AsyncIterator[str], filter_level: Optional[str] = None
+        self, log_generator: AsyncIterator[str], filter_level: str | None = None
     ) -> StreamingResponse:
         """Formats log streaming response.
 
@@ -274,7 +274,7 @@ class StreamingResponseFormatter:
             StreamingResponse with log stream
         """
 
-        async def generate_log_stream():
+        async def generate_log_stream() -> AsyncIterator[bytes]:
             async for log_line in log_generator:
                 # Apply level filtering if specified
                 if filter_level and filter_level.upper() not in log_line.upper():
@@ -282,7 +282,7 @@ class StreamingResponseFormatter:
 
                 log_chunk = {
                     "type": "log",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                     "line": log_line.strip(),
                 }
                 yield self._format_chunk(log_chunk)

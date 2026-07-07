@@ -1,0 +1,40 @@
+load("@pypi//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
+
+# Vendored, custom-built opencv-python-headless (compiled WITH_FFMPEG=OFF; see third_party/opencv/build_wheel.sh).
+# Use in place of the PyPI `opencv-python-headless` pip dependency so cv2 ships no bundled FFmpeg. cv2 keeps every image
+# op (imread/imwrite/imencode/cvtColor/resize/morphology/...); only the VideoCapture/VideoWriter FFmpeg backend is
+# gone (callers route video I/O through the vendored ffmpeg binary instead).
+#
+# This BUILD file is overlaid into the @opencv_python_headless repo created by the `local_wheel` module extension,
+# which extracts the committed wheel zip into the repo root (so `cv2/` and `opencv_python_headless.libs/` sit at the
+# root). `imports = ["."]` puts that root on sys.path; the relative layout of the two dirs is preserved in runfiles so
+# the cv2 extension's `RUNPATH $ORIGIN/../opencv_python_headless.libs` resolves at runtime.
+py_library(
+    name = "opencv_python_headless",
+    srcs = glob(["cv2/**/*.py"]),
+    # The cv2 extension is mandatory (its absence means a broken wheel), so keep it in a non-empty glob. The rest are
+    # auxiliary: type stubs, the haarcascade data xml, license texts, and — for builds where auditwheel vendors
+    # external shared libs — the opencv_python_headless.libs/ dir (absent here since the extension is statically
+    # linked, hence allow_empty).
+    data = glob(["cv2/**/*.so*"]) + glob(
+        [
+            "cv2/**/*.pyi",
+            "cv2/**/*.xml",
+            "cv2/**/*.txt",
+            "cv2/py.typed",
+            "opencv_python_headless.libs/**",
+        ],
+        allow_empty = True,
+    ),
+    imports = ["."],
+    # Linux x86_64-only vendored wheel (matches the linux-amd64-only ffmpeg tarball and GPU checkers). Gate on both OS
+    # and CPU so linux/arm64 does not incorrectly select this x86_64-only wheel; cv2-using targets cleanly skip on
+    # macOS and on non-x86_64 Linux.
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [requirement("numpy")],
+)

@@ -14,7 +14,36 @@
 # limitations under the License.
 
 load("@pypi//:requirements.bzl", "requirement")
+load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:py_test.bzl", "py_test")
+load("//services:local_ports.bzl", "LOCAL_PORTS")
+load("//services/hallucination:version.bzl", "VERSION")
+
+# Test-only image load using image_base (without git_sha) to avoid invalidating
+# the Bazel test cache on every commit.
+oci_load(
+    name = "test_image_load",
+    testonly = True,
+    image = "//services/hallucination:image_base",
+    repo_tags = ["hallucination-checker:" + VERSION],
+    tags = ["manual"],
+)
+
+py_test(
+    name = "image_test",
+    timeout = "long",
+    srcs = ["image_test.py"],
+    data = [":test_image_load"],
+    env = {"UVICORN_PORT": str(LOCAL_PORTS["hallucination"])},
+    tags = [
+        "exclusive",  # Run in isolation to avoid resource contention
+        "no-coverage",  # No meaningful Python coverage is collected so exclude from coverage CI job to improve runtime
+    ],
+    deps = [
+        "//utils:bazel",
+        requirement("testcontainers"),
+    ],
+)
 
 py_test(
     name = "hallucination_service_test",
@@ -29,6 +58,7 @@ py_test(
     srcs = ["rest_api_test.py"],
     deps = [
         "//services:utils",
+        "//services/framework:concurrency",
         "//services/hallucination:rest_api",
         requirement("fastapi"),
         requirement("httpx"),
@@ -41,6 +71,7 @@ py_test(
     deps = [
         "//services:settings_base",
         "//services/hallucination:settings",
+        "//utils:environment",
         requirement("pydantic"),
     ],
 )

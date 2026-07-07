@@ -17,29 +17,134 @@ load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
+    name = "config_manager",
+    srcs = ["config_manager.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//utils:bazel",
+        requirement("pyyaml"),
+    ],
+)
+
+py_library(
+    name = "multistorage",
+    srcs = ["multistorage.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        requirement("multi-storage-client"),
+        requirement("boto3"),
+    ],
+)
+
+py_library(
+    name = "types",
+    srcs = ["types.py"],
+    visibility = ["//visibility:public"],
+    deps = [requirement("pydantic")],
+)
+
+py_library(
+    name = "frame_processing",
+    srcs = ["frame_processing.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":types",
+        requirement("numpy"),
+        "@opencv_python_headless",
+    ],
+)
+
+py_library(
+    name = "coord_transforms",
+    srcs = ["coord_transforms.py"],
+    visibility = ["//visibility:public"],
+    deps = [requirement("numpy")],
+)
+
+py_library(
+    name = "object_class_names",
+    srcs = ["object_class_names.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "profiler",
+    srcs = ["profiler.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "cli_common",
+    srcs = ["cli_common.py"],
+    visibility = ["//visibility:public"],
+    deps = [requirement("python-dotenv")],
+)
+
+py_library(
+    name = "perturbation_schema",
+    srcs = ["perturbation_schema.py"],
+    visibility = ["//visibility:public"],
+    deps = [requirement("pyyaml")],
+)
+
+py_library(
+    name = "onnx",
+    srcs = ["onnx.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        requirement("onnxruntime_gpu"),
+        requirement("torch"),
+    ],
+)
+
+py_library(
+    name = "video",
+    srcs = ["video.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@opencv_python_headless",
+        requirement("numpy"),
+    ],
+)
+
+py_library(
+    name = "overlay_video_helper",
+    srcs = ["overlay_video_helper.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":video",
+        "@opencv_python_headless",
+        requirement("numpy"),
+    ],
+)
+
+py_library(
+    name = "cv2_video_dataset",
+    srcs = ["cv2_video_dataset.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":video",
+        "@opencv_python_headless",
+        requirement("numpy"),
+        requirement("torch"),
+    ],
+)
+
+py_library(
     name = "rasterization",
     srcs = ["rasterization.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/utils:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         requirement("numpy"),
         requirement("numba"),
-        requirement("opencv_python_headless"),
+        "@opencv_python_headless",
     ],
 )
 
 py_library(
     name = "rds_geometry",
     srcs = ["rds_geometry.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         "@cosmos_drive_dreams_toolkits//:camera_base",
         requirement("numpy"),
@@ -49,12 +154,7 @@ py_library(
 py_library(
     name = "scene_rasterizer",
     srcs = ["scene_rasterizer.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":rds_geometry",
         "@cosmos_drive_dreams_toolkits//:camera_base",
@@ -63,13 +163,19 @@ py_library(
 )
 
 py_library(
+    name = "static_object_tracker",
+    srcs = ["static_object_tracker.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        requirement("numpy"),
+        requirement("scipy"),
+    ],
+)
+
+py_library(
     name = "cuboid",
     srcs = ["cuboid.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":coord_transforms",
         ":rasterization",
@@ -81,11 +187,7 @@ py_library(
 py_library(
     name = "polyline",
     srcs = ["polyline.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/utils:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":coord_transforms",
         ":rasterization",
@@ -97,112 +199,27 @@ py_library(
 py_library(
     name = "surface",
     srcs = ["surface.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/utils:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":coord_transforms",
         ":rasterization",
         ":rds_geometry",
         "@cosmos_drive_dreams_toolkits//:camera_base",
-    ],
-)
-
-filegroup(
-    name = "cityformer_onnx",
-    srcs = glob(
-        ["citysemsegformer.onnx"],
-        allow_empty = True,
-    ),
-)
-
-py_library(
-    name = "coord_transforms",
-    srcs = ["coord_transforms.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
-    deps = [requirement("numpy")],
-)
-
-py_library(
-    name = "cli_common",
-    srcs = ["cli_common.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks:__subpackages__",
-    ],
-    deps = [
-        "//checks/utils/world_model:camera_render",
-        requirement("python-dotenv"),
-    ],
-)
-
-py_library(
-    name = "config_manager",
-    srcs = ["config_manager.py"],
-    tags = ["no-mypy"],
-    visibility = ["//checks:__subpackages__"],
-    deps = [
-        "//utils:bazel",
-        requirement("pyyaml"),
-    ],
-)
-
-py_library(
-    name = "cv2_video_dataset",
-    srcs = ["cv2_video_dataset.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle/tools:__pkg__",
-        "//checks/utils/tests:__pkg__",
-    ],
-    deps = [
-        requirement("opencv_python_headless"),
-        requirement("numpy"),
-        requirement("torch"),
-    ],
-)
-
-py_library(
-    name = "onnx",
-    srcs = ["onnx.py"],
-    tags = ["no-mypy"],
-    visibility = ["//checks/utils/tests:__pkg__"],
-    deps = [
-        requirement("onnxruntime_gpu"),
-        requirement("torch"),
-    ],
-)
-
-py_library(
-    name = "profiler",
-    srcs = ["profiler.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils/tests:__pkg__",
+        requirement("shapely"),
     ],
 )
 
 py_library(
     name = "rds_data_loader",
     srcs = ["rds_data_loader.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-        "//checks/utils/world_model:__pkg__",
-        "//checks/vlm:__subpackages__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":coord_transforms",
         ":cuboid",
+        ":object_class_names",
+        ":perturbation_schema",
         ":polyline",
+        ":static_object_tracker",
         ":surface",
         "@cosmos_drive_dreams_toolkits//:camera_ftheta",
         requirement("webdataset"),
@@ -212,85 +229,15 @@ py_library(
 py_library(
     name = "segformer",
     srcs = ["segformer.py"],
-    data = [":cityformer_onnx"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils:__subpackages__",
-    ],
+    data = ["//checks/utils/models/segformer:cityformer_onnx"],
+    visibility = ["//visibility:public"],
     deps = [
         ":cv2_video_dataset",
         ":onnx",
         "//utils:bazel",
         requirement("numpy"),
-        requirement("opencv_python_headless"),
+        "@opencv_python_headless",
         requirement("torch"),
         requirement("torchvision"),
-    ],
-)
-
-py_library(
-    name = "video",
-    srcs = ["video.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-        "//checks/vlm:__subpackages__",
-    ],
-    deps = [
-        requirement("opencv_python_headless"),
-        requirement("numpy"),
-    ],
-)
-
-py_library(
-    name = "overlay_video_helper",
-    srcs = ["overlay_video_helper.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks/obstacle:__subpackages__",
-        "//checks/utils/tests:__pkg__",
-    ],
-    deps = [
-        ":video",
-        requirement("opencv_python_headless"),
-        requirement("numpy"),
-    ],
-)
-
-py_library(
-    name = "frame_processing",
-    srcs = ["frame_processing.py"],
-    visibility = [
-        "//checks:__subpackages__",
-    ],
-    deps = [
-        ":types",
-        requirement("numpy"),
-        requirement("opencv_python_headless"),
-    ],
-)
-
-py_library(
-    name = "types",
-    srcs = ["types.py"],
-    visibility = [
-        "//checks:__subpackages__",
-        "//services/hallucination:__pkg__",
-    ],
-    deps = [requirement("pydantic")],
-)
-
-py_library(
-    name = "multistorage",
-    srcs = ["multistorage.py"],
-    visibility = [
-        "//checks:__subpackages__",
-        "//services:__subpackages__",
-    ],
-    deps = [
-        requirement("multi-storage-client"),
-        requirement("boto3"),
     ],
 )

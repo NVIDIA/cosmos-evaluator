@@ -16,18 +16,16 @@
 """
 Rasterization utilities for polygon depth interpolation.
 
-This module provides functions to rasterize polygons with per-pixel depth
-interpolation using barycentric coordinates. The inner triangle rasterizer
-is JIT-compiled with Numba for performance.
+This module provides functions to rasterize polygons with per-pixel depth interpolation using barycentric coordinates.
+The inner triangle rasterizer is JIT-compiled with Numba for performance.
 
-The :func:`clip_and_project_polygon` helper consolidates near/far-plane
-clipping and projection into a single call with early-out optimisations
-for geometry that is entirely behind the camera.
+The :func:`clip_and_project_polygon` helper consolidates near/far-plane clipping and projection into a single call
+with early-out optimisations for geometry that is entirely behind the camera.
 """
 
+from collections.abc import Callable
 from contextlib import suppress
 import math
-from typing import Callable, Optional, Tuple
 
 import cv2
 import numba
@@ -40,37 +38,32 @@ def clip_and_project_polygon(
     pts_cam: np.ndarray,
     project_fn: Callable[[np.ndarray], np.ndarray],
     near_z: float = 1e-6,
-    far_z: Optional[float] = None,
-) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    far_z: float | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
     """
     Clip a 3D polygon in camera space against z-planes and project to 2D.
 
-    This function consolidates near/far-plane clipping and 2D projection into
-    a single call with fast-path optimisations that avoid unnecessary work:
+    This function consolidates near/far-plane clipping and 2D projection into a single call with fast-path
+    optimisations that avoid unnecessary work:
 
-    1. **Early-out** – if *every* vertex is behind the near plane the polygon
-       is invisible; return ``None`` without touching the clipper or projector.
-    2. **Skip clipping** – if *every* vertex already satisfies the near (and
-       optional far) plane constraint, the expensive Sutherland-Hodgman clip
-       is bypassed entirely and the vertices are projected directly.
-    3. **Clip then project** – only when the polygon actually straddles a
-       clipping plane is the full polygon clip performed before projection.
+    1. **Early-out** – if *every* vertex is behind the near plane the polygon is invisible; return ``None`` without
+       touching the clipper or projector.
+    2. **Skip clipping** – if *every* vertex already satisfies the near (and optional far) plane constraint, the
+       expensive Sutherland-Hodgman clip is bypassed entirely and the vertices are projected directly.
+    3. **Clip then project** – only when the polygon actually straddles a clipping plane is the full polygon clip
+       performed before projection.
 
     Args:
         pts_cam: Nx3 array of polygon vertices in camera coordinates.
-        project_fn: Callable that maps an Mx3 array of camera-space points
-            to an Mx2 array of pixel coordinates (e.g.
+        project_fn: Callable that maps an Mx3 array of camera-space points to an Mx2 array of pixel coordinates (e.g.
             ``camera_model.ray2pixel_np``).
-        near_z: Near-plane z value; vertices with z < near_z are behind the
-            camera.  Defaults to ``1e-6``.
-        far_z: Optional far-plane z value.  When provided, vertices with
-            z > far_z are clipped.
+        near_z: Near-plane z value; vertices with z < near_z are behind the camera.  Defaults to ``1e-6``.
+        far_z: Optional far-plane z value.  When provided, vertices with z > far_z are clipped.
 
     Returns:
-        ``(pts_2d, pts_z)`` where *pts_2d* is an Mx2 array of projected
-        pixel coordinates and *pts_z* is a length-M array of z-values for
-        the (possibly clipped) polygon.  Returns ``None`` when the polygon
-        is entirely clipped away or degenerates to fewer than 3 vertices.
+        ``(pts_2d, pts_z)`` where *pts_2d* is an Mx2 array of projected pixel coordinates and *pts_z* is a length-M
+        array of z-values for the (possibly clipped) polygon.  Returns ``None`` when the polygon is entirely clipped
+        away or degenerates to fewer than 3 vertices.
     """
     pts_cam = np.asarray(pts_cam, dtype=float)
     if pts_cam.ndim != 2 or pts_cam.shape[1] != 3:
@@ -123,14 +116,14 @@ def _rasterize_triangle_jit(
     """
     JIT-compiled triangle rasterizer with depth interpolation.
 
-    Iterates over pixels in the bounding box, computes barycentric coordinates,
-    and updates the depth buffer with minimum depth (z-buffer compositing).
+    Iterates over pixels in the bounding box, computes barycentric coordinates, and updates the depth buffer with
+    minimum depth (z-buffer compositing).
     """
     # Compute bounding box clamped to image
-    min_x = max(0, int(math.floor(min(v0x, v1x, v2x))))
-    max_x = min(image_width - 1, int(math.ceil(max(v0x, v1x, v2x))))
-    min_y = max(0, int(math.floor(min(v0y, v1y, v2y))))
-    max_y = min(image_height - 1, int(math.ceil(max(v0y, v1y, v2y))))
+    min_x = max(0, math.floor(min(v0x, v1x, v2x)))
+    max_x = min(image_width - 1, math.ceil(max(v0x, v1x, v2x)))
+    min_y = max(0, math.floor(min(v0y, v1y, v2y)))
+    max_y = min(image_height - 1, math.ceil(max(v0y, v1y, v2y)))
 
     if min_x > max_x or min_y > max_y:
         return
@@ -169,8 +162,7 @@ def _rasterize_triangle_jit(
                 z_interp = (1.0 - s - t) * z0 + s * z1 + t * z2
 
                 # Z-buffer: minimum depth wins
-                if z_interp < depth_mask[y, x]:
-                    depth_mask[y, x] = z_interp
+                depth_mask[y, x] = min(depth_mask[y, x], z_interp)
 
 
 def rasterize_polygon_with_depth(

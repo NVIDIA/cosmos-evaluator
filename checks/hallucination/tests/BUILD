@@ -25,6 +25,8 @@ py_test(
     ],
     deps = [
         "//checks/hallucination:processor",
+        "//checks/utils:video",
+        requirement("numpy"),
     ],
 )
 

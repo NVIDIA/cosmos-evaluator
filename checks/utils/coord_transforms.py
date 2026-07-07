@@ -14,13 +14,13 @@
 # limitations under the License.
 
 """
-Coordinate transformation utilities for obstacle correspondence processing.
+Coordinate transformation utilities for object processing.
 
 This module provides shared coordinate transformation functions used by
-multiple components in the obstacle correspondence system.
+multiple components in the objects system.
 """
 
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -99,7 +99,7 @@ def extract_rpy_in_flu(R_flu_to_rdf: np.ndarray) -> tuple[float, float, float]:
 
 
 def clip_polygon_to_z_planes(
-    poly_cam: np.ndarray, near_plane_z: Optional[float] = 1.0e-6, far_plane_z: Optional[float] = None
+    poly_cam: np.ndarray, near_plane_z: float | None = 1.0e-6, far_plane_z: float | None = None
 ) -> np.ndarray:
     """
     Clip a 3D polygon in camera coordinates against z-planes.

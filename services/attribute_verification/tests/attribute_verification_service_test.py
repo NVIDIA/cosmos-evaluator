@@ -14,10 +14,10 @@
 # limitations under the License.
 
 import unittest
-import unittest.mock as mock
+from unittest import mock
 
 import checks.attribute_verification.processor as processor_mod
-from services.attribute_verification.attribute_verification_service import (
+from services.attribute_verification.service import (
     AttributeVerificationRequest,
     AttributeVerificationService,
 )
@@ -44,7 +44,7 @@ class TestAttributeVerificationService(unittest.IsolatedAsyncioTestCase):
         )
 
         with mock.patch(
-            "services.attribute_verification.attribute_verification_service.validate_uri",
+            "services.attribute_verification.service.validate_uri",
             return_value=True,
         ):
             result = await self.service.validate_input(request)
@@ -78,9 +78,7 @@ class TestAttributeVerificationService(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(
                 AttributeVerificationService, "get_default_config", new=mock.AsyncMock(return_value=default_config)
             ),
-            mock.patch(
-                "services.attribute_verification.attribute_verification_service.AttributeVerificationProcessor"
-            ) as processor_cls,
+            mock.patch("services.attribute_verification.service.AttributeVerificationProcessor") as processor_cls,
         ):
             processor_cls.return_value.process = mock.AsyncMock(return_value=expected_result)
             result = await self.service.process(request)
@@ -115,9 +113,7 @@ class TestAttributeVerificationService(unittest.IsolatedAsyncioTestCase):
                 "get_default_config",
                 new=mock.AsyncMock(return_value=default_config),
             ),
-            mock.patch(
-                "services.attribute_verification.attribute_verification_service.AttributeVerificationProcessor"
-            ) as processor_cls,
+            mock.patch("services.attribute_verification.service.AttributeVerificationProcessor") as processor_cls,
         ):
             processor_cls.return_value.process = mock.AsyncMock(return_value=expected_result)
             result = await self.service.process(request)

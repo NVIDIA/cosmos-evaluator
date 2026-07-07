@@ -15,32 +15,25 @@
 
 """Unit tests for the hallucination processor."""
 
+from collections.abc import Iterator
 import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from checks.hallucination.processor import HallucinationProcessor
+from checks.hallucination.processor import HallucinationProcessingError, HallucinationProcessor
+from checks.utils.video import VideoDecodeError
 
 
-class _FakeCapture:
-    """Small test double for cv2.VideoCapture."""
+def _fake_frame_iter(frames: list[np.ndarray]) -> Iterator[np.ndarray]:
+    """Generator test double for iter_video_frames (a successful decode yielding the given BGR frames)."""
+    yield from frames
 
-    def __init__(self, opened: bool, frames: list[tuple[bool, np.ndarray | None]]):
-        self._opened = opened
-        self._frames = frames
-        self.released = False
 
-    def isOpened(self) -> bool:  # noqa: N802 - matches cv2 API
-        return self._opened
-
-    def read(self) -> tuple[bool, np.ndarray | None]:
-        if self._frames:
-            return self._frames.pop(0)
-        return False, None
-
-    def release(self) -> None:
-        self.released = True
+def _raising_frame_iter() -> Iterator[np.ndarray]:
+    """Generator test double for iter_video_frames where ffmpeg fails to probe/open the video on first iteration."""
+    yield from ()  # make this a generator that yields nothing, then fail when first advanced
+    raise VideoDecodeError("simulated open failure")
 
 
 class TestHallucinationProcessor(unittest.TestCase):
@@ -68,78 +61,82 @@ class TestHallucinationProcessor(unittest.TestCase):
 
     @patch("checks.hallucination.processor.os.remove")
     @patch("checks.hallucination.processor.os.path.exists")
-    @patch("checks.hallucination.processor.cv2.VideoCapture")
+    @patch("checks.hallucination.processor.iter_video_frames")
     @patch("checks.hallucination.processor.download_if_remote")
     def test_process_cleanup_paths_and_re_raise(
         self,
         mock_download_if_remote: MagicMock,
-        mock_video_capture: MagicMock,
+        mock_iter_video_frames: MagicMock,
         mock_exists: MagicMock,
         mock_remove: MagicMock,
     ) -> None:
         processor = HallucinationProcessor({})
 
-        orig_cap = _FakeCapture(opened=False, frames=[])
-        aug_cap = _FakeCapture(opened=True, frames=[])
-        mock_video_capture.side_effect = [orig_cap, aug_cap]
+        mock_iter_video_frames.side_effect = [_raising_frame_iter(), _fake_frame_iter([])]
         mock_download_if_remote.side_effect = ["/tmp/orig.mp4", "/tmp/aug.mp4"]
         mock_exists.return_value = True
         mock_remove.side_effect = [None, OSError("remove failed")]
 
-        with self.assertRaises(Exception):
+        with self.assertRaises(HallucinationProcessingError):
             processor.process("clip", "s3://bucket/orig.mp4", "s3://bucket/aug.mp4")
 
         self.assertEqual(mock_remove.call_count, 2)
 
-    @patch("checks.hallucination.processor.cv2.VideoCapture")
+    @patch("checks.hallucination.processor.iter_video_frames")
     @patch("checks.hallucination.processor.download_if_remote")
     def test_process_raises_when_augmented_video_fails_to_open(
         self,
         mock_download_if_remote: MagicMock,
-        mock_video_capture: MagicMock,
+        mock_iter_video_frames: MagicMock,
     ) -> None:
         processor = HallucinationProcessor({})
         mock_download_if_remote.side_effect = ["orig.mp4", "aug.mp4"]
 
-        orig_cap = _FakeCapture(opened=True, frames=[(True, np.zeros((2, 2, 3), dtype=np.uint8))])
-        aug_cap = _FakeCapture(opened=False, frames=[])
-        mock_video_capture.side_effect = [orig_cap, aug_cap]
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([np.zeros((2, 2, 3), dtype=np.uint8)]),
+            _raising_frame_iter(),
+        ]
 
-        with self.assertRaises(Exception):
+        with self.assertRaises(HallucinationProcessingError):
             processor.process("clip", "orig.mp4", "aug.mp4")
 
-    @patch("checks.hallucination.processor.cv2.VideoCapture")
+    @patch("checks.hallucination.processor.iter_video_frames")
     @patch("checks.hallucination.processor.download_if_remote")
     def test_process_raises_when_first_frame_read_fails(
         self,
         mock_download_if_remote: MagicMock,
-        mock_video_capture: MagicMock,
+        mock_iter_video_frames: MagicMock,
     ) -> None:
         processor = HallucinationProcessor({})
-        mock_download_if_remote.side_effect = ["orig.mp4", "aug.mp4"]
+        # Each process() call resolves both the original and augmented paths, so seed enough values for both blocks.
+        mock_download_if_remote.side_effect = ["orig.mp4", "aug.mp4", "orig.mp4", "aug.mp4"]
 
-        orig_cap = _FakeCapture(opened=True, frames=[(False, None)])
-        aug_cap = _FakeCapture(opened=True, frames=[(True, np.zeros((2, 2, 3), dtype=np.uint8))])
-        mock_video_capture.side_effect = [orig_cap, aug_cap]
-        with self.assertRaises(Exception):
+        # Original yields no frames -> first-frame read fails for the original.
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([]),
+            _fake_frame_iter([np.zeros((2, 2, 3), dtype=np.uint8)]),
+        ]
+        with self.assertRaises(HallucinationProcessingError):
             processor.process("clip", "orig.mp4", "aug.mp4")
 
-        orig_cap = _FakeCapture(opened=True, frames=[(True, np.zeros((2, 2, 3), dtype=np.uint8))])
-        aug_cap = _FakeCapture(opened=True, frames=[(False, None)])
-        mock_video_capture.side_effect = [orig_cap, aug_cap]
-        with self.assertRaises(Exception):
+        # Augmented yields no frames -> first-frame read fails for the augmented.
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([np.zeros((2, 2, 3), dtype=np.uint8)]),
+            _fake_frame_iter([]),
+        ]
+        with self.assertRaises(HallucinationProcessingError):
             processor.process("clip", "orig.mp4", "aug.mp4")
 
     @patch("checks.hallucination.processor.hallucination_counts")
     @patch("checks.hallucination.processor.compute_dynamic_mask")
     @patch("checks.hallucination.processor.to_gray")
     @patch("checks.hallucination.processor.ensure_same_size")
-    @patch("checks.hallucination.processor.cv2.VideoCapture")
+    @patch("checks.hallucination.processor.iter_video_frames")
     @patch("checks.hallucination.processor.download_if_remote")
     def test_process_scores_with_and_without_augmented_dynamic_pixels(
         self,
         mock_download_if_remote: MagicMock,
-        mock_video_capture: MagicMock,
+        mock_iter_video_frames: MagicMock,
         mock_ensure_same_size: MagicMock,
         mock_to_gray: MagicMock,
         mock_compute_dynamic_mask: MagicMock,
@@ -157,9 +154,10 @@ class TestHallucinationProcessor(unittest.TestCase):
         ]
         mock_hallucination_counts.return_value = (2, 10)
 
-        orig_cap = _FakeCapture(opened=True, frames=[(True, frame), (True, frame), (False, None)])
-        aug_cap = _FakeCapture(opened=True, frames=[(True, frame), (True, frame), (False, None)])
-        mock_video_capture.side_effect = [orig_cap, aug_cap]
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([frame, frame]),
+            _fake_frame_iter([frame, frame]),
+        ]
 
         result = processor.process("clip", "orig.mp4", "aug.mp4")
         self.assertAlmostEqual(result.score, 0.8)
@@ -168,9 +166,10 @@ class TestHallucinationProcessor(unittest.TestCase):
 
         # Zero dynamic pixels path: score forced to 1.0.
         mock_hallucination_counts.return_value = (0, 0)
-        orig_cap = _FakeCapture(opened=True, frames=[(True, frame), (False, None)])
-        aug_cap = _FakeCapture(opened=True, frames=[(True, frame), (False, None)])
-        mock_video_capture.side_effect = [orig_cap, aug_cap]
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([frame]),
+            _fake_frame_iter([frame]),
+        ]
         result = processor.process("clip2", "orig.mp4", "aug.mp4")
         self.assertEqual(result.score, 1.0)
         self.assertTrue(result.passed)

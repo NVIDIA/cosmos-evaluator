@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
+import torchvision.transforms as T
 
 from checks.utils.segformer import (
     CropTransform,
@@ -46,7 +47,7 @@ from checks.utils.segformer import (
 class TestCropTransform(unittest.TestCase):
     """Test cases for CropTransform class."""
 
-    def test_init(self):
+    def test_init(self) -> None:
         """Test CropTransform initialization."""
         transform = CropTransform(top=10, left=20, height=100, width=200)
 
@@ -55,7 +56,7 @@ class TestCropTransform(unittest.TestCase):
         self.assertEqual(transform.height, 100)
         self.assertEqual(transform.width, 200)
 
-    def test_call(self):
+    def test_call(self) -> None:
         """Test CropTransform __call__ method."""
         transform = CropTransform(top=10, left=20, height=100, width=200)
 
@@ -74,14 +75,14 @@ class TestCropTransform(unittest.TestCase):
 class TestUtilityFunctions(unittest.TestCase):
     """Test cases for utility functions."""
 
-    def test_get_model_input_shape(self):
+    def test_get_model_input_shape(self) -> None:
         """Test get_model_input_shape function."""
         shape = get_model_input_shape()
         expected_shape = (1, 3, 1024, 1820)
         self.assertEqual(shape, expected_shape)
 
     @patch("checks.utils.segformer.get_inference_session")
-    def test_setup_model(self, mock_get_inference_session):
+    def test_setup_model(self, mock_get_inference_session: MagicMock) -> None:
         """Test setup_model function."""
         # Mock inference session
         mock_session = MagicMock()
@@ -109,7 +110,7 @@ class TestUtilityFunctions(unittest.TestCase):
         mock_session.run_with_iobinding.assert_called_once_with(mock_io_binding)
         mock_io_binding.copy_outputs_to_cpu.assert_called_once()
 
-    def test_create_cityscapes_label_colormap(self):
+    def test_create_cityscapes_label_colormap(self) -> None:
         """Test create_cityscapes_label_colormap function."""
         colormap, class_idx2label = create_cityscapes_label_colormap()
 
@@ -130,7 +131,7 @@ class TestUtilityFunctions(unittest.TestCase):
                 self.assertGreaterEqual(channel, 0)
                 self.assertLessEqual(channel, 255)
 
-    def test_get_normalization_constants(self):
+    def test_get_normalization_constants(self) -> None:
         """Test get_normalization_constants function."""
         mean, std = get_normalization_constants()
 
@@ -140,10 +141,8 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertEqual(mean, expected_mean)
         self.assertEqual(std, expected_std)
 
-    def test_get_transforms_fn(self):
+    def test_get_transforms_fn(self) -> None:
         """Test get_transforms_fn function."""
-        import torchvision.transforms as T
-
         transforms = get_transforms_fn()
 
         self.assertIsInstance(transforms, T.Compose)
@@ -152,7 +151,7 @@ class TestUtilityFunctions(unittest.TestCase):
 
     @patch("checks.utils.segformer.DataLoader")
     @patch("checks.utils.segformer.VideoDataset")
-    def test_get_dataloader(self, mock_video_dataset, mock_dataloader):
+    def test_get_dataloader(self, mock_video_dataset: MagicMock, mock_dataloader: MagicMock) -> None:
         """Test get_dataloader function."""
         video_path = "/path/to/video.mp4"
         start_frame = 10
@@ -177,7 +176,7 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertEqual(dataloader, mock_loader)
         self.assertEqual(video_dataset, mock_dataset)
 
-    def test_get_masks(self):
+    def test_get_masks(self) -> None:
         """Test get_masks function."""
         # Create sample mask prediction
         mask_prediction = np.array([[[0, 1, 2], [3, 4, 5]]])  # 1x2x3
@@ -188,7 +187,7 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertIsInstance(result, torch.Tensor)
         self.assertEqual(result.shape, image_shape)
 
-    def test_reached_end_of_segment(self):
+    def test_reached_end_of_segment(self) -> None:
         """Test reached_end_of_segment function."""
         # Test cases: (current_frame, end_frame, expected_result)
         test_cases = [
@@ -203,7 +202,7 @@ class TestUtilityFunctions(unittest.TestCase):
             result = reached_end_of_segment(current_frame, end_frame)
             self.assertEqual(result, expected, f"Failed for current_frame={current_frame}, end_frame={end_frame}")
 
-    def test_reached_end_of_segment_invalid_inputs(self):
+    def test_reached_end_of_segment_invalid_inputs(self) -> None:
         """Test reached_end_of_segment with invalid inputs."""
         with self.assertRaises(AssertionError):
             reached_end_of_segment(-1, 10)  # Negative current frame
@@ -211,7 +210,7 @@ class TestUtilityFunctions(unittest.TestCase):
         with self.assertRaises(AssertionError):
             reached_end_of_segment(5, -2)  # Invalid end frame
 
-    def test_get_decoded_predictions(self):
+    def test_get_decoded_predictions(self) -> None:
         """Test get_decoded_predictions function."""
         # Create sample contours
         contours = [np.array([[10, 20], [30, 40], [50, 60]]), np.array([[70, 80], [90, 100]])]
@@ -234,7 +233,7 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertEqual(result["confidences"], [0.8, 0.6])
         self.assertEqual(result["track_ids"], [0, 0])
 
-    def test_get_decoded_predictions_no_confidences(self):
+    def test_get_decoded_predictions_no_confidences(self) -> None:
         """Test get_decoded_predictions without confidences."""
         contours = [np.array([[10, 20], [30, 40]])]
 
@@ -243,7 +242,7 @@ class TestUtilityFunctions(unittest.TestCase):
 
         self.assertEqual(result["confidences"], [0.0])
 
-    def test_resample_contours(self):
+    def test_resample_contours(self) -> None:
         """Test resample_contours function."""
         # Create test contours
         contour1 = np.array([[i, i * 2] for i in range(100)])  # 100 points
@@ -257,7 +256,7 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertEqual(len(result[0]), num_points)
         self.assertEqual(len(result[1]), num_points)
 
-    def test_bbox_iou(self):
+    def test_bbox_iou(self) -> None:
         """Test bbox_iou function."""
         # Test cases: (boxA, boxB, expected_iou)
         test_cases = [
@@ -278,7 +277,7 @@ class TestUtilityFunctions(unittest.TestCase):
             result = bbox_iou(boxA, boxB)
             self.assertAlmostEqual(result, expected_iou, places=2, msg=f"Failed for boxA={boxA}, boxB={boxB}")
 
-    def test_xywh_to_tlbr(self):
+    def test_xywh_to_tlbr(self) -> None:
         """Test xywh_to_tlbr function."""
         # Test cases: (xywh, expected_tlbr)
         test_cases = [
@@ -291,7 +290,7 @@ class TestUtilityFunctions(unittest.TestCase):
             result = xywh_to_tlbr(xywh)
             self.assertEqual(result, expected_tlbr)
 
-    def test_xywh_to_tlbr_invalid_input(self):
+    def test_xywh_to_tlbr_invalid_input(self) -> None:
         """Test xywh_to_tlbr with invalid input."""
         with self.assertRaises(AssertionError):
             xywh_to_tlbr(None)
@@ -300,7 +299,7 @@ class TestUtilityFunctions(unittest.TestCase):
             xywh_to_tlbr([1, 2, 3])  # Too few elements
 
     @patch("cv2.boundingRect")
-    def test_get_bbox(self, mock_bounding_rect):
+    def test_get_bbox(self, mock_bounding_rect: MagicMock) -> None:
         """Test get_bbox function."""
         contour = np.array([[10, 20], [30, 40], [50, 60]])
         mock_bounding_rect.return_value = (5, 10, 20, 15)  # x, y, w, h
@@ -314,7 +313,9 @@ class TestUtilityFunctions(unittest.TestCase):
     @patch("cv2.matchShapes")
     @patch("checks.utils.segformer.get_bbox")
     @patch("checks.utils.segformer.bbox_iou")
-    def test_get_closest_contour(self, mock_bbox_iou, mock_get_bbox, mock_match_shapes):
+    def test_get_closest_contour(
+        self, mock_bbox_iou: MagicMock, mock_get_bbox: MagicMock, mock_match_shapes: MagicMock
+    ) -> None:
         """Test get_closest_contour function."""
         ref_contour = np.array([[10, 20], [30, 40]])
         contours = [
@@ -340,7 +341,9 @@ class TestUtilityFunctions(unittest.TestCase):
     @patch("cv2.matchShapes")
     @patch("checks.utils.segformer.get_bbox")
     @patch("checks.utils.segformer.bbox_iou")
-    def test_get_closest_contour_no_match(self, mock_bbox_iou, mock_get_bbox, mock_match_shapes):
+    def test_get_closest_contour_no_match(
+        self, mock_bbox_iou: MagicMock, mock_get_bbox: MagicMock, mock_match_shapes: MagicMock
+    ) -> None:
         """Test get_closest_contour when no contour meets IoU threshold."""
         ref_contour = np.array([[10, 20], [30, 40]])
         contours = [np.array([[100, 200], [300, 400]])]
@@ -353,7 +356,7 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertIsNone(closest)
         self.assertEqual(score, 100.0)
 
-    def test_estimate_confidence(self):
+    def test_estimate_confidence(self) -> None:
         """Test estimate_confidence function."""
         # Test cases: (score, expected_range)
         test_cases = [
@@ -372,7 +375,14 @@ class TestUtilityFunctions(unittest.TestCase):
     @patch("cv2.cvtColor")
     @patch("cv2.dilate")
     @patch("cv2.arcLength")
-    def test_get_contour_points(self, mock_arc_length, mock_dilate, mock_cvt_color, mock_threshold, mock_find_contours):
+    def test_get_contour_points(
+        self,
+        mock_arc_length: MagicMock,
+        mock_dilate: MagicMock,
+        mock_cvt_color: MagicMock,
+        mock_threshold: MagicMock,
+        mock_find_contours: MagicMock,
+    ) -> None:
         """Test get_contour_points function."""
         # Mock inputs
         im_rgb = np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
@@ -397,7 +407,7 @@ class TestUtilityFunctions(unittest.TestCase):
         self.assertEqual(len(result), 1)  # Only first contour meets length requirement
         np.testing.assert_array_equal(result[0], contour1)
 
-    def test_transform_to_8MP(self):
+    def test_transform_to_8MP(self) -> None:
         """Test transform_to_8MP function."""
         # Test cases: (input_points, expected_output)
         test_cases = [
@@ -410,7 +420,7 @@ class TestUtilityFunctions(unittest.TestCase):
             result = transform_to_8MP(input_points)
             np.testing.assert_array_almost_equal(result, expected_output)
 
-    def test_transform_to_8MP_scaling_and_padding(self):
+    def test_transform_to_8MP_scaling_and_padding(self) -> None:
         """Test transform_to_8MP scaling and padding calculations."""
         # Input coordinate (1, 1) should become (1*2 + 105, 1*2 + 121) = (107, 123)
         input_point = np.array([[1, 1]])
