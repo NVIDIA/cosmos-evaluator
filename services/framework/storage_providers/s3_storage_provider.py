@@ -550,9 +550,10 @@ class S3StorageProvider:
     ) -> str:
         """Uploads a file from disk to S3.
 
-        Uses put_object with an explicit ContentLength so that
-        S3-compatible backends (e.g. OCI Object Storage) that reject
-        chunked transfer-encoding uploads work correctly.
+        Generates a presigned PUT URL and uploads via aiohttp with an
+        explicit Content-Length header.  This avoids the chunked
+        transfer-encoding that aiobotocore/aiohttp uses by default,
+        which S3-compatible backends like OCI Object Storage reject.
 
         Args:
             file_path: Local file path to upload
@@ -575,23 +576,39 @@ class S3StorageProvider:
                 content_type = guessed or self.config.default_content_type
 
             data = file_path.read_bytes()
+            logger.info(f"Uploading {full_key} ({len(data)} bytes) via presigned PUT (OCI-compatible)")
 
-            put_params: dict[str, Any] = {
-                "Bucket": self.config.bucket_name,
-                "Key": full_key,
-                "Body": data,
-                "ContentLength": len(data),
-                "ContentType": content_type,
+            presigned_url = await client.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": self.config.bucket_name, "Key": full_key},
+                ExpiresIn=3600,
+            )
+
+            headers: dict[str, str] = {
+                "Content-Length": str(len(data)),
+                "Content-Type": content_type,
             }
             if content_disposition:
-                put_params["ContentDisposition"] = content_disposition
+                headers["Content-Disposition"] = content_disposition
 
-            await client.put_object(**put_params)
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            async with aiohttp.ClientSession() as session:
+                async with session.put(presigned_url, data=data, headers=headers, ssl=ssl_ctx) as resp:
+                    if resp.status >= 400:
+                        body = await resp.text()
+                        raise S3StorageError(
+                            f"Presigned PUT failed with status {resp.status}: {body}",
+                            key=full_key,
+                            operation="upload_file",
+                            bucket=self.config.bucket_name,
+                        )
 
             s3_url = f"s3://{self.config.bucket_name}/{full_key}"
-            logger.info(f"Successfully uploaded file to {s3_url}")
+            logger.info(f"Successfully uploaded file to {s3_url} ({len(data)} bytes)")
             return s3_url
 
+        except S3StorageError:
+            raise
         except Exception as e:
             self._handle_s3_error(e, "upload_file", full_key)
 

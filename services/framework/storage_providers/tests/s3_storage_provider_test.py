@@ -233,6 +233,7 @@ class TestS3StorageProvider:
     async def test_store_file_combines_upload_and_presign(self):
         """Tests store_file returns StorageUrls with raw and presigned URLs."""
         from pathlib import Path
+        from unittest.mock import MagicMock, patch
 
         from services.framework.protocols.storage_provider import StorageUrls
 
@@ -240,23 +241,35 @@ class TestS3StorageProvider:
         prov = S3StorageProvider(config)
 
         mock_client = AsyncMock()
-        mock_client.put_object = AsyncMock()
-        mock_client.generate_presigned_url = AsyncMock(return_value="https://presigned.url")
+        # generate_presigned_url is called twice: once for upload_file, once for store_file
+        mock_client.generate_presigned_url = AsyncMock(
+            side_effect=["https://presigned-put.url", "https://presigned-get.url"]
+        )
         prov._client = mock_client
+
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+
+        mock_session = AsyncMock()
+        mock_session.put = MagicMock(return_value=mock_resp)
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
 
         tmp = Path("/tmp/test_store_file.json")
         try:
             tmp.write_text('{"test": true}')
-            result = await prov.store_file(tmp, "data.json", "application/json")
+            with patch("services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession", return_value=mock_session):
+                result = await prov.store_file(tmp, "data.json", "application/json")
         finally:
             if tmp.exists():
                 tmp.unlink()
 
         assert isinstance(result, StorageUrls)
         assert result.raw == "s3://test-bucket/output/data.json"
-        assert result.presigned == "https://presigned.url"
-        mock_client.put_object.assert_called_once()
-        mock_client.generate_presigned_url.assert_called_once()
+        assert result.presigned == "https://presigned-get.url"
+        assert mock_client.generate_presigned_url.call_count == 2
 
     @pytest.mark.asyncio
     async def test_store_applies_key_prefix(self, mock_client):
@@ -759,41 +772,67 @@ class TestS3StorageProviderNewMethods:
 
     @pytest.mark.asyncio
     async def test_upload_file(self, provider, mock_client, tmp_path):
-        """Tests uploading a file from disk."""
+        """Tests uploading a file via presigned PUT URL."""
         provider._client = mock_client
-        mock_client.put_object = AsyncMock()
+        mock_client.generate_presigned_url = AsyncMock(return_value="https://s3.example.com/presigned-put")
 
         test_file = tmp_path / "test.json"
         test_file.write_text('{"key": "value"}')
 
-        result = await provider.upload_file(test_file, "results/test.json", content_type="application/json")
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+
+        mock_session = AsyncMock()
+        mock_session.put = MagicMock(return_value=mock_resp)
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession", return_value=mock_session):
+            result = await provider.upload_file(test_file, "results/test.json", content_type="application/json")
 
         assert "test-bucket" in result
         assert "results/test.json" in result
-        mock_client.put_object.assert_called_once()
-        call_kwargs = mock_client.put_object.call_args[1]
-        assert call_kwargs["Bucket"] == "test-bucket"
-        assert call_kwargs["Key"] == "results/test.json"
-        assert call_kwargs["ContentType"] == "application/json"
-        assert call_kwargs["ContentLength"] == len(b'{"key": "value"}')
+
+        mock_client.generate_presigned_url.assert_called_once_with(
+            "put_object",
+            Params={"Bucket": "test-bucket", "Key": "results/test.json"},
+            ExpiresIn=3600,
+        )
+        put_call = mock_session.put.call_args
+        assert put_call[0][0] == "https://s3.example.com/presigned-put"
+        assert put_call[1]["headers"]["Content-Length"] == str(len(b'{"key": "value"}'))
+        assert put_call[1]["headers"]["Content-Type"] == "application/json"
 
     @pytest.mark.asyncio
     async def test_upload_file_with_content_disposition(self, provider, mock_client, tmp_path):
         """Tests uploading a file with content disposition."""
         provider._client = mock_client
-        mock_client.put_object = AsyncMock()
+        mock_client.generate_presigned_url = AsyncMock(return_value="https://s3.example.com/presigned-put")
 
         test_file = tmp_path / "video.mp4"
         test_file.write_bytes(b"fake video")
 
-        await provider.upload_file(
-            test_file, "videos/video.mp4", content_type="video/mp4", content_disposition="attachment"
-        )
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
 
-        call_kwargs = mock_client.put_object.call_args[1]
-        assert call_kwargs["ContentDisposition"] == "attachment"
-        assert call_kwargs["ContentType"] == "video/mp4"
-        assert call_kwargs["ContentLength"] == len(b"fake video")
+        mock_session = AsyncMock()
+        mock_session.put = MagicMock(return_value=mock_resp)
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession", return_value=mock_session):
+            await provider.upload_file(
+                test_file, "videos/video.mp4", content_type="video/mp4", content_disposition="attachment"
+            )
+
+        put_call = mock_session.put.call_args
+        assert put_call[1]["headers"]["Content-Disposition"] == "attachment"
+        assert put_call[1]["headers"]["Content-Type"] == "video/mp4"
+        assert put_call[1]["headers"]["Content-Length"] == str(len(b"fake video"))
 
     @pytest.mark.asyncio
     async def test_download_file(self, provider, mock_client, tmp_path):
