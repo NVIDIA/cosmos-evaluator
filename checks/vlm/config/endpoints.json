@@ -1,8 +1,0 @@
-{
-  "qwen3.5-397b-a17b": {
-    "base_url": "https://integrate.api.nvidia.com/v1",
-    "model": "qwen/qwen3.5-397b-a17b",
-    "env_var": "BUILD_NVIDIA_API_KEY",
-    "timeout": 360
-  }
-}

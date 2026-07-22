@@ -23,6 +23,6 @@ sh_binary(
 
 filegroup(
     name = "ffmpeg_lgpl_tar",
-    srcs = ["ffmpeg-8.0.1-lgpl-nvenc-openh264-linux-amd64.tar.gz"],
-    visibility = ["//services:__subpackages__"],
+    srcs = ["ffmpeg-8.1.2-lgpl-nvenc-openh264-linux-amd64.tar.gz"],
+    visibility = ["//visibility:public"],
 )

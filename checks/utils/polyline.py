@@ -22,7 +22,6 @@ image given a camera pose and model.
 """
 
 from contextlib import suppress
-from typing import Tuple
 
 import numpy as np
 from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
@@ -41,6 +40,12 @@ class Polyline(RDSGeometry):
     endpoint's z) by a configurable half-width to form a 3D quad which is then
     clipped to the camera near plane and projected to pixels.
     """
+
+    # Default tracker gate (meters). Polyline observations of the same physical
+    # lane re-sample their visible window each frame, so the gate has to absorb
+    # ~1 m of arc-length drift while still discriminating lanes that are
+    # typically ~3 m apart.
+    MATCH_GATE_METERS: float = 1.5
 
     def __init__(
         self,
@@ -73,7 +78,7 @@ class Polyline(RDSGeometry):
         camera_model: CameraBase,
         image_width: int,
         image_height: int,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Compute a binary mask and depth mask of the projected, dilated polyline in image space.
         For each segment, a 3D quad is built by offsetting the endpoints along
@@ -181,3 +186,49 @@ class Polyline(RDSGeometry):
         empty_depth[min_y : max_y + 1, min_x : max_x + 1] = local_depth
 
         return empty_mask, empty_depth
+
+    def world_distance(self, other: RDSGeometry) -> float:
+        """
+        Asymmetric median distance from this polyline's vertices to the
+        closest point on ``other`` (point-to-segment, not point-to-vertex).
+
+        Asymmetry is intentional: per-frame polyline observations of the same
+        physical lane often extend further than the canonical (or vice versa)
+        because the perception model resamples the visible window each frame.
+        Penalizing only the side that is being matched (``self``) keeps the
+        metric stable when the two polylines cover overlapping but unequal
+        arc-lengths. Distance is measured to the nearest segment of ``other``
+        so that a self-vertex lying on (but between) ``other``'s vertices
+        scores zero rather than picking up sparse-sampling jitter. Returns
+        ``+inf`` for non-Polyline inputs.
+        """
+        if not isinstance(other, Polyline):
+            return float("inf")
+        nearest = _nearest_distances_to_polyline(self.vertices_world, other.vertices_world)
+        return float(np.median(nearest))
+
+
+def _nearest_distances_to_polyline(points: np.ndarray, polyline_vertices: np.ndarray) -> np.ndarray:
+    """
+    For each point in ``points``, compute the distance to the nearest point on
+    the polyline whose vertices are ``polyline_vertices``. The polyline is
+    interpreted as the union of segments between consecutive vertices.
+
+    Args:
+        points: (N, 3) array of query points.
+        polyline_vertices: (M, 3) array of polyline vertices, M >= 2.
+
+    Returns:
+        (N,) array of nearest-segment distances.
+    """
+    a = polyline_vertices[:-1]  # (M-1, 3) segment starts
+    b = polyline_vertices[1:]  # (M-1, 3) segment ends
+    ab = b - a  # (M-1, 3)
+    ab_sq = (ab * ab).sum(axis=1)  # (M-1,)
+    # Project each point onto each segment's parameter line, clamp to [0, 1].
+    ap = points[:, None, :] - a[None, :, :]  # (N, M-1, 3)
+    t = (ap * ab[None, :, :]).sum(axis=2) / np.maximum(ab_sq[None, :], 1e-12)  # (N, M-1)
+    t = np.clip(t, 0.0, 1.0)
+    closest = a[None, :, :] + t[:, :, None] * ab[None, :, :]  # (N, M-1, 3)
+    seg_distances = np.linalg.norm(points[:, None, :] - closest, axis=2)  # (N, M-1)
+    return seg_distances.min(axis=1)  # (N,)

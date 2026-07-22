@@ -13,20 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
+
 from abc import ABC, abstractmethod
 import logging
 from pathlib import Path
 import shutil
-from typing import Generic, TypeVar
-
-RequestType = TypeVar("RequestType")
-ResponseType = TypeVar("ResponseType")
 
 
-class ServiceBase(ABC, Generic[RequestType, ResponseType]):
+class ServiceBase[RequestType, ResponseType](ABC):
     """Abstract base class for microservices."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize the service."""
         self.logger = logging.getLogger(self.__class__.__module__ + "." + self.__class__.__name__)
 
@@ -40,7 +38,6 @@ class ServiceBase(ABC, Generic[RequestType, ResponseType]):
         Returns:
             Processing result
         """
-        pass
 
     @abstractmethod
     async def validate_input(self, request: RequestType) -> bool:
@@ -52,13 +49,12 @@ class ServiceBase(ABC, Generic[RequestType, ResponseType]):
         Returns:
             True if valid for processing
         """
-        pass
 
     async def cleanup(self, output_dir: Path) -> None:
         """Clean up the specified output directory."""
         try:
-            if output_dir and output_dir.exists() and output_dir.is_dir():
+            if output_dir.exists() and output_dir.is_dir():
                 shutil.rmtree(output_dir)
-                self.logger.info(f"Cleaned up output directory: {output_dir}")
-        except Exception as e:
-            self.logger.warning(f"Failed to cleanup output directory: {e}")
+                self.logger.info("Cleaned up output directory: %s", output_dir)
+        except OSError as e:
+            self.logger.warning("Failed to cleanup output directory: %s", e)

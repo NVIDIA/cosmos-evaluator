@@ -19,9 +19,7 @@ load("@rules_python//python:defs.bzl", "py_test")
 py_test(
     name = "processor_test",
     srcs = ["processor_test.py"],
-    data = [
-        "//checks/sample_data:augmented_mp4",
-    ],
+    data = ["//checks/sample_data:augmented_mp4"],
     deps = [
         "//checks/attribute_verification:processor",
         requirement("numpy"),
@@ -38,6 +36,7 @@ py_test(
     deps = [
         "//checks/attribute_verification:processor",
         "//checks/attribute_verification:run",
+        "//utils:bazel",
         requirement("pyyaml"),
     ],
 )
@@ -45,23 +44,17 @@ py_test(
 py_test(
     name = "common_test",
     srcs = ["common_test.py"],
-    deps = [
-        "//checks/attribute_verification:common",
-    ],
+    deps = ["//checks/attribute_verification:common"],
 )
 
 py_test(
     name = "question_generator_test",
     srcs = ["question_generator_test.py"],
-    deps = [
-        "//checks/attribute_verification:question_generator",
-    ],
+    deps = ["//checks/attribute_verification:question_generator"],
 )
 
 py_test(
     name = "vlm_verifier_test",
     srcs = ["vlm_verifier_test.py"],
-    deps = [
-        "//checks/attribute_verification:vlm_verifier",
-    ],
+    deps = ["//checks/attribute_verification:vlm_verifier"],
 )

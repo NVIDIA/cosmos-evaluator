@@ -1,7 +1,3 @@
-# VSCode Configuration files
-.vscode/*
-!.vscode/cosmos_evaluator.code-workspace
-
 # Bazel artifacts
 /bazel-*
 /user.bazelrc
@@ -13,8 +9,5 @@
 # Claude Code notes
 .claude/notes/*
 
-# Environment variable secrets
+# Environment variable files (often hold secrets)
 .env
-
-# ONNX model files (download manually as needed)
-*.onnx

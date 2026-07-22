@@ -23,10 +23,11 @@ with configuration management and command line argument parsing.
 import argparse
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
+from typing import Any
 import uuid
 
 from dotenv import load_dotenv
@@ -35,6 +36,9 @@ import yaml
 from checks.attribute_verification.processor import AttributeVerificationProcessor
 from checks.utils.config_manager import ConfigManager
 from checks.utils.multistorage import setup_msc_config, validate_uri
+from utils import bazel
+
+logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,8 +54,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--config",
         type=str,
-        default="config",
-        help="Configuration file name (without .yaml extension, defaults to 'config')",
+        default="cosmos_evaluator",
+        help="Configuration file name (without .yaml extension, defaults to 'cosmos_evaluator')",
     )
     parser.add_argument(
         "--config-dir",
@@ -90,14 +94,14 @@ def validate_args(args: argparse.Namespace) -> bool:
     return validate_uri(args.augmented_video_path)
 
 
-def load_config(config_name: str = "config", config_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def load_config(config_name: str = "cosmos_evaluator", config_dir: str | None = None) -> dict[str, Any] | None:
     """Load configuration from the specified config file."""
     config_manager = ConfigManager(config_dir)
     config = config_manager.load_config(config_name)
     return config
 
 
-def save_results_to_file(results: Dict[str, Any], clip_id: str, output_dir: str) -> str:
+def save_results_to_file(results: dict[str, Any], clip_id: str, output_dir: str) -> str:
     """
     Save processing results to a JSON file.
 
@@ -134,9 +138,22 @@ def main() -> None:
 
     setup_msc_config(os.environ.get("MULTISTORAGECLIENT_CONFIGURATION"))
 
+    # Resolve the default config directory (the bundled cosmos_evaluator.yaml in the cosmos_eval runfiles)
+    # when the caller does not pass an explicit --config-dir.
+    config_dir = args.config_dir
+    if config_dir is None:
+        resolved = bazel.get_runfiles_path("checks/cosmos_evaluator.yaml", external_repo="cosmos_eval", source_repo="")
+        if resolved is not None:
+            config_dir = str(Path(resolved).parent)
+        else:
+            logger.warning(
+                "Could not locate the bundled cosmos_evaluator.yaml in runfiles; pass --config-dir to specify the "
+                "configuration directory explicitly."
+            )
+
     # Load Configuration
     try:
-        config = load_config(args.config, args.config_dir)
+        config = load_config(args.config, config_dir)
     except FileNotFoundError as e:
         print(f"Warning: Configuration file '{args.config}.yaml' not found: {e}")
         config = {}
@@ -156,25 +173,19 @@ def main() -> None:
 
     # Process the sample
     try:
-        processor = AttributeVerificationProcessor(params=config, config_dir=args.config_dir, verbose=args.verbose)
+        processor = AttributeVerificationProcessor(params=config, config_dir=config_dir, verbose=args.verbose)
         result = asyncio.run(processor.process(args.clip_id, args.augmented_video_path))
-        save_results_to_file(result.model_dump(), args.clip_id, args.output_dir)
-        print(
-            f"\nCheck complete, results saved to: bazel-out/k8-fastbuild/bin/checks/attribute_verification/run.runfiles/_main/{args.output_dir}/{args.clip_id}.attribute_verification.results.json"
-        )
-        print(f"\nPassed: {result.passed}")
-        print(f"Total checks: {result.summary.total_checks}")
-        print(f"Passed checks: {result.summary.passed_checks}")
-        print(f"Failed checks: {result.summary.failed_checks}")
-        print("Checks:")
+        output_file = save_results_to_file(result.model_dump(), args.clip_id, args.output_dir)
+        logger.info("Check complete, results saved to: %s", output_file)
+        logger.info("Passed: %s", result.passed)
+        logger.info("Total checks: %s", result.summary.total_checks)
+        logger.info("Passed checks: %s", result.summary.passed_checks)
+        logger.info("Failed checks: %s", result.summary.failed_checks)
+        logger.info("Checks:")
         for check in result.checks:
-            print(f"\t{check.variable}: {check.passed}")
-    except Exception as e:
-        import traceback
-
-        print(f"Error processing sample: {e}")
-        if args.verbose == "DEBUG":
-            traceback.print_exc()
+            logger.info("\t%s: %s", check.variable, check.passed)
+    except Exception:
+        logger.exception("Error processing sample")
         sys.exit(1)
 
 

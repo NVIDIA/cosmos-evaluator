@@ -1,0 +1,4 @@
+# Schema files applied on first initialization, in listed order, by tables_manifest.sh.
+# Entries are filenames relative to the schema directory (/etc/postgres-schemas).
+# Blank lines and lines starting with '#' are ignored.
+orchestration.sql

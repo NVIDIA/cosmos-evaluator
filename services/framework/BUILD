@@ -13,17 +13,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_library.bzl", "py_library")
+
+py_library(
+    name = "auth",
+    srcs = ["auth.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        requirement("fastapi"),
+        requirement("starlette"),
+    ],
+)
+
+py_library(
+    name = "concurrency",
+    srcs = ["concurrency.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "streaming",
+    srcs = ["streaming.py"],
+    visibility = ["//visibility:public"],
+)
 
 py_library(
     name = "service_base",
     srcs = ["service_base.py"],
-    tags = ["no-mypy"],
-    visibility = ["//services:__subpackages__"],
-)
-
-py_library(
-    name = "url_security",
-    srcs = ["url_security.py"],
-    visibility = ["//services:__subpackages__"],
+    visibility = ["//visibility:public"],
 )

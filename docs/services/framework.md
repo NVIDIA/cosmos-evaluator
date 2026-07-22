@@ -175,7 +175,7 @@ In `local` environment, credentials are automatically loaded from `~/.cosmos_eva
 
 ## Standard Endpoints
 
-Every Cosmos Evaluator service exposes three endpoints:
+Every Cosmos Evaluator service exposes at least these three endpoints (individual services may add more — for example, the Objects service also exposes a `/process/stream` endpoint):
 
 ### `GET /health`
 
@@ -185,9 +185,9 @@ Returns service status for monitoring and service discovery.
 {
   "success": true,
   "data": {
-    "service": "obstacle_correspondence",
+    "service": "objects",
     "status": "healthy",
-    "version": "1.15.0",
+    "version": "1.1.0",
     "environment": "local"
   }
 }
@@ -208,7 +208,7 @@ Returns the default configuration for the checker, useful for clients to discove
   "success": true,
   "data": {
     "default_config": {
-      "av.obstacle": { ... }
+      "av.objects_single_view": { ... }
     }
   }
 }
@@ -221,21 +221,24 @@ Returns the default configuration for the checker, useful for clients to discove
 dazel run //services:rest_apis
 
 # Individual services
-dazel run //services/obstacle_correspondence:rest_api
-dazel run //services/vlm:rest_api
+dazel run //services/objects/single_view:rest_api
 
 # With custom port
-dazel run //services/obstacle_correspondence:rest_api -- --port 9000
+dazel run //services/objects/single_view:rest_api -- --port 9000
 ```
 
 Default ports (local development):
 
 | Service | Port |
 |---------|------|
-| Obstacle Correspondence | 8082 |
-| VLM | 8083 |
+| Arbitrator | 8080 |
+| Objects Single View | 8082 |
+| Database REST API | 8087 |
 
-## Example: Calling the Obstacle Service
+For how the Arbitrator and Database REST API coordinate checkers and record results, see the
+[Orchestration Layer Guide](orchestration.md).
+
+## Example: Calling the Objects Service
 
 ```bash
 # Check health
@@ -244,20 +247,24 @@ curl http://localhost:8082/health
 # Get default config
 curl http://localhost:8082/config
 
-# Process a request (example uses repo sample data; mount with -v $(pwd)/checks/sample_data/cosmos_public:/data for local mode)
+# Process a request. The clip_id is auto-derived from the RDS-HQ archive (not a request field), so
+# rds_hq_url must be a single-clip zip with its layer folders (pose/, ftheta_intrinsic/, ...) at the top
+# level; world_model_video_url is required. The repo ships a ready-made fixture,
+# checks/sample_data/rds_hq_single_clip.zip, paired with the 0d21d408 world/augmented sample videos. Paths
+# must be readable by the Objects service; see checks/objects.md for the mounted-path (/data) Docker variant.
 curl -X POST http://localhost:8082/process \
   -H "Content-Type: application/json" \
   -d '{
-    "clip_id": "01ce78ad-9e9a-4df9-95d1-1d50e41a04ce_764657799000_764677799000",
-    "rds_hq_url": "/data/rds_hq.zip",
-    "augmented_video_url": "/data/01ce78ad-9e9a-4df9-95d1-1d50e41a04ce_764657799000_764677799000_0_Morning.30fps.mp4",
-    "camera_name": "camera_front_wide_120fov"
+    "camera_name": "camera_front_wide_120fov",
+    "rds_hq_url": "checks/sample_data/rds_hq_single_clip.zip",
+    "augmented_video_url": "checks/sample_data/0d21d408-ceca-4af6-9c4b-4f6f78ee7459_1727936028200000_rgb.mp4",
+    "world_model_video_url": "checks/sample_data/0d21d408-ceca-4af6-9c4b-4f6f78ee7459_1727936028200000_0.mp4"
   }'
 ```
 
 ## Building a Custom Service
 
-See the [Custom Checker Tutorial](../tutorials/custom-checker.md) for a complete walkthrough of building a new checker service from scratch.
+See the [Custom Checker Tutorial](../tutorials/custom_checker.md) for a complete walkthrough of building a new checker service from scratch.
 
 The general steps are:
 
@@ -267,4 +274,4 @@ The general steps are:
 4. **Build REST API** — FastAPI app with `/health`, `/process`, `/config` endpoints
 5. **Create BUILD file** — Bazel targets for library, binary, and tests
 
-The Obstacle and VLM services in `services/obstacle_correspondence/` and `services/vlm/` serve as reference implementations.
+The Objects service in `services/objects/single_view/` serves as a reference implementation.

@@ -25,6 +25,33 @@ from utils.bazel import get_runfiles_path
 logger = logging.getLogger(__name__)
 
 
+def add_uuid_to_filename(name: str, uid: str) -> str:
+    """Insert ``uid`` before the file extension of ``name``.
+
+    The function preserves multi-dot stems by treating only the final
+    extension (``Path.suffix``) as the extension. For example::
+
+        add_uuid_to_filename("clip.dynamic.objects.results.json", "abc")
+        # -> "clip.dynamic.objects.results.abc.json"
+
+        add_uuid_to_filename("clip.egomotion.mp4", "abc")
+        # -> "clip.egomotion.abc.mp4"
+
+    Args:
+        name: The original filename (no directory component expected).
+        uid: The unique id to inject before the extension.
+
+    Returns:
+        The new filename with ``uid`` inserted before the extension. If the
+        input has no extension, ``uid`` is appended (e.g. ``"foo"`` ->
+        ``"foo.abc"``).
+    """
+    p = Path(name)
+    suffix = p.suffix
+    stem = p.stem
+    return f"{stem}.{uid}{suffix}" if suffix else f"{stem}.{uid}"
+
+
 def extract_clip_id(rds_hq_dir_path: Path) -> str:
     """Extract clip ID from the tar files in the extracted RDS HQ directory.
 
@@ -44,7 +71,7 @@ def extract_clip_id(rds_hq_dir_path: Path) -> str:
     # Format: 1408ad50-5d9c-463d-a6c9-9e042c7cbcb3_17280960000.tar
     clip_id = tar_files[0].stem  # Remove .tar extension
 
-    logger.info(f"Extracted clip_id: {clip_id}")
+    logger.info("Extracted clip_id: %s", clip_id)
     return clip_id
 
 
@@ -73,42 +100,52 @@ def get_contents_from_runfile(repo_path: str) -> str:
     """Read the contents of a file in the Bazel runfiles directory.
 
     Args:
-        repo_path: Path to the file in the repository (e.g., "services/obstacle_correspondence/version.txt")
+        repo_path: Path to the file in the repository (e.g. "services/objects/single_view/version.txt")
 
     Returns:
         Contents of the file
 
     Raises:
+        ValueError: If repo_path is empty
         FileNotFoundError: If the file is not found
     """
+    if not repo_path:
+        raise ValueError("repo_path must not be empty")
     file_path = get_runfiles_path(repo_path)
-    if file_path:
-        return get_contents_from_file(file_path)
-
-    # PEX/container execution often has no Bazel runfiles manifest. In that case,
-    # resolve repo-relative paths from the code root (works for bundled data files).
-    repo_root = Path(__file__).resolve().parents[1]
-    fallback_path = repo_root / repo_path
-    if fallback_path.exists():
-        return get_contents_from_file(str(fallback_path))
-
-    raise FileNotFoundError(f"File not found: {repo_path}")
+    if not file_path:
+        raise FileNotFoundError(f"File not found: {repo_path}")
+    return get_contents_from_file(file_path)
 
 
-def get_git_sha() -> str:
+def get_git_sha() -> str | None:
     """Get the current Git commit SHA.
 
     Tries multiple sources in order:
     1. Container path (/app/git_sha.txt) - available in Docker containers via git_sha_layer
-    2. Bazel runfiles - available when //utils:git_sha is in data deps (local dev, tests)
+    2. Bazel runfiles - available when @cosmos_eval//utils:git_sha is in data deps (local dev, tests)
 
     Returns:
-        Git SHA
+        Git SHA string, or None if not available (e.g. image_base test images).
     """
     # Container path (available for :rest_api_deployment via git_sha_layer)
     container_path = "/app/git_sha.txt"
     if Path(container_path).exists():
         return get_contents_from_file(container_path).split("=")[1].strip()
-    else:
-        # Bazel runfiles (available for :rest_api which has //utils:git_sha in data)
-        return get_contents_from_runfile("utils/git_sha.txt").split("=")[1].strip()
+
+    # Bazel runfiles. The git_sha genrule lives in the cosmos_eval module
+    # (@cosmos_eval//utils:git_sha), so we look it up via the apparent repo name
+    # using the main module's repo mapping.
+    runfile_path = get_runfiles_path("utils/git_sha.txt", external_repo="cosmos_eval", source_repo="")
+    if not runfile_path:
+        return None
+    try:
+        contents = get_contents_from_file(runfile_path)
+    except (FileNotFoundError, ValueError):
+        # FileNotFoundError: runfile missing from sandbox.
+        # ValueError: get_contents_from_file raises on empty file.
+        return None
+    parts = contents.split("=", 1)
+    if len(parts) != 2:
+        return None
+    sha = parts[1].strip()
+    return sha or None

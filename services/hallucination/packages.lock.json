@@ -4,898 +4,935 @@
 			"arch": "amd64",
 			"dependencies": [
 				{
-					"key": "libglx0_1.7.0-1-p-b2_amd64",
+					"key": "libglx0_1.4.0-1_amd64",
 					"name": "libglx0",
-					"version": "1.7.0-1+b2"
+					"version": "1.4.0-1"
 				},
 				{
-					"key": "libglx-mesa0_25.0.7-2_amd64",
+					"key": "libglx-mesa0_23.2.1-1ubuntu3.1_22.04.3_amd64",
 					"name": "libglx-mesa0",
-					"version": "25.0.7-2"
+					"version": "23.2.1-1ubuntu3.1~22.04.3"
 				},
 				{
-					"key": "libgl1-mesa-dri_25.0.7-2_amd64",
+					"key": "libgl1-mesa-dri_23.2.1-1ubuntu3.1_22.04.3_amd64",
 					"name": "libgl1-mesa-dri",
-					"version": "25.0.7-2"
+					"version": "23.2.1-1ubuntu3.1~22.04.3"
 				},
 				{
-					"key": "libc6_2.41-12-p-deb13u1_amd64",
-					"name": "libc6",
-					"version": "2.41-12+deb13u1"
-				},
-				{
-					"key": "libgcc-s1_14.2.0-19_amd64",
-					"name": "libgcc-s1",
-					"version": "14.2.0-19"
-				},
-				{
-					"key": "gcc-14-base_14.2.0-19_amd64",
-					"name": "gcc-14-base",
-					"version": "14.2.0-19"
-				},
-				{
-					"key": "libvulkan1_1.4.309.0-1_amd64",
-					"name": "libvulkan1",
-					"version": "1.4.309.0-1"
-				},
-				{
-					"key": "libgbm1_25.0.7-2_amd64",
-					"name": "libgbm1",
-					"version": "25.0.7-2"
-				},
-				{
-					"key": "mesa-libgallium_25.0.7-2_amd64",
-					"name": "mesa-libgallium",
-					"version": "25.0.7-2"
-				},
-				{
-					"key": "zlib1g_1-1.3.dfsg-p-really1.3.1-1-p-b1_amd64",
+					"key": "zlib1g_1-1.2.11.dfsg-2ubuntu9.2_amd64",
 					"name": "zlib1g",
-					"version": "1:1.3.dfsg+really1.3.1-1+b1"
+					"version": "1:1.2.11.dfsg-2ubuntu9.2"
 				},
 				{
-					"key": "libzstd1_1.5.7-p-dfsg-1_amd64",
+					"key": "libc6_2.35-0ubuntu3.13_amd64",
+					"name": "libc6",
+					"version": "2.35-0ubuntu3.13"
+				},
+				{
+					"key": "libcrypt1_1-4.4.27-1_amd64",
+					"name": "libcrypt1",
+					"version": "1:4.4.27-1"
+				},
+				{
+					"key": "libgcc-s1_12.3.0-1ubuntu1_22.04.3_amd64",
+					"name": "libgcc-s1",
+					"version": "12.3.0-1ubuntu1~22.04.3"
+				},
+				{
+					"key": "gcc-12-base_12.3.0-1ubuntu1_22.04.3_amd64",
+					"name": "gcc-12-base",
+					"version": "12.3.0-1ubuntu1~22.04.3"
+				},
+				{
+					"key": "libzstd1_1.4.8-p-dfsg-3build1_amd64",
 					"name": "libzstd1",
-					"version": "1.5.7+dfsg-1"
+					"version": "1.4.8+dfsg-3build1"
 				},
 				{
-					"key": "libxshmfence1_1.3.3-1_amd64",
-					"name": "libxshmfence1",
-					"version": "1.3.3-1"
-				},
-				{
-					"key": "libxcb1_1.17.0-2-p-b1_amd64",
-					"name": "libxcb1",
-					"version": "1.17.0-2+b1"
-				},
-				{
-					"key": "libxdmcp6_1-1.1.5-1_amd64",
-					"name": "libxdmcp6",
-					"version": "1:1.1.5-1"
-				},
-				{
-					"key": "libxau6_1-1.0.11-1_amd64",
-					"name": "libxau6",
-					"version": "1:1.0.11-1"
-				},
-				{
-					"key": "libxcb-xfixes0_1.17.0-2-p-b1_amd64",
-					"name": "libxcb-xfixes0",
-					"version": "1.17.0-2+b1"
-				},
-				{
-					"key": "libxcb-sync1_1.17.0-2-p-b1_amd64",
-					"name": "libxcb-sync1",
-					"version": "1.17.0-2+b1"
-				},
-				{
-					"key": "libxcb-randr0_1.17.0-2-p-b1_amd64",
-					"name": "libxcb-randr0",
-					"version": "1.17.0-2+b1"
-				},
-				{
-					"key": "libxcb-present0_1.17.0-2-p-b1_amd64",
-					"name": "libxcb-present0",
-					"version": "1.17.0-2+b1"
-				},
-				{
-					"key": "libxcb-dri3-0_1.17.0-2-p-b1_amd64",
+					"key": "libxcb-dri3-0_1.14-3ubuntu3_amd64",
 					"name": "libxcb-dri3-0",
-					"version": "1.17.0-2+b1"
+					"version": "1.14-3ubuntu3"
 				},
 				{
-					"key": "libx11-xcb1_2-1.8.12-1_amd64",
-					"name": "libx11-xcb1",
-					"version": "2:1.8.12-1"
+					"key": "libxcb1_1.14-3ubuntu3_amd64",
+					"name": "libxcb1",
+					"version": "1.14-3ubuntu3"
 				},
 				{
-					"key": "libx11-6_2-1.8.12-1_amd64",
-					"name": "libx11-6",
-					"version": "2:1.8.12-1"
+					"key": "libxdmcp6_1-1.1.3-0ubuntu5_amd64",
+					"name": "libxdmcp6",
+					"version": "1:1.1.3-0ubuntu5"
 				},
 				{
-					"key": "libx11-data_2-1.8.12-1_amd64",
-					"name": "libx11-data",
-					"version": "2:1.8.12-1"
-				},
-				{
-					"key": "libstdc-p--p-6_14.2.0-19_amd64",
-					"name": "libstdc++6",
-					"version": "14.2.0-19"
-				},
-				{
-					"key": "libsensors5_1-3.6.2-2_amd64",
-					"name": "libsensors5",
-					"version": "1:3.6.2-2"
-				},
-				{
-					"key": "libsensors-config_1-3.6.2-2_amd64",
-					"name": "libsensors-config",
-					"version": "1:3.6.2-2"
-				},
-				{
-					"key": "libllvm19_1-19.1.7-3-p-b1_amd64",
-					"name": "libllvm19",
-					"version": "1:19.1.7-3+b1"
-				},
-				{
-					"key": "libz3-4_4.13.3-1_amd64",
-					"name": "libz3-4",
-					"version": "4.13.3-1"
-				},
-				{
-					"key": "libxml2_2.12.7-p-dfsg-p-really2.9.14-2.1-p-deb13u2_amd64",
-					"name": "libxml2",
-					"version": "2.12.7+dfsg+really2.9.14-2.1+deb13u2"
-				},
-				{
-					"key": "liblzma5_5.8.1-1_amd64",
-					"name": "liblzma5",
-					"version": "5.8.1-1"
-				},
-				{
-					"key": "libffi8_3.4.8-2_amd64",
-					"name": "libffi8",
-					"version": "3.4.8-2"
-				},
-				{
-					"key": "libedit2_3.1-20250104-1_amd64",
-					"name": "libedit2",
-					"version": "3.1-20250104-1"
-				},
-				{
-					"key": "libtinfo6_6.5-p-20250216-2_amd64",
-					"name": "libtinfo6",
-					"version": "6.5+20250216-2"
-				},
-				{
-					"key": "libbsd0_0.12.2-2_amd64",
+					"key": "libbsd0_0.11.5-1_amd64",
 					"name": "libbsd0",
-					"version": "0.12.2-2"
+					"version": "0.11.5-1"
 				},
 				{
-					"key": "libmd0_1.1.0-2-p-b1_amd64",
+					"key": "libmd0_1.0.4-1build1_amd64",
 					"name": "libmd0",
-					"version": "1.1.0-2+b1"
+					"version": "1.0.4-1build1"
 				},
 				{
-					"key": "libexpat1_2.7.1-2_amd64",
+					"key": "libxau6_1-1.0.9-1build5_amd64",
+					"name": "libxau6",
+					"version": "1:1.0.9-1build5"
+				},
+				{
+					"key": "libstdc-p--p-6_12.3.0-1ubuntu1_22.04.3_amd64",
+					"name": "libstdc++6",
+					"version": "12.3.0-1ubuntu1~22.04.3"
+				},
+				{
+					"key": "libsensors5_1-3.6.0-7ubuntu1_amd64",
+					"name": "libsensors5",
+					"version": "1:3.6.0-7ubuntu1"
+				},
+				{
+					"key": "libsensors-config_1-3.6.0-7ubuntu1_amd64",
+					"name": "libsensors-config",
+					"version": "1:3.6.0-7ubuntu1"
+				},
+				{
+					"key": "libllvm15_1-15.0.7-0ubuntu0.22.04.3_amd64",
+					"name": "libllvm15",
+					"version": "1:15.0.7-0ubuntu0.22.04.3"
+				},
+				{
+					"key": "libxml2_2.9.13-p-dfsg-1ubuntu0.11_amd64",
+					"name": "libxml2",
+					"version": "2.9.13+dfsg-1ubuntu0.11"
+				},
+				{
+					"key": "liblzma5_5.2.5-2ubuntu1_amd64",
+					"name": "liblzma5",
+					"version": "5.2.5-2ubuntu1"
+				},
+				{
+					"key": "libicu70_70.1-2_amd64",
+					"name": "libicu70",
+					"version": "70.1-2"
+				},
+				{
+					"key": "libtinfo6_6.3-2ubuntu0.1_amd64",
+					"name": "libtinfo6",
+					"version": "6.3-2ubuntu0.1"
+				},
+				{
+					"key": "libffi8_3.4.2-4_amd64",
+					"name": "libffi8",
+					"version": "3.4.2-4"
+				},
+				{
+					"key": "libedit2_3.1-20210910-1build1_amd64",
+					"name": "libedit2",
+					"version": "3.1-20210910-1build1"
+				},
+				{
+					"key": "libglapi-mesa_23.2.1-1ubuntu3.1_22.04.3_amd64",
+					"name": "libglapi-mesa",
+					"version": "23.2.1-1ubuntu3.1~22.04.3"
+				},
+				{
+					"key": "libexpat1_2.4.7-1ubuntu0.7_amd64",
 					"name": "libexpat1",
-					"version": "2.7.1-2"
+					"version": "2.4.7-1ubuntu0.7"
 				},
 				{
-					"key": "libelf1t64_0.192-4_amd64",
-					"name": "libelf1t64",
-					"version": "0.192-4"
+					"key": "libelf1_0.186-1ubuntu0.1_amd64",
+					"name": "libelf1",
+					"version": "0.186-1ubuntu0.1"
 				},
 				{
-					"key": "libdrm2_2.4.124-2_amd64",
+					"key": "libdrm2_2.4.113-2_ubuntu0.22.04.1_amd64",
 					"name": "libdrm2",
-					"version": "2.4.124-2"
+					"version": "2.4.113-2~ubuntu0.22.04.1"
 				},
 				{
-					"key": "libdrm-common_2.4.124-2_amd64",
+					"key": "libdrm-common_2.4.113-2_ubuntu0.22.04.1_amd64",
 					"name": "libdrm-common",
-					"version": "2.4.124-2"
+					"version": "2.4.113-2~ubuntu0.22.04.1"
 				},
 				{
-					"key": "libdrm-intel1_2.4.124-2_amd64",
+					"key": "libdrm-radeon1_2.4.113-2_ubuntu0.22.04.1_amd64",
+					"name": "libdrm-radeon1",
+					"version": "2.4.113-2~ubuntu0.22.04.1"
+				},
+				{
+					"key": "libdrm-nouveau2_2.4.113-2_ubuntu0.22.04.1_amd64",
+					"name": "libdrm-nouveau2",
+					"version": "2.4.113-2~ubuntu0.22.04.1"
+				},
+				{
+					"key": "libdrm-intel1_2.4.113-2_ubuntu0.22.04.1_amd64",
 					"name": "libdrm-intel1",
-					"version": "2.4.124-2"
+					"version": "2.4.113-2~ubuntu0.22.04.1"
 				},
 				{
-					"key": "libpciaccess0_0.17-3-p-b3_amd64",
+					"key": "libpciaccess0_0.16-3_amd64",
 					"name": "libpciaccess0",
-					"version": "0.17-3+b3"
+					"version": "0.16-3"
 				},
 				{
-					"key": "libdrm-amdgpu1_2.4.124-2_amd64",
+					"key": "libdrm-amdgpu1_2.4.113-2_ubuntu0.22.04.1_amd64",
 					"name": "libdrm-amdgpu1",
-					"version": "2.4.124-2"
+					"version": "2.4.113-2~ubuntu0.22.04.1"
 				},
 				{
-					"key": "libwayland-server0_1.23.1-3_amd64",
-					"name": "libwayland-server0",
-					"version": "1.23.1-3"
-				},
-				{
-					"key": "libxxf86vm1_1-1.1.4-1-p-b4_amd64",
+					"key": "libxxf86vm1_1-1.1.4-1build3_amd64",
 					"name": "libxxf86vm1",
-					"version": "1:1.1.4-1+b4"
+					"version": "1:1.1.4-1build3"
 				},
 				{
-					"key": "libxext6_2-1.3.4-1-p-b3_amd64",
+					"key": "libxext6_2-1.3.4-1build1_amd64",
 					"name": "libxext6",
-					"version": "2:1.3.4-1+b3"
+					"version": "2:1.3.4-1build1"
 				},
 				{
-					"key": "libxcb-shm0_1.17.0-2-p-b1_amd64",
+					"key": "libx11-6_2-1.7.5-1ubuntu0.3_amd64",
+					"name": "libx11-6",
+					"version": "2:1.7.5-1ubuntu0.3"
+				},
+				{
+					"key": "libx11-data_2-1.7.5-1ubuntu0.3_amd64",
+					"name": "libx11-data",
+					"version": "2:1.7.5-1ubuntu0.3"
+				},
+				{
+					"key": "libxshmfence1_1.3-1build4_amd64",
+					"name": "libxshmfence1",
+					"version": "1.3-1build4"
+				},
+				{
+					"key": "libxfixes3_1-6.0.0-1_amd64",
+					"name": "libxfixes3",
+					"version": "1:6.0.0-1"
+				},
+				{
+					"key": "libxcb-xfixes0_1.14-3ubuntu3_amd64",
+					"name": "libxcb-xfixes0",
+					"version": "1.14-3ubuntu3"
+				},
+				{
+					"key": "libxcb-sync1_1.14-3ubuntu3_amd64",
+					"name": "libxcb-sync1",
+					"version": "1.14-3ubuntu3"
+				},
+				{
+					"key": "libxcb-shm0_1.14-3ubuntu3_amd64",
 					"name": "libxcb-shm0",
-					"version": "1.17.0-2+b1"
+					"version": "1.14-3ubuntu3"
 				},
 				{
-					"key": "libxcb-glx0_1.17.0-2-p-b1_amd64",
+					"key": "libxcb-randr0_1.14-3ubuntu3_amd64",
+					"name": "libxcb-randr0",
+					"version": "1.14-3ubuntu3"
+				},
+				{
+					"key": "libxcb-present0_1.14-3ubuntu3_amd64",
+					"name": "libxcb-present0",
+					"version": "1.14-3ubuntu3"
+				},
+				{
+					"key": "libxcb-glx0_1.14-3ubuntu3_amd64",
 					"name": "libxcb-glx0",
-					"version": "1.17.0-2+b1"
+					"version": "1.14-3ubuntu3"
 				},
 				{
-					"key": "libglvnd0_1.7.0-1-p-b2_amd64",
+					"key": "libxcb-dri2-0_1.14-3ubuntu3_amd64",
+					"name": "libxcb-dri2-0",
+					"version": "1.14-3ubuntu3"
+				},
+				{
+					"key": "libx11-xcb1_2-1.7.5-1ubuntu0.3_amd64",
+					"name": "libx11-xcb1",
+					"version": "2:1.7.5-1ubuntu0.3"
+				},
+				{
+					"key": "libglvnd0_1.4.0-1_amd64",
 					"name": "libglvnd0",
-					"version": "1.7.0-1+b2"
+					"version": "1.4.0-1"
 				}
 			],
-			"key": "libgl1_1.7.0-1-p-b2_amd64",
+			"key": "libgl1_1.4.0-1_amd64",
 			"name": "libgl1",
-			"sha256": "87fa2f6e5abaed4ed385fac879c8dd735af719ee2300222d901793c66e041678",
+			"sha256": "4fb2bbff94bb1a59bbdb40041e7a8ab58db2a003a151f4055357af03f0b78666",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libg/libglvnd/libgl1_1.7.0-1+b2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libg/libglvnd/libgl1_1.4.0-1_amd64.deb"
 			],
-			"version": "1.7.0-1+b2"
+			"version": "1.4.0-1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libglx0_1.7.0-1-p-b2_amd64",
+			"key": "libglx0_1.4.0-1_amd64",
 			"name": "libglx0",
-			"sha256": "2721fdca0fe3bd963cb39482eabc253af52b88f4a7f6dbb69e475549daf5af3b",
+			"sha256": "950068e8a3ad3905058d21a8c870c37989e48c0a537a7c57231c277af19f5395",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libg/libglvnd/libglx0_1.7.0-1+b2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libg/libglvnd/libglx0_1.4.0-1_amd64.deb"
 			],
-			"version": "1.7.0-1+b2"
+			"version": "1.4.0-1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libglx-mesa0_25.0.7-2_amd64",
+			"key": "libglx-mesa0_23.2.1-1ubuntu3.1_22.04.3_amd64",
 			"name": "libglx-mesa0",
-			"sha256": "085bd46a88cd771f8d565e2392a3c4c316802f4d1c7bc2f1d177a612c6b18e0e",
+			"sha256": "24724a3cb586301dd809a66fc01ace7da59f2be1fb81ab5690e54d1740993a1e",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/m/mesa/libglx-mesa0_25.0.7-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/m/mesa/libglx-mesa0_23.2.1-1ubuntu3.1~22.04.3_amd64.deb"
 			],
-			"version": "25.0.7-2"
+			"version": "23.2.1-1ubuntu3.1~22.04.3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libgl1-mesa-dri_25.0.7-2_amd64",
+			"key": "libgl1-mesa-dri_23.2.1-1ubuntu3.1_22.04.3_amd64",
 			"name": "libgl1-mesa-dri",
-			"sha256": "ae0fac5003a539400cb6bf62b79f438531839aba6ce51e90b24dac0c68811044",
+			"sha256": "b4119271ea60062864b8ce982076844e74bcb2ca53076d7300c5dffd34d3aeb2",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/m/mesa/libgl1-mesa-dri_25.0.7-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/m/mesa/libgl1-mesa-dri_23.2.1-1ubuntu3.1~22.04.3_amd64.deb"
 			],
-			"version": "25.0.7-2"
+			"version": "23.2.1-1ubuntu3.1~22.04.3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libc6_2.41-12-p-deb13u1_amd64",
-			"name": "libc6",
-			"sha256": "0a51c7ba7c59b3c664b836fe33c5184e6f5a869f57e86613381e954d74282b66",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u1_amd64.deb"
-			],
-			"version": "2.41-12+deb13u1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libgcc-s1_14.2.0-19_amd64",
-			"name": "libgcc-s1",
-			"sha256": "3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_amd64.deb"
-			],
-			"version": "14.2.0-19"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "gcc-14-base_14.2.0-19_amd64",
-			"name": "gcc-14-base",
-			"sha256": "5b6825de4263824b78c4c51f6476414f3b4e89c2ab63e81dc8b9b5501e867cf6",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/g/gcc-14/gcc-14-base_14.2.0-19_amd64.deb"
-			],
-			"version": "14.2.0-19"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libvulkan1_1.4.309.0-1_amd64",
-			"name": "libvulkan1",
-			"sha256": "f47da79cd140264fe21cceb08bc87a71bc7fec05819e4a421f3f518d21101a37",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_amd64.deb"
-			],
-			"version": "1.4.309.0-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libgbm1_25.0.7-2_amd64",
-			"name": "libgbm1",
-			"sha256": "fb71f28e7afcfcaeb6abc6eef5e1780c5a31da000391d5eb1dd545c90e12a1a0",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/m/mesa/libgbm1_25.0.7-2_amd64.deb"
-			],
-			"version": "25.0.7-2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "mesa-libgallium_25.0.7-2_amd64",
-			"name": "mesa-libgallium",
-			"sha256": "25c21a5caca617895e15846f433840572f4b7492c6563a685d932a24e67098ee",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/m/mesa/mesa-libgallium_25.0.7-2_amd64.deb"
-			],
-			"version": "25.0.7-2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "zlib1g_1-1.3.dfsg-p-really1.3.1-1-p-b1_amd64",
+			"key": "zlib1g_1-1.2.11.dfsg-2ubuntu9.2_amd64",
 			"name": "zlib1g",
-			"sha256": "015be740d6236ad114582dea500c1d907f29e16d6db00566ca32fb68d71ac90d",
+			"sha256": "9dc17e51a1be2d9ed63b7b84ef0e4e29c5abe6f1bc62cb03e7181483cce8a2f2",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+b1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/z/zlib/zlib1g_1.2.11.dfsg-2ubuntu9.2_amd64.deb"
 			],
-			"version": "1:1.3.dfsg+really1.3.1-1+b1"
+			"version": "1:1.2.11.dfsg-2ubuntu9.2"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libzstd1_1.5.7-p-dfsg-1_amd64",
+			"key": "libc6_2.35-0ubuntu3.13_amd64",
+			"name": "libc6",
+			"sha256": "48f29742cb2096895e932c6708dfebb498e1e96f5cb09955edae42beb6f01dfa",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/glibc/libc6_2.35-0ubuntu3.13_amd64.deb"
+			],
+			"version": "2.35-0ubuntu3.13"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libcrypt1_1-4.4.27-1_amd64",
+			"name": "libcrypt1",
+			"sha256": "3fa566e9f861a08736cbc5a97562d9d6e4f0c00450fbeafcb6d7583423b04a98",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcrypt/libcrypt1_4.4.27-1_amd64.deb"
+			],
+			"version": "1:4.4.27-1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libgcc-s1_12.3.0-1ubuntu1_22.04.3_amd64",
+			"name": "libgcc-s1",
+			"sha256": "d383e642d83263147f7b4b69fb92cf1036e5246c6be3accf10b77f986684589a",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/gcc-12/libgcc-s1_12.3.0-1ubuntu1~22.04.3_amd64.deb"
+			],
+			"version": "12.3.0-1ubuntu1~22.04.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "gcc-12-base_12.3.0-1ubuntu1_22.04.3_amd64",
+			"name": "gcc-12-base",
+			"sha256": "7f9253b7e0976f0526fc21346c73ee006e185a7b2f2f865048ea78a2af55bc8d",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/gcc-12/gcc-12-base_12.3.0-1ubuntu1~22.04.3_amd64.deb"
+			],
+			"version": "12.3.0-1ubuntu1~22.04.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libzstd1_1.4.8-p-dfsg-3build1_amd64",
 			"name": "libzstd1",
-			"sha256": "2f6a2aeacfc925eba8b00ac9139bc4bfccf8cacb09eb93de067074b26948eef9",
+			"sha256": "ae7db00ce8b093e50c994518b90203544e063b4bc574836a048bb142b950b2c9",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd1_1.5.7+dfsg-1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libz/libzstd/libzstd1_1.4.8+dfsg-3build1_amd64.deb"
 			],
-			"version": "1.5.7+dfsg-1"
+			"version": "1.4.8+dfsg-3build1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libxshmfence1_1.3.3-1_amd64",
-			"name": "libxshmfence1",
-			"sha256": "7b339e9e5b2349723d35af4df89bcc7aa456bbdf8ba1754358f9b44c3fe1f964",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxshmfence/libxshmfence1_1.3.3-1_amd64.deb"
-			],
-			"version": "1.3.3-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxcb1_1.17.0-2-p-b1_amd64",
-			"name": "libxcb1",
-			"sha256": "5c222a72d11b866447da31693254f738430726e3e065a384e82687b2fd2f978b",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb1_1.17.0-2+b1_amd64.deb"
-			],
-			"version": "1.17.0-2+b1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxdmcp6_1-1.1.5-1_amd64",
-			"name": "libxdmcp6",
-			"sha256": "0740dc760916b2008b45417a42a8fd7dd5de370fb57d31373f15034cda8acf0b",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxdmcp/libxdmcp6_1.1.5-1_amd64.deb"
-			],
-			"version": "1:1.1.5-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxau6_1-1.0.11-1_amd64",
-			"name": "libxau6",
-			"sha256": "689a9f0e0ba3e2c65431f864871e303ee904de69dd28abfc462663fae030227f",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxau/libxau6_1.0.11-1_amd64.deb"
-			],
-			"version": "1:1.0.11-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxcb-xfixes0_1.17.0-2-p-b1_amd64",
-			"name": "libxcb-xfixes0",
-			"sha256": "f9c1aafc18bf9e4662e34bbaf3bb00f1f4e8c2fc1dd786fdfb6cb9cb6c64fae7",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-xfixes0_1.17.0-2+b1_amd64.deb"
-			],
-			"version": "1.17.0-2+b1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxcb-sync1_1.17.0-2-p-b1_amd64",
-			"name": "libxcb-sync1",
-			"sha256": "0ce4770ed1505be9ddc6473045e4662d062aff2f3077ee684265f01cfb543559",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-sync1_1.17.0-2+b1_amd64.deb"
-			],
-			"version": "1.17.0-2+b1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxcb-randr0_1.17.0-2-p-b1_amd64",
-			"name": "libxcb-randr0",
-			"sha256": "f5d9fe5fdf797918f81f0abf6cfd4270bd54659540cddb4da709ab7154523214",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-randr0_1.17.0-2+b1_amd64.deb"
-			],
-			"version": "1.17.0-2+b1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxcb-present0_1.17.0-2-p-b1_amd64",
-			"name": "libxcb-present0",
-			"sha256": "db95ea4630c55bd7f3281cb60ccf75b1627ef2f4399e1939f8f6161e584a92fb",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-present0_1.17.0-2+b1_amd64.deb"
-			],
-			"version": "1.17.0-2+b1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxcb-dri3-0_1.17.0-2-p-b1_amd64",
+			"key": "libxcb-dri3-0_1.14-3ubuntu3_amd64",
 			"name": "libxcb-dri3-0",
-			"sha256": "f446d42fb5fcebbb3e347368ba83616769fdb271d85b2f49048e337f3163d267",
+			"sha256": "88f306f8421abb5e0a70057925405b98162e6ade8fa2e9cdf67f798012e39b7f",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-dri3-0_1.17.0-2+b1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-dri3-0_1.14-3ubuntu3_amd64.deb"
 			],
-			"version": "1.17.0-2+b1"
+			"version": "1.14-3ubuntu3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libx11-xcb1_2-1.8.12-1_amd64",
-			"name": "libx11-xcb1",
-			"sha256": "e05f94d21a932fba5b09b9b13d99df776b155d3bc792c0e294451df9ffe1ba25",
+			"key": "libxcb1_1.14-3ubuntu3_amd64",
+			"name": "libxcb1",
+			"sha256": "9258f04136434e7a0ccd76041505421934284209693373cfa9c24acb3a641ec5",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libx11/libx11-xcb1_1.8.12-1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb1_1.14-3ubuntu3_amd64.deb"
 			],
-			"version": "2:1.8.12-1"
+			"version": "1.14-3ubuntu3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libx11-6_2-1.8.12-1_amd64",
-			"name": "libx11-6",
-			"sha256": "b5a3fd3bf8c8fd0364bfb9bea00dcba7fc301229bd02dded084632d31f5b0fb3",
+			"key": "libxdmcp6_1-1.1.3-0ubuntu5_amd64",
+			"name": "libxdmcp6",
+			"sha256": "6f6c869dcfc072fa77d24b72ba127bdf15d606bdffbeba4314fb39f4f324363d",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libx11/libx11-6_1.8.12-1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu5_amd64.deb"
 			],
-			"version": "2:1.8.12-1"
+			"version": "1:1.1.3-0ubuntu5"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libx11-data_2-1.8.12-1_amd64",
-			"name": "libx11-data",
-			"sha256": "c54f87069888f80ba4da586da6147d74c7598ccdd8b90906dbc4271fa414c738",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libx11/libx11-data_1.8.12-1_all.deb"
-			],
-			"version": "2:1.8.12-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libstdc-p--p-6_14.2.0-19_amd64",
-			"name": "libstdc++6",
-			"sha256": "ab1fa05837aa7a92aae748fd07a18a35f7d18bb4a71c4724fe2bbf0e32089de0",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/g/gcc-14/libstdc++6_14.2.0-19_amd64.deb"
-			],
-			"version": "14.2.0-19"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libsensors5_1-3.6.2-2_amd64",
-			"name": "libsensors5",
-			"sha256": "f0a994a6d7cfa695dea5343d0d1ba7eed796c0ad920c7282998b95f60049c4f6",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/l/lm-sensors/libsensors5_3.6.2-2_amd64.deb"
-			],
-			"version": "1:3.6.2-2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libsensors-config_1-3.6.2-2_amd64",
-			"name": "libsensors-config",
-			"sha256": "3056da80c7d963af795dab480ab6f6f4b154ad4ac39f522dc52d17c834fea253",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/l/lm-sensors/libsensors-config_3.6.2-2_all.deb"
-			],
-			"version": "1:3.6.2-2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libllvm19_1-19.1.7-3-p-b1_amd64",
-			"name": "libllvm19",
-			"sha256": "db0d614d61345ca710fb73e75105f1ec6e38898fa7b3aa99fa7eb7d8b0a11d57",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/l/llvm-toolchain-19/libllvm19_19.1.7-3+b1_amd64.deb"
-			],
-			"version": "1:19.1.7-3+b1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libz3-4_4.13.3-1_amd64",
-			"name": "libz3-4",
-			"sha256": "71383373523ef62d47eccf660cf6535c3febcbb3f88e54cb7a43124014b57359",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/z/z3/libz3-4_4.13.3-1_amd64.deb"
-			],
-			"version": "4.13.3-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxml2_2.12.7-p-dfsg-p-really2.9.14-2.1-p-deb13u2_amd64",
-			"name": "libxml2",
-			"sha256": "a0e9f2a7703d426c9f2f70c9b0112705cf141067ae6bb517e3faf070dcb2076f",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxml2/libxml2_2.12.7+dfsg+really2.9.14-2.1+deb13u2_amd64.deb"
-			],
-			"version": "2.12.7+dfsg+really2.9.14-2.1+deb13u2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "liblzma5_5.8.1-1_amd64",
-			"name": "liblzma5",
-			"sha256": "3a4b863e62478b1895909c5d3b719da0395d6fe6da46f2218db2b0436e0fe892",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/x/xz-utils/liblzma5_5.8.1-1_amd64.deb"
-			],
-			"version": "5.8.1-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libffi8_3.4.8-2_amd64",
-			"name": "libffi8",
-			"sha256": "0ebdc340de33333639c3c63874cd4b15ac2e83dfa1ef3053b7eefaf4919f4f68",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libf/libffi/libffi8_3.4.8-2_amd64.deb"
-			],
-			"version": "3.4.8-2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libedit2_3.1-20250104-1_amd64",
-			"name": "libedit2",
-			"sha256": "b002ea172b9c1e34a67bc497c523c67bb74c3f0a4e98113cb083990a1f1d3bfe",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/libe/libedit/libedit2_3.1-20250104-1_amd64.deb"
-			],
-			"version": "3.1-20250104-1"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libtinfo6_6.5-p-20250216-2_amd64",
-			"name": "libtinfo6",
-			"sha256": "8b9f6a7983e9418564e48a627518de4c03917b56efe68d7f3e93bd8fffa1cc10",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/n/ncurses/libtinfo6_6.5+20250216-2_amd64.deb"
-			],
-			"version": "6.5+20250216-2"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libbsd0_0.12.2-2_amd64",
+			"key": "libbsd0_0.11.5-1_amd64",
 			"name": "libbsd0",
-			"sha256": "e5a85986fa6bec3307ab1bc860736b478b331882bc45e17675a7bdf88eecb43a",
+			"sha256": "09367acdf59f28ffb71ba7bc36c516cff03b2765930cf9be7bb7ea7273e4c312",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libb/libbsd/libbsd0_0.12.2-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libb/libbsd/libbsd0_0.11.5-1_amd64.deb"
 			],
-			"version": "0.12.2-2"
+			"version": "0.11.5-1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libmd0_1.1.0-2-p-b1_amd64",
+			"key": "libmd0_1.0.4-1build1_amd64",
 			"name": "libmd0",
-			"sha256": "7244ec3839b61fac0c1884fe08aaa040f26e8f1f35f1f5d3482eacefd30d1b44",
+			"sha256": "bcdad5e400aeb660f0337a1c5c1a77e3effa91d0803e64ce2d000e9006f67cdb",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libm/libmd/libmd0_1.1.0-2+b1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libm/libmd/libmd0_1.0.4-1build1_amd64.deb"
 			],
-			"version": "1.1.0-2+b1"
+			"version": "1.0.4-1build1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libexpat1_2.7.1-2_amd64",
+			"key": "libxau6_1-1.0.9-1build5_amd64",
+			"name": "libxau6",
+			"sha256": "551fa4101394af894f5f401285eeca9756da94bb31ecb08ed36a549ec580cd10",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxau/libxau6_1.0.9-1build5_amd64.deb"
+			],
+			"version": "1:1.0.9-1build5"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libstdc-p--p-6_12.3.0-1ubuntu1_22.04.3_amd64",
+			"name": "libstdc++6",
+			"sha256": "29ef3d289b272704b75141906c8f683db0f2bdb0942061366691333bfb289bdc",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/gcc-12/libstdc++6_12.3.0-1ubuntu1~22.04.3_amd64.deb"
+			],
+			"version": "12.3.0-1ubuntu1~22.04.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libsensors5_1-3.6.0-7ubuntu1_amd64",
+			"name": "libsensors5",
+			"sha256": "8059077962c3109ac789dd16dcd0e68fdfce9e398cded0881803d677963f8d5f",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/l/lm-sensors/libsensors5_3.6.0-7ubuntu1_amd64.deb"
+			],
+			"version": "1:3.6.0-7ubuntu1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libsensors-config_1-3.6.0-7ubuntu1_amd64",
+			"name": "libsensors-config",
+			"sha256": "53f08afe04f0f525bccc1ad78e3eb2c7e7bb62b4104535c3680dd76c1e2122b3",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/l/lm-sensors/libsensors-config_3.6.0-7ubuntu1_all.deb"
+			],
+			"version": "1:3.6.0-7ubuntu1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libllvm15_1-15.0.7-0ubuntu0.22.04.3_amd64",
+			"name": "libllvm15",
+			"sha256": "96798f618e4071f7fa684037bd0bb88f15b4e8f2c80cbb64267aa39fe8a8a5ec",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/l/llvm-toolchain-15/libllvm15_15.0.7-0ubuntu0.22.04.3_amd64.deb"
+			],
+			"version": "1:15.0.7-0ubuntu0.22.04.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxml2_2.9.13-p-dfsg-1ubuntu0.11_amd64",
+			"name": "libxml2",
+			"sha256": "74eb1df2112ec3cd5a961b737d68c9a96c6de2f115a124ede81af5292b5d23e7",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxml2/libxml2_2.9.13+dfsg-1ubuntu0.11_amd64.deb"
+			],
+			"version": "2.9.13+dfsg-1ubuntu0.11"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "liblzma5_5.2.5-2ubuntu1_amd64",
+			"name": "liblzma5",
+			"sha256": "8f1c46e7d3f5102a5e4fdca7c949728a343ba71c2a7c124118df2c13d4c444f7",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/x/xz-utils/liblzma5_5.2.5-2ubuntu1_amd64.deb"
+			],
+			"version": "5.2.5-2ubuntu1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libicu70_70.1-2_amd64",
+			"name": "libicu70",
+			"sha256": "58a154f6307289813da2276f900498ef536ae7c0522d2cf31a3c3c5cf62dfd9a",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/i/icu/libicu70_70.1-2_amd64.deb"
+			],
+			"version": "70.1-2"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libtinfo6_6.3-2ubuntu0.1_amd64",
+			"name": "libtinfo6",
+			"sha256": "1ec03fe34a7dfd8640a0564a3cad385a10b4f68ebf2190a4c08ccadb395133d3",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/n/ncurses/libtinfo6_6.3-2ubuntu0.1_amd64.deb"
+			],
+			"version": "6.3-2ubuntu0.1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libffi8_3.4.2-4_amd64",
+			"name": "libffi8",
+			"sha256": "b4f88c91fa6f4c942097be6abfc365fb133c5e147640168cbb7704fd855eac10",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libf/libffi/libffi8_3.4.2-4_amd64.deb"
+			],
+			"version": "3.4.2-4"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libedit2_3.1-20210910-1build1_amd64",
+			"name": "libedit2",
+			"sha256": "fb8783bdf0a59aaabf4e9b29192170f6cc17aa2eb94bc672c15add37ff39525b",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libe/libedit/libedit2_3.1-20210910-1build1_amd64.deb"
+			],
+			"version": "3.1-20210910-1build1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libglapi-mesa_23.2.1-1ubuntu3.1_22.04.3_amd64",
+			"name": "libglapi-mesa",
+			"sha256": "6a1a64062d386a0a9ca651057e369b1d418ceebb6c71584c2d0cda324166caea",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/m/mesa/libglapi-mesa_23.2.1-1ubuntu3.1~22.04.3_amd64.deb"
+			],
+			"version": "23.2.1-1ubuntu3.1~22.04.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libexpat1_2.4.7-1ubuntu0.7_amd64",
 			"name": "libexpat1",
-			"sha256": "f875f56675be5b074da877f9a93b09d47dc2eb4e679951d36e2943b8d4843344",
+			"sha256": "a538ba8ea04ac4011337e99f77a8f3387ddef2909b8a83a58d9662d8715df4cd",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/e/expat/libexpat1_2.7.1-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.7_amd64.deb"
 			],
-			"version": "2.7.1-2"
+			"version": "2.4.7-1ubuntu0.7"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libelf1t64_0.192-4_amd64",
-			"name": "libelf1t64",
-			"sha256": "94497b7e17b6f574a0605b380d454e20d3f01a9c63b70c2a2263f679d30053e1",
+			"key": "libelf1_0.186-1ubuntu0.1_amd64",
+			"name": "libelf1",
+			"sha256": "2cc781614b045b450a1e073ee3b0902f393ee58ede1d2ea4526ad805fcccf538",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/e/elfutils/libelf1t64_0.192-4_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/e/elfutils/libelf1_0.186-1ubuntu0.1_amd64.deb"
 			],
-			"version": "0.192-4"
+			"version": "0.186-1ubuntu0.1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libdrm2_2.4.124-2_amd64",
+			"key": "libdrm2_2.4.113-2_ubuntu0.22.04.1_amd64",
 			"name": "libdrm2",
-			"sha256": "fe2276901c7cd7b8079de63072d37fe1cbeb4eb001a3bc1f1d662ad89aa0890e",
+			"sha256": "555925f1caedfd98d89bae3bc11b4fe3401c2c4817dbbafcab25e1144582e946",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm2_2.4.124-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm2_2.4.113-2~ubuntu0.22.04.1_amd64.deb"
 			],
-			"version": "2.4.124-2"
+			"version": "2.4.113-2~ubuntu0.22.04.1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libdrm-common_2.4.124-2_amd64",
+			"key": "libdrm-common_2.4.113-2_ubuntu0.22.04.1_amd64",
 			"name": "libdrm-common",
-			"sha256": "9a8a6c65c165e9964f106fb4ac710959b5d33e0790227e3ab6b27c4742d1254a",
+			"sha256": "35a306712d8b15b30c42ecd73ec087813eb01c0b3125dc8f7ca2b5134e133522",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm-common_2.4.124-2_all.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm-common_2.4.113-2~ubuntu0.22.04.1_all.deb"
 			],
-			"version": "2.4.124-2"
+			"version": "2.4.113-2~ubuntu0.22.04.1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libdrm-intel1_2.4.124-2_amd64",
+			"key": "libdrm-radeon1_2.4.113-2_ubuntu0.22.04.1_amd64",
+			"name": "libdrm-radeon1",
+			"sha256": "579b0d2ccc7800309277fabe517b71a4160b7f26c4745db8e0df25f80576aef7",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm-radeon1_2.4.113-2~ubuntu0.22.04.1_amd64.deb"
+			],
+			"version": "2.4.113-2~ubuntu0.22.04.1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libdrm-nouveau2_2.4.113-2_ubuntu0.22.04.1_amd64",
+			"name": "libdrm-nouveau2",
+			"sha256": "75ce233c7120443a15ab3e71829f7bf63258e6d2a025df366f54027d1d3e8d0c",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm-nouveau2_2.4.113-2~ubuntu0.22.04.1_amd64.deb"
+			],
+			"version": "2.4.113-2~ubuntu0.22.04.1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libdrm-intel1_2.4.113-2_ubuntu0.22.04.1_amd64",
 			"name": "libdrm-intel1",
-			"sha256": "188ab1fd74c838b3c8055d62107351e16a4bb7a25d39c30bbb9aac30ddd37238",
+			"sha256": "465de8142e166a59d0c0d6857cd23b76d04ab2680b37fcd16cf4d2ce631f8f92",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm-intel1_2.4.124-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm-intel1_2.4.113-2~ubuntu0.22.04.1_amd64.deb"
 			],
-			"version": "2.4.124-2"
+			"version": "2.4.113-2~ubuntu0.22.04.1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libpciaccess0_0.17-3-p-b3_amd64",
+			"key": "libpciaccess0_0.16-3_amd64",
 			"name": "libpciaccess0",
-			"sha256": "d9a0091071635a84e837051e4813005ac445071731becea28fba4d9806df5252",
+			"sha256": "0f3c826d6cd56b7b46550d952709b8ede9f2636b98698da40a2054768ebdcffc",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libp/libpciaccess/libpciaccess0_0.17-3+b3_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libp/libpciaccess/libpciaccess0_0.16-3_amd64.deb"
 			],
-			"version": "0.17-3+b3"
+			"version": "0.16-3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libdrm-amdgpu1_2.4.124-2_amd64",
+			"key": "libdrm-amdgpu1_2.4.113-2_ubuntu0.22.04.1_amd64",
 			"name": "libdrm-amdgpu1",
-			"sha256": "c1d97a5e32e2bc68e833b8abeae026b6306198e87ee4396a7ffecd4779caefbf",
+			"sha256": "a284d1d55956ed2f5f1ece4e2df9104ff87052a6c27a8150574c30c757ecd4b8",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm-amdgpu1_2.4.124-2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm-amdgpu1_2.4.113-2~ubuntu0.22.04.1_amd64.deb"
 			],
-			"version": "2.4.124-2"
+			"version": "2.4.113-2~ubuntu0.22.04.1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libwayland-server0_1.23.1-3_amd64",
-			"name": "libwayland-server0",
-			"sha256": "2967212bd582e0dffca443fdc44f4c660e7368d41f7ee3a7f6314e0c3abfe9ea",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/w/wayland/libwayland-server0_1.23.1-3_amd64.deb"
-			],
-			"version": "1.23.1-3"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libxxf86vm1_1-1.1.4-1-p-b4_amd64",
+			"key": "libxxf86vm1_1-1.1.4-1build3_amd64",
 			"name": "libxxf86vm1",
-			"sha256": "f9f8487e536293e7ecf91fe7feb14e97e02a3aa652e207c661442dce775d3b14",
+			"sha256": "2a4bd31dded8481c81bfaa65bd97d61bff1e90cb025c01bcabfc2597c7c7569a",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxxf86vm/libxxf86vm1_1.1.4-1+b4_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxxf86vm/libxxf86vm1_1.1.4-1build3_amd64.deb"
 			],
-			"version": "1:1.1.4-1+b4"
+			"version": "1:1.1.4-1build3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libxext6_2-1.3.4-1-p-b3_amd64",
+			"key": "libxext6_2-1.3.4-1build1_amd64",
 			"name": "libxext6",
-			"sha256": "fc618ec40465e5ce48622606299cb47833efc3fb235ba15543b81f850722f443",
+			"sha256": "875ec849749511dff61c8cc5a775f6f93427b9c3f392fdcec6925f14428e89cd",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxext/libxext6_1.3.4-1+b3_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxext/libxext6_1.3.4-1build1_amd64.deb"
 			],
-			"version": "2:1.3.4-1+b3"
+			"version": "2:1.3.4-1build1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libxcb-shm0_1.17.0-2-p-b1_amd64",
+			"key": "libx11-6_2-1.7.5-1ubuntu0.3_amd64",
+			"name": "libx11-6",
+			"sha256": "d382a3064ecd7576f24661a6d234adc737b854a9a0ec1d9f42cb4d007e77d547",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libx11/libx11-6_1.7.5-1ubuntu0.3_amd64.deb"
+			],
+			"version": "2:1.7.5-1ubuntu0.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libx11-data_2-1.7.5-1ubuntu0.3_amd64",
+			"name": "libx11-data",
+			"sha256": "d2510de2e1aee7c2bcb149c1d8fac53f73efcf33f08664f563612fc16d16d4d9",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libx11/libx11-data_1.7.5-1ubuntu0.3_all.deb"
+			],
+			"version": "2:1.7.5-1ubuntu0.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxshmfence1_1.3-1build4_amd64",
+			"name": "libxshmfence1",
+			"sha256": "d51ed6fc3932038ebfa0e59065184c715e27ea2cd910cf0a300cfe24cffd744c",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxshmfence/libxshmfence1_1.3-1build4_amd64.deb"
+			],
+			"version": "1.3-1build4"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxfixes3_1-6.0.0-1_amd64",
+			"name": "libxfixes3",
+			"sha256": "f627555440060edf19801d77d369c99547cf47123fe4e30c5bdb8b664f0b4467",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxfixes/libxfixes3_6.0.0-1_amd64.deb"
+			],
+			"version": "1:6.0.0-1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxcb-xfixes0_1.14-3ubuntu3_amd64",
+			"name": "libxcb-xfixes0",
+			"sha256": "c5fdfad628e4ccdc663fcb391d72a2510a8788dc680c070c76cea3e501791756",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-xfixes0_1.14-3ubuntu3_amd64.deb"
+			],
+			"version": "1.14-3ubuntu3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxcb-sync1_1.14-3ubuntu3_amd64",
+			"name": "libxcb-sync1",
+			"sha256": "81281149575a3e2cfee5629150bd5a7e52b2c16ed0d6c86b96108b520ab154b8",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-sync1_1.14-3ubuntu3_amd64.deb"
+			],
+			"version": "1.14-3ubuntu3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxcb-shm0_1.14-3ubuntu3_amd64",
 			"name": "libxcb-shm0",
-			"sha256": "d1777a813f484e89f3dcaadd1d5f2b1a13e9313b6bf70eded16d8ce743208fef",
+			"sha256": "6d86c9ea2666276c862e64e8a1daa6cb1dd3e4da5ad9165eeb2507311c8a09bd",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-shm0_1.17.0-2+b1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-shm0_1.14-3ubuntu3_amd64.deb"
 			],
-			"version": "1.17.0-2+b1"
+			"version": "1.14-3ubuntu3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libxcb-glx0_1.17.0-2-p-b1_amd64",
+			"key": "libxcb-randr0_1.14-3ubuntu3_amd64",
+			"name": "libxcb-randr0",
+			"sha256": "39dc0f73fa3bd43f3f7755cb7d12bfd1cd59dd8966f747d66fba47dfc8652f62",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-randr0_1.14-3ubuntu3_amd64.deb"
+			],
+			"version": "1.14-3ubuntu3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxcb-present0_1.14-3ubuntu3_amd64",
+			"name": "libxcb-present0",
+			"sha256": "8039b58072834435f37269416597ca5f09231acad134a9658f3a2ea0386a162c",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-present0_1.14-3ubuntu3_amd64.deb"
+			],
+			"version": "1.14-3ubuntu3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libxcb-glx0_1.14-3ubuntu3_amd64",
 			"name": "libxcb-glx0",
-			"sha256": "cc59a3fa1c4ce376c3a32798179950810bd7b9be9a35bc76de1f5b5e7cc3925e",
+			"sha256": "395855609f1ff02208b12aea1ef82f5018c6a262825bda8c9a49ec8cab9deacb",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-glx0_1.17.0-2+b1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-glx0_1.14-3ubuntu3_amd64.deb"
 			],
-			"version": "1.17.0-2+b1"
+			"version": "1.14-3ubuntu3"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libglvnd0_1.7.0-1-p-b2_amd64",
-			"name": "libglvnd0",
-			"sha256": "887f74008166549ce9e100c906aa937e95d6e5ce1c8d86efe8c95fd953359b9c",
+			"key": "libxcb-dri2-0_1.14-3ubuntu3_amd64",
+			"name": "libxcb-dri2-0",
+			"sha256": "b407841216a9d36d2f688bc108ff23fca9daeccc763844eb532c4ec3b46379d9",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libg/libglvnd/libglvnd0_1.7.0-1+b2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-dri2-0_1.14-3ubuntu3_amd64.deb"
 			],
-			"version": "1.7.0-1+b2"
+			"version": "1.14-3ubuntu3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libx11-xcb1_2-1.7.5-1ubuntu0.3_amd64",
+			"name": "libx11-xcb1",
+			"sha256": "02c7db5d9f32e8c7c766d75ce9e0eb92f88d720c85da0fe506849b4a64f36806",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libx11/libx11-xcb1_1.7.5-1ubuntu0.3_amd64.deb"
+			],
+			"version": "2:1.7.5-1ubuntu0.3"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libglvnd0_1.4.0-1_amd64",
+			"name": "libglvnd0",
+			"sha256": "6956d8be93b160b439a043141a061adfd54561d877423a956ace84d2fb3bfb4e",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libg/libglvnd/libglvnd0_1.4.0-1_amd64.deb"
+			],
+			"version": "1.4.0-1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [
 				{
-					"key": "zlib1g_1-1.3.dfsg-p-really1.3.1-1-p-b1_amd64",
+					"key": "zlib1g_1-1.2.11.dfsg-2ubuntu9.2_amd64",
 					"name": "zlib1g",
-					"version": "1:1.3.dfsg+really1.3.1-1+b1"
+					"version": "1:1.2.11.dfsg-2ubuntu9.2"
 				},
 				{
-					"key": "libc6_2.41-12-p-deb13u1_amd64",
+					"key": "libc6_2.35-0ubuntu3.13_amd64",
 					"name": "libc6",
-					"version": "2.41-12+deb13u1"
+					"version": "2.35-0ubuntu3.13"
 				},
 				{
-					"key": "libgcc-s1_14.2.0-19_amd64",
+					"key": "libcrypt1_1-4.4.27-1_amd64",
+					"name": "libcrypt1",
+					"version": "1:4.4.27-1"
+				},
+				{
+					"key": "libgcc-s1_12.3.0-1ubuntu1_22.04.3_amd64",
 					"name": "libgcc-s1",
-					"version": "14.2.0-19"
+					"version": "12.3.0-1ubuntu1~22.04.3"
 				},
 				{
-					"key": "gcc-14-base_14.2.0-19_amd64",
-					"name": "gcc-14-base",
-					"version": "14.2.0-19"
+					"key": "gcc-12-base_12.3.0-1ubuntu1_22.04.3_amd64",
+					"name": "gcc-12-base",
+					"version": "12.3.0-1ubuntu1~22.04.3"
 				},
 				{
-					"key": "libselinux1_3.8.1-1_amd64",
+					"key": "libselinux1_3.3-1build2_amd64",
 					"name": "libselinux1",
-					"version": "3.8.1-1"
+					"version": "3.3-1build2"
 				},
 				{
-					"key": "libpcre2-8-0_10.46-1_deb13u1_amd64",
+					"key": "libpcre2-8-0_10.39-3ubuntu0.1_amd64",
 					"name": "libpcre2-8-0",
-					"version": "10.46-1~deb13u1"
+					"version": "10.39-3ubuntu0.1"
 				},
 				{
-					"key": "libmount1_2.41-5_amd64",
+					"key": "libpcre3_2-8.39-13ubuntu0.22.04.1_amd64",
+					"name": "libpcre3",
+					"version": "2:8.39-13ubuntu0.22.04.1"
+				},
+				{
+					"key": "libmount1_2.37.2-4ubuntu3.5_amd64",
 					"name": "libmount1",
-					"version": "2.41-5"
+					"version": "2.37.2-4ubuntu3.5"
 				},
 				{
-					"key": "libblkid1_2.41-5_amd64",
+					"key": "libblkid1_2.37.2-4ubuntu3.5_amd64",
 					"name": "libblkid1",
-					"version": "2.41-5"
+					"version": "2.37.2-4ubuntu3.5"
 				},
 				{
-					"key": "libffi8_3.4.8-2_amd64",
+					"key": "libffi8_3.4.2-4_amd64",
 					"name": "libffi8",
-					"version": "3.4.8-2"
-				},
-				{
-					"key": "libatomic1_14.2.0-19_amd64",
-					"name": "libatomic1",
-					"version": "14.2.0-19"
+					"version": "3.4.2-4"
 				}
 			],
-			"key": "libglib2.0-0t64_2.84.4-3_deb13u2_amd64",
-			"name": "libglib2.0-0t64",
-			"sha256": "6d4c07e17b9809eca7078b49851da8e1d16e510e80897cc96681bd4c75b27353",
+			"key": "libglib2.0-0_2.72.4-0ubuntu2.9_amd64",
+			"name": "libglib2.0-0",
+			"sha256": "aeae7e349026617aa2a5109257631589646c8890996da1778115ac57c840f6fc",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/g/glib2.0/libglib2.0-0t64_2.84.4-3~deb13u2_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/glib2.0/libglib2.0-0_2.72.4-0ubuntu2.9_amd64.deb"
 			],
-			"version": "2.84.4-3~deb13u2"
+			"version": "2.72.4-0ubuntu2.9"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libselinux1_3.8.1-1_amd64",
+			"key": "libselinux1_3.3-1build2_amd64",
 			"name": "libselinux1",
-			"sha256": "68bb8d32bd8d6d7d2f5952a169db03d1484b46ae1e52abccdec42a19dccea5d5",
+			"sha256": "b96c6b40ee2388bd51341cb11c0f1d5bcca29b9180b6e3a77a06b881f2913f7e",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/libs/libselinux/libselinux1_3.8.1-1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libs/libselinux/libselinux1_3.3-1build2_amd64.deb"
 			],
-			"version": "3.8.1-1"
+			"version": "3.3-1build2"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libpcre2-8-0_10.46-1_deb13u1_amd64",
+			"key": "libpcre2-8-0_10.39-3ubuntu0.1_amd64",
 			"name": "libpcre2-8-0",
-			"sha256": "6aa452af6a07e34498bf8e734e8789c9dd602fb34f12572e62dc1bba4889a60e",
+			"sha256": "01a5a74f3d305cad32fffffdc200c2a92fd8e5a01bff97de76ac598fb444d53e",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/p/pcre2/libpcre2-8-0_10.46-1~deb13u1_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/p/pcre2/libpcre2-8-0_10.39-3ubuntu0.1_amd64.deb"
 			],
-			"version": "10.46-1~deb13u1"
+			"version": "10.39-3ubuntu0.1"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libmount1_2.41-5_amd64",
+			"key": "libpcre3_2-8.39-13ubuntu0.22.04.1_amd64",
+			"name": "libpcre3",
+			"sha256": "0d1eb051047eb0c637c893f618f45e1d419863bfa3bc821897ee05ad418ba22e",
+			"urls": [
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/p/pcre3/libpcre3_8.39-13ubuntu0.22.04.1_amd64.deb"
+			],
+			"version": "2:8.39-13ubuntu0.22.04.1"
+		},
+		{
+			"arch": "amd64",
+			"dependencies": [],
+			"key": "libmount1_2.37.2-4ubuntu3.5_amd64",
 			"name": "libmount1",
-			"sha256": "cd9efc7addd2556062f6d148b502e38a64e08c0ab220806219cfffd865f0f6f6",
+			"sha256": "e5167d2921ee0644c0a1e16b959df7ea54a937ff63911abf098203a161575d57",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/u/util-linux/libmount1_2.41-5_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/u/util-linux/libmount1_2.37.2-4ubuntu3.5_amd64.deb"
 			],
-			"version": "2.41-5"
+			"version": "2.37.2-4ubuntu3.5"
 		},
 		{
 			"arch": "amd64",
 			"dependencies": [],
-			"key": "libblkid1_2.41-5_amd64",
+			"key": "libblkid1_2.37.2-4ubuntu3.5_amd64",
 			"name": "libblkid1",
-			"sha256": "bed93f11942524e5338074c46cce376197740635bf0745ccb7d259e0f6ce7117",
+			"sha256": "f86de1c4bfb2a4f0df82dbd915b4c7f5e8ee2314311e8411b4cbb7f177bb648d",
 			"urls": [
-				"https://deb.debian.org/debian/pool/main/u/util-linux/libblkid1_2.41-5_amd64.deb"
+				"https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/u/util-linux/libblkid1_2.37.2-4ubuntu3.5_amd64.deb"
 			],
-			"version": "2.41-5"
-		},
-		{
-			"arch": "amd64",
-			"dependencies": [],
-			"key": "libatomic1_14.2.0-19_amd64",
-			"name": "libatomic1",
-			"sha256": "212b399aae2f7299203d261a57e49372e09565a9a5ea971905f94a3960366c05",
-			"urls": [
-				"https://deb.debian.org/debian/pool/main/g/gcc-14/libatomic1_14.2.0-19_amd64.deb"
-			],
-			"version": "14.2.0-19"
+			"version": "2.37.2-4ubuntu3.5"
 		}
 	],
 	"version": 1

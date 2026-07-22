@@ -25,17 +25,17 @@ from checks.utils.profiler import Profiler
 class TestProfiler(unittest.TestCase):
     """Test cases for Profiler class."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         self.profiler = Profiler()
 
-    def test_init(self):
+    def test_init(self) -> None:
         """Test Profiler initialization."""
         self.assertEqual(len(self.profiler.timings), 0)
         self.assertIsNone(self.profiler.current_timer)
         self.assertIsNone(self.profiler.current_operation)
 
-    def test_start_operation(self):
+    def test_start_operation(self) -> None:
         """Test starting a timing operation."""
         operation_name = "test_operation"
 
@@ -45,7 +45,7 @@ class TestProfiler(unittest.TestCase):
         self.assertEqual(self.profiler.current_operation, operation_name)
         self.assertEqual(self.profiler.current_timer, 100.0)
 
-    def test_end_operation(self):
+    def test_end_operation(self) -> None:
         """Test ending a timing operation."""
         operation_name = "test_operation"
 
@@ -62,7 +62,7 @@ class TestProfiler(unittest.TestCase):
         self.assertIsNone(self.profiler.current_timer)
         self.assertIsNone(self.profiler.current_operation)
 
-    def test_multiple_operations_same_name(self):
+    def test_multiple_operations_same_name(self) -> None:
         """Test timing multiple operations with the same name."""
         operation_name = "repeated_operation"
 
@@ -81,7 +81,7 @@ class TestProfiler(unittest.TestCase):
         self.assertEqual(self.profiler.timings[operation_name][0], 3.0)
         self.assertEqual(self.profiler.timings[operation_name][1], 7.0)
 
-    def test_start_overlapping_operations(self):
+    def test_start_overlapping_operations(self) -> None:
         """Test starting a new operation before ending the current one."""
         # Start first operation
         with patch("time.time", side_effect=[100.0, 105.0, 110.0]):
@@ -98,7 +98,7 @@ class TestProfiler(unittest.TestCase):
         self.assertEqual(self.profiler.current_operation, "operation2")
         self.assertEqual(self.profiler.current_timer, 110.0)
 
-    def test_end_without_start(self):
+    def test_end_without_start(self) -> None:
         """Test ending operation without starting one."""
         # Should not raise an exception
         self.profiler.end()
@@ -106,12 +106,12 @@ class TestProfiler(unittest.TestCase):
         # Should not create any timing records
         self.assertEqual(len(self.profiler.timings), 0)
 
-    def test_get_summary_empty(self):
+    def test_get_summary_empty(self) -> None:
         """Test getting summary with no operations."""
         summary = self.profiler.get_summary()
         self.assertEqual(summary, {})
 
-    def test_get_summary_single_operation(self):
+    def test_get_summary_single_operation(self) -> None:
         """Test getting summary with single operation."""
         operation_name = "test_op"
 
@@ -129,7 +129,7 @@ class TestProfiler(unittest.TestCase):
         self.assertEqual(op_stats["max_time"], 5.0)
         self.assertEqual(op_stats["count"], 1)
 
-    def test_get_summary_multiple_operations(self):
+    def test_get_summary_multiple_operations(self) -> None:
         """Test getting summary with multiple operations."""
         # Operation 1: 3 calls with times [2.0, 4.0, 6.0]
         with patch("time.time", side_effect=[100.0, 102.0]):  # 2.0 seconds
@@ -167,7 +167,7 @@ class TestProfiler(unittest.TestCase):
         self.assertEqual(op2_stats["max_time"], 10.0)
         self.assertEqual(op2_stats["count"], 1)
 
-    def test_print_summary_empty(self):
+    def test_print_summary_empty(self) -> None:
         """Test printing summary with no operations."""
         mock_logger = MagicMock()
 
@@ -176,7 +176,7 @@ class TestProfiler(unittest.TestCase):
         # Should not log anything for empty profiler
         mock_logger.info.assert_not_called()
 
-    def test_print_summary_with_operations(self):
+    def test_print_summary_with_operations(self) -> None:
         """Test printing summary with operations."""
         # Add some operations
         with patch("time.time", side_effect=[100.0, 105.0]):  # 5.0 seconds
@@ -194,15 +194,12 @@ class TestProfiler(unittest.TestCase):
         # Should have logged header, operations, and total
         self.assertTrue(mock_logger.info.called)
 
-        # Check that log calls were made
         log_calls = mock_logger.info.call_args_list
-        log_messages = [call[0][0] for call in log_calls]
+        log_messages = [call[0][0] % call[0][1:] if len(call[0]) > 1 else call[0][0] for call in log_calls]
 
-        # Should include header
         header_found = any("PERFORMANCE PROFILING SUMMARY" in msg for msg in log_messages)
         self.assertTrue(header_found)
 
-        # Should include operation names
         slow_op_found = any("slow_op" in msg for msg in log_messages)
         fast_op_found = any("fast_op" in msg for msg in log_messages)
         self.assertTrue(slow_op_found)
@@ -212,7 +209,7 @@ class TestProfiler(unittest.TestCase):
         total_found = any("Total processing time" in msg for msg in log_messages)
         self.assertTrue(total_found)
 
-    def test_print_summary_top_5_operations(self):
+    def test_print_summary_top_5_operations(self) -> None:
         """Test that print_summary only shows top 5 operations."""
         # Create 7 operations with different total times
         operations = [("op1", 10.0), ("op2", 9.0), ("op3", 8.0), ("op4", 7.0), ("op5", 6.0), ("op6", 5.0), ("op7", 4.0)]
@@ -226,9 +223,8 @@ class TestProfiler(unittest.TestCase):
 
         self.profiler.print_summary(mock_logger)
 
-        # Get all log messages
         log_calls = mock_logger.info.call_args_list
-        log_messages = [call[0][0] for call in log_calls]
+        log_messages = [call[0][0] % call[0][1:] if len(call[0]) > 1 else call[0][0] for call in log_calls]
         all_logs = "\n".join(log_messages)
 
         # Top 5 operations should be mentioned
@@ -242,7 +238,7 @@ class TestProfiler(unittest.TestCase):
         self.assertEqual(op6_count, 0)
         self.assertEqual(op7_count, 0)
 
-    def test_timing_precision(self):
+    def test_timing_precision(self) -> None:
         """Test that timing precision is maintained."""
         operation_name = "precision_test"
 
@@ -258,7 +254,7 @@ class TestProfiler(unittest.TestCase):
         self.assertAlmostEqual(op_stats["total_time"], 0.001, places=6)
         self.assertAlmostEqual(op_stats["avg_time"], 0.001, places=6)
 
-    def test_real_timing_integration(self):
+    def test_real_timing_integration(self) -> None:
         """Integration test with real timing (not mocked)."""
         operation_name = "real_timing"
 

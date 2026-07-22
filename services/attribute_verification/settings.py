@@ -21,6 +21,7 @@ This module provides environment-specific configuration management.
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import SettingsConfigDict
 
 from services.settings_base import SettingsBase
@@ -29,14 +30,14 @@ from services.settings_base import SettingsBase
 class Settings(SettingsBase):
     """Settings for the Attribute Verification service."""
 
-    # No Attribute Verification specific settings yet
+    process_concurrency_limit: int = Field(default=4, ge=1)
 
     model_config = SettingsConfigDict(
         strict=True, extra="ignore", env_prefix="ATTRIBUTE_VERIFICATION_", case_sensitive=False, frozen=True
     )
 
 
-@lru_cache()
+@lru_cache
 def get_settings() -> Settings:
     """Get the settings instance."""
     return Settings(_env_file=SettingsBase.get_env_files())

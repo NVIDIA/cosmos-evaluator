@@ -20,7 +20,7 @@ from utils.bazel import get_runfiles_path
 
 
 class TestBazel(unittest.TestCase):
-    def test_get_runfiles_path_success(self):
+    def test_get_runfiles_path_success(self) -> None:
         """Test successful runfiles path resolution."""
         # This test assumes the file exists in the actual runfiles
         result = get_runfiles_path("checks/vlm/config/endpoints.json")
@@ -29,7 +29,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_mocked_success(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_mocked_success(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test successful runfiles path resolution with mocked dependencies."""
         # Setup mocks
         mock_r = Mock()
@@ -47,7 +47,7 @@ class TestBazel(unittest.TestCase):
         mock_exists.assert_called_once_with("/mock/path/_main/checks/vlm/config/endpoints.json")
 
     @patch("utils.bazel.runfiles")
-    def test_get_runfiles_path_runfiles_create_fails(self, mock_runfiles):
+    def test_get_runfiles_path_runfiles_create_fails(self, mock_runfiles: Mock) -> None:
         """Test when runfiles.Create() returns None."""
         mock_runfiles.Create.return_value = None
 
@@ -58,7 +58,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_file_not_exists(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_file_not_exists(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test when the resolved file path doesn't exist."""
         # Setup mocks
         mock_r = Mock()
@@ -74,16 +74,16 @@ class TestBazel(unittest.TestCase):
         mock_exists.assert_called_once_with("/mock/path/_main/nonexistent/file.txt")
 
     @patch("utils.bazel.runfiles")
-    def test_get_runfiles_path_ioerror_exception(self, mock_runfiles):
+    def test_get_runfiles_path_ioerror_exception(self, mock_runfiles: Mock) -> None:
         """Test exception handling for IOError."""
-        mock_runfiles.Create.side_effect = IOError("Mock IO error")
+        mock_runfiles.Create.side_effect = OSError("Mock IO error")
 
         result = get_runfiles_path("some/file.txt")
 
         self.assertIsNone(result)
 
     @patch("utils.bazel.runfiles")
-    def test_get_runfiles_path_typeerror_exception(self, mock_runfiles):
+    def test_get_runfiles_path_typeerror_exception(self, mock_runfiles: Mock) -> None:
         """Test exception handling for TypeError."""
         mock_runfiles.Create.side_effect = TypeError("Mock type error")
 
@@ -92,7 +92,7 @@ class TestBazel(unittest.TestCase):
         self.assertIsNone(result)
 
     @patch("utils.bazel.runfiles")
-    def test_get_runfiles_path_valueerror_exception(self, mock_runfiles):
+    def test_get_runfiles_path_valueerror_exception(self, mock_runfiles: Mock) -> None:
         """Test exception handling for ValueError."""
         mock_runfiles.Create.side_effect = ValueError("Mock value error")
 
@@ -102,7 +102,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_empty_string(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_empty_string(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test with empty string input."""
         # Setup mocks
         mock_r = Mock()
@@ -119,7 +119,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_with_special_characters(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_with_special_characters(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test with paths containing special characters."""
         # Setup mocks
         mock_r = Mock()
@@ -139,7 +139,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_leading_slash_sanitized(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_leading_slash_sanitized(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test that a leading slash in repo_path is sanitized correctly."""
         # Setup mocks
         mock_r = Mock()
@@ -159,7 +159,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_nested_directories(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_nested_directories(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test with deeply nested directory paths."""
         # Setup mocks
         mock_r = Mock()
@@ -179,7 +179,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_different_file_extensions(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_different_file_extensions(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test with various file extensions."""
         file_extensions = ["config.json", "script.py", "data.txt", "image.png", "document.pdf", "archive.tar.gz"]
 
@@ -202,7 +202,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_with_external_repo_mocked_success(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_with_external_repo_mocked_success(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test successful resolution when a non-default external_repo is provided."""
         mock_r = Mock()
         external_repo = "third_party_repo"
@@ -223,25 +223,35 @@ class TestBazel(unittest.TestCase):
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.logger")
-    def test_get_runfiles_path_with_external_repo_file_not_exists(self, mock_logger, mock_exists, mock_runfiles):
-        """Test logging and None return when file not found for custom external_repo."""
+    def test_get_runfiles_path_with_external_repo_file_not_exists(
+        self, mock_logger: Mock, mock_exists: Mock, mock_runfiles: Mock
+    ) -> None:
+        """Test logging and None return when neither resolution stage finds the file for a custom external_repo."""
         mock_r = Mock()
         external_repo = "another_repo"
         test_path = "missing/file.txt"
         expected_runfiles_path = f"{external_repo}/{test_path}"
         expected_runtime_path = f"/mock/path/{expected_runfiles_path}"
         mock_r.Rlocation.return_value = expected_runtime_path
+        mock_r.CurrentRepository.return_value = "cosmos_eval+"
         mock_runfiles.Create.return_value = mock_r
+        # Neither the requested repo (stage 1) nor the owning-repo fallback (stage 2) resolves to an existing file.
         mock_exists.return_value = False
 
         result = get_runfiles_path(test_path, external_repo=external_repo)
 
         self.assertIsNone(result)
-        mock_logger.error.assert_called_once_with(f"Runfiles path not found: {expected_runtime_path}")
+        mock_logger.error.assert_called_once_with(
+            "Runfiles lookup failed for repo_path=%r (external_repo=%r, source_repo=%r, own_repo=%r)",
+            test_path,
+            external_repo,
+            None,
+            "cosmos_eval+",
+        )
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
-    def test_get_runfiles_path_empty_external_repo(self, mock_exists, mock_runfiles):
+    def test_get_runfiles_path_empty_external_repo(self, mock_exists: Mock, mock_runfiles: Mock) -> None:
         """Test that empty external_repo results in joining to just repo_path."""
         mock_r = Mock()
         external_repo = ""
@@ -259,7 +269,7 @@ class TestBazel(unittest.TestCase):
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.logger")
-    def test_get_runfiles_path_logging_runfiles_create_fail(self, mock_logger, mock_runfiles):
+    def test_get_runfiles_path_logging_runfiles_create_fail(self, mock_logger: Mock, mock_runfiles: Mock) -> None:
         """Test that appropriate logging occurs when runfiles.Create() fails."""
         mock_runfiles.Create.return_value = None
 
@@ -271,12 +281,15 @@ class TestBazel(unittest.TestCase):
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
     @patch("utils.bazel.logger")
-    def test_get_runfiles_path_logging_file_not_found(self, mock_logger, mock_exists, mock_runfiles):
-        """Test that appropriate logging occurs when file is not found."""
+    def test_get_runfiles_path_logging_file_not_found(
+        self, mock_logger: Mock, mock_exists: Mock, mock_runfiles: Mock
+    ) -> None:
+        """Test that appropriate logging occurs when neither resolution stage finds the file."""
         # Setup mocks
         mock_r = Mock()
         runtime_path = "/mock/path/_main/missing/file.txt"
         mock_r.Rlocation.return_value = runtime_path
+        mock_r.CurrentRepository.return_value = "cosmos_eval+"
         mock_runfiles.Create.return_value = mock_r
         mock_exists.return_value = False
 
@@ -285,19 +298,25 @@ class TestBazel(unittest.TestCase):
 
         # Assertions
         self.assertIsNone(result)
-        mock_logger.error.assert_called_once_with(f"Runfiles path not found: {runtime_path}")
+        mock_logger.error.assert_called_once_with(
+            "Runfiles lookup failed for repo_path=%r (external_repo=%r, source_repo=%r, own_repo=%r)",
+            "missing/file.txt",
+            "_main",
+            None,
+            "cosmos_eval+",
+        )
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.logger")
-    def test_get_runfiles_path_logging_exception(self, mock_logger, mock_runfiles):
+    def test_get_runfiles_path_logging_exception(self, mock_logger: Mock, mock_runfiles: Mock) -> None:
         """Test that appropriate logging occurs when an exception is raised."""
-        test_exception = IOError("Test exception message")
+        test_exception = OSError("Test exception message")
         mock_runfiles.Create.side_effect = test_exception
 
         result = get_runfiles_path("some/file.txt")
 
         self.assertIsNone(result)
-        mock_logger.error.assert_called_once_with(f"Exception while getting runfiles path: {test_exception}")
+        mock_logger.error.assert_called_once_with("Exception while getting runfiles path: %s", test_exception)
 
 
 if __name__ == "__main__":

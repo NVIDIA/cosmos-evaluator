@@ -13,11 +13,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from datetime import UTC, date, datetime
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
+import json
+from typing import Any
 
 from fastapi import status
 from fastapi.responses import JSONResponse
+
+
+class _SafeEncoder(json.JSONEncoder):
+    """JSON encoder that handles types commonly returned by asyncpg/PostgreSQL."""
+
+    def default(self, o: Any) -> Any:
+        if isinstance(o, datetime):
+            return o.isoformat()
+        if isinstance(o, date):
+            return o.isoformat()
+        if isinstance(o, (IPv4Address, IPv6Address, IPv4Network, IPv6Network)):
+            return str(o)
+        return super().default(o)
+
+
+class _SafeJSONResponse(JSONResponse):
+    """JSONResponse subclass that handles non-standard types (datetime, IP addresses, etc.)."""
+
+    def render(self, content: Any) -> bytes:
+        return json.dumps(
+            content,
+            cls=_SafeEncoder,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=None,
+            separators=(",", ":"),
+        ).encode("utf-8")
 
 
 class JsonResponseFormatter:
@@ -31,7 +60,7 @@ class JsonResponseFormatter:
         """
         self.include_timestamp = include_timestamp
 
-    async def format_success(self, data: Any, metadata: Optional[Dict[str, Any]] = None) -> JSONResponse:
+    async def format_success(self, data: Any, metadata: dict[str, Any] | None = None) -> JSONResponse:
         """Formats successful JSON response.
 
         Args:
@@ -44,17 +73,17 @@ class JsonResponseFormatter:
         response_data = {"success": True, "data": data}
 
         if self.include_timestamp:
-            response_data["timestamp"] = datetime.now(timezone.utc).isoformat()
+            response_data["timestamp"] = datetime.now(UTC).isoformat()
 
         if metadata:
             response_data["metadata"] = metadata
 
-        return JSONResponse(
+        return _SafeJSONResponse(
             content=response_data, status_code=status.HTTP_200_OK, headers={"Content-Type": "application/json"}
         )
 
     async def format_error(
-        self, error: Exception, status_code: int = 500, metadata: Optional[Dict[str, Any]] = None
+        self, error: Exception, status_code: int = 500, metadata: dict[str, Any] | None = None
     ) -> JSONResponse:
         """Formats error JSON response.
 
@@ -66,10 +95,13 @@ class JsonResponseFormatter:
         Returns:
             JSONResponse with error information
         """
-        error_data = {"success": False, "error": {"type": type(error).__name__, "message": str(error)}}
+        error_data: dict[str, Any] = {
+            "success": False,
+            "error": {"type": type(error).__name__, "message": str(error)},
+        }
 
         if self.include_timestamp:
-            error_data["timestamp"] = datetime.now(timezone.utc).isoformat()
+            error_data["timestamp"] = datetime.now(UTC).isoformat()
 
         # Add additional error details if available
         if hasattr(error, "error_code"):
@@ -82,7 +114,9 @@ class JsonResponseFormatter:
         if metadata:
             error_data["metadata"] = metadata
 
-        return JSONResponse(content=error_data, status_code=status_code, headers={"Content-Type": "application/json"})
+        return _SafeJSONResponse(
+            content=error_data, status_code=status_code, headers={"Content-Type": "application/json"}
+        )
 
     async def format_progress(self, progress: float, message: str = "") -> JSONResponse:
         """Formats progress JSON response.
@@ -104,9 +138,9 @@ class JsonResponseFormatter:
         }
 
         if self.include_timestamp:
-            response_data["timestamp"] = datetime.now(timezone.utc).isoformat()
+            response_data["timestamp"] = datetime.now(UTC).isoformat()
 
-        return JSONResponse(
+        return _SafeJSONResponse(
             content=response_data, status_code=status.HTTP_200_OK, headers={"Content-Type": "application/json"}
         )
 
@@ -134,12 +168,14 @@ class JsonResponseFormatter:
         }
 
         if self.include_timestamp:
-            error_data["timestamp"] = datetime.now(timezone.utc).isoformat()
+            error_data["timestamp"] = datetime.now(UTC).isoformat()
 
-        return JSONResponse(content=error_data, status_code=status_code, headers={"Content-Type": "application/json"})
+        return _SafeJSONResponse(
+            content=error_data, status_code=status_code, headers={"Content-Type": "application/json"}
+        )
 
     def format_paginated_response(
-        self, items: list, total: int, page: int, page_size: int, metadata: Optional[Dict[str, Any]] = None
+        self, items: list, total: int, page: int, page_size: int, metadata: dict[str, Any] | None = None
     ) -> JSONResponse:
         """Formats paginated response.
 
@@ -179,11 +215,11 @@ class JsonResponseFormatter:
         }
 
         if self.include_timestamp:
-            response_data["timestamp"] = datetime.now(timezone.utc).isoformat()
+            response_data["timestamp"] = datetime.now(UTC).isoformat()
 
         if metadata:
             response_data["metadata"] = metadata
 
-        return JSONResponse(
+        return _SafeJSONResponse(
             content=response_data, status_code=status.HTTP_200_OK, headers={"Content-Type": "application/json"}
         )

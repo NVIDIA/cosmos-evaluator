@@ -15,10 +15,13 @@
 
 """Unit tests for rds_data_loader module."""
 
+import copy
 from pathlib import Path
+import shutil
 import tempfile
+from typing import Any
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 from numpy.testing import assert_array_almost_equal
@@ -29,7 +32,7 @@ from checks.utils.rds_data_loader import RdsDataLoader
 class TestRdsDataLoader(unittest.TestCase):
     """Test cases for RdsDataLoader class."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         self.temp_dir = tempfile.mkdtemp()
         self.dataset_dir = Path(self.temp_dir)
@@ -48,10 +51,8 @@ class TestRdsDataLoader(unittest.TestCase):
         (self.dataset_dir / "pinhole_intrinsic").mkdir(parents=True)
         (self.dataset_dir / "ftheta_intrinsic").mkdir(parents=True)
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up test fixtures."""
-        import shutil
-
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def _create_mock_webdataset_sample(self, data: dict) -> dict:
@@ -142,7 +143,7 @@ class TestRdsDataLoader(unittest.TestCase):
         }
 
     @patch("checks.utils.rds_data_loader.WebDataset")
-    def test_get_sample_static_method(self, mock_webdataset):
+    def test_get_sample_static_method(self, mock_webdataset: MagicMock) -> None:
         """Test static get_sample method."""
         mock_sample = {"key1": "value1", "key2": np.array([1, 2, 3])}
         mock_dataset = Mock()
@@ -155,7 +156,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False)
 
     @patch("checks.utils.rds_data_loader.WebDataset")
-    def test_get_sample_with_path_object(self, mock_webdataset):
+    def test_get_sample_with_path_object(self, mock_webdataset: MagicMock) -> None:
         """Test get_sample with Path object."""
         mock_sample = {"key": "value"}
         mock_dataset = Mock()
@@ -168,7 +169,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False)
 
     @patch("checks.utils.rds_data_loader.WebDataset")
-    def test_get_sample_closes_dataset(self, mock_webdataset):
+    def test_get_sample_closes_dataset(self, mock_webdataset: MagicMock) -> None:
         """Test get_sample closes dataset if it has close method."""
         mock_sample = {"key": "value"}
         mock_dataset = Mock()
@@ -184,7 +185,7 @@ class TestRdsDataLoader(unittest.TestCase):
     @patch.object(RdsDataLoader, "get_sample")
     @patch.object(RdsDataLoader, "_get_dynamic_object_data_all_frames")
     @patch.object(RdsDataLoader, "_get_static_objects")
-    def test_init(self, mock_get_static, mock_get_dynamic, mock_get_sample):
+    def test_init(self, mock_get_static: MagicMock, mock_get_dynamic: MagicMock, mock_get_sample: MagicMock) -> None:
         """Test RdsDataLoader initialization."""
         mock_get_dynamic.return_value = ({}, 0)
         mock_get_static.return_value = {}
@@ -198,7 +199,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(loader.CAMERA_RESCALED_RESOLUTION_HEIGHT, 720)
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_camera_intrinsics_array_pinhole(self, mock_get_sample):
+    def test_get_camera_intrinsics_array_pinhole(self, mock_get_sample: MagicMock) -> None:
         """Test _get_camera_intrinsics_array for pinhole model."""
         camera_name = "camera_front"
         intrinsics_data = self._create_mock_intrinsics_data(camera_name, "pinhole")
@@ -220,7 +221,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_get_sample.assert_called_once()
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_camera_intrinsics_array_ftheta(self, mock_get_sample):
+    def test_get_camera_intrinsics_array_ftheta(self, mock_get_sample: MagicMock) -> None:
         """Test _get_camera_intrinsics_array for ftheta model."""
         camera_name = "camera_front"
         intrinsics_data = self._create_mock_intrinsics_data(camera_name, "ftheta")
@@ -239,18 +240,18 @@ class TestRdsDataLoader(unittest.TestCase):
 
         self.assertIsInstance(result, np.ndarray)
 
-    def test_get_camera_intrinsics_array_invalid_model_type(self):
+    def test_get_camera_intrinsics_array_invalid_model_type(self) -> None:
         """Test _get_camera_intrinsics_array with invalid model type."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.dataset_dir = self.dataset_dir
         loader.clip_id = self.clip_id
 
         with self.assertRaises(ValueError) as context:
-            loader._get_camera_intrinsics_array("camera_front", "invalid")
+            loader._get_camera_intrinsics_array("camera_front", "invalid")  # type: ignore[arg-type]
         self.assertIn("Invalid model_type", str(context.exception))
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_camera_intrinsics_array_file_not_found(self, mock_get_sample):
+    def test_get_camera_intrinsics_array_file_not_found(self, mock_get_sample: MagicMock) -> None:
         """Test _get_camera_intrinsics_array when file doesn't exist."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.dataset_dir = self.dataset_dir
@@ -262,7 +263,7 @@ class TestRdsDataLoader(unittest.TestCase):
             loader._get_camera_intrinsics_array("camera_front", "pinhole")
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_camera_intrinsics_array_missing_camera(self, mock_get_sample):
+    def test_get_camera_intrinsics_array_missing_camera(self, mock_get_sample: MagicMock) -> None:
         """Test _get_camera_intrinsics_array when camera not found."""
         mock_get_sample.return_value = {"other_camera.npy": np.array([1, 2, 3])}
 
@@ -281,7 +282,7 @@ class TestRdsDataLoader(unittest.TestCase):
 
     @patch("checks.utils.rds_data_loader.FThetaCamera")
     @patch.object(RdsDataLoader, "_get_camera_intrinsics_array")
-    def test_get_camera_intrinsics_ftheta(self, mock_get_array, mock_ftheta_camera):
+    def test_get_camera_intrinsics_ftheta(self, mock_get_array: MagicMock, mock_ftheta_camera: MagicMock) -> None:
         """Test get_camera_intrinsics for ftheta model."""
         mock_intrinsic = np.array([
             0.0, 1.62414438e-03, 6.27473968e-08, -1.96245101e-09,
@@ -309,7 +310,9 @@ class TestRdsDataLoader(unittest.TestCase):
 
     @patch("checks.utils.rds_data_loader.FThetaCamera")
     @patch.object(RdsDataLoader, "_get_camera_intrinsics_array")
-    def test_get_camera_intrinsics_ftheta_not_rescaled(self, mock_get_array, mock_ftheta_camera):
+    def test_get_camera_intrinsics_ftheta_not_rescaled(
+        self, mock_get_array: MagicMock, mock_ftheta_camera: MagicMock
+    ) -> None:
         """Test get_camera_intrinsics for ftheta model without rescaling."""
         mock_intrinsic = np.array([
             0.0, 1.62414438e-03, 6.27473968e-08, -1.96245101e-09,
@@ -329,7 +332,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_camera_instance.rescale.assert_not_called()
 
     @patch.object(RdsDataLoader, "_get_camera_intrinsics_array")
-    def test_get_camera_intrinsics_pinhole(self, mock_get_array):
+    def test_get_camera_intrinsics_pinhole(self, mock_get_array: MagicMock) -> None:
         """Test get_camera_intrinsics for pinhole model returns None."""
         mock_intrinsic = np.array([[800.0, 0.0, 640.0], [0.0, 800.0, 360.0], [0.0, 0.0, 1.0]])
         mock_get_array.return_value = mock_intrinsic
@@ -342,7 +345,9 @@ class TestRdsDataLoader(unittest.TestCase):
 
     @patch("checks.utils.rds_data_loader.FThetaCamera")
     @patch.object(RdsDataLoader, "_get_camera_intrinsics_array")
-    def test_get_camera_intrinsics_ftheta_runtime_error(self, mock_get_array, mock_ftheta_camera):
+    def test_get_camera_intrinsics_ftheta_runtime_error(
+        self, mock_get_array: MagicMock, mock_ftheta_camera: MagicMock
+    ) -> None:
         """Test get_camera_intrinsics raises RuntimeError when camera creation fails."""
         mock_intrinsic = np.array([
             0.0, 1.62414438e-03, 6.27473968e-08, -1.96245101e-09,
@@ -360,7 +365,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertIn("Failed to create FTheta camera model", str(context.exception))
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_camera_poses(self, mock_get_sample):
+    def test_get_camera_poses(self, mock_get_sample: MagicMock) -> None:
         """Test get_camera_poses method."""
         camera_name = "camera_front"
         pose_data = self._create_mock_pose_data(3)
@@ -383,7 +388,7 @@ class TestRdsDataLoader(unittest.TestCase):
             self.assertEqual(result[frame_idx].shape, (4, 4))
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_dynamic_object_data_all_frames(self, mock_get_sample):
+    def test_get_dynamic_object_data_all_frames(self, mock_get_sample: MagicMock) -> None:
         """Test get_dynamic_object_data_all_frames method."""
         object_data = self._create_mock_object_data(2)
         mock_get_sample.return_value = object_data
@@ -403,12 +408,12 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(max_object_id, 1)
         for frame_idx in range(2):
             self.assertIn(frame_idx, result)
-            for obj_id, obj_info in result[frame_idx].items():
+            for obj_info in result[frame_idx].values():
                 self.assertIn("geometry", obj_info)
                 self.assertFalse(obj_info["is_static"])
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_dynamic_object_data_missing_fields(self, mock_get_sample):
+    def test_get_dynamic_object_data_missing_fields(self, mock_get_sample: MagicMock) -> None:
         """Test get_dynamic_object_data_all_frames with missing fields."""
         object_data = {
             "0.all_object_info.json": {
@@ -430,14 +435,14 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.clip_id = self.clip_id
         loader.OBJECT_FOLDER = "all_object_info"
 
-        result, max_object_id = loader._get_dynamic_object_data_all_frames()
+        result, _max_object_id = loader._get_dynamic_object_data_all_frames()
 
         # Object 0 should be skipped, only object 1 should have geometry
         self.assertIn(0, result)
         self.assertIn("1", result[0])
         self.assertIn("geometry", result[0]["1"])
 
-    def test_get_objects_by_class_vehicle(self):
+    def test_get_objects_by_class_vehicle(self) -> None:
         """Test get_objects_by_class for vehicle class."""
         frame_objects = {
             "0": {"object_type": "Car"},
@@ -454,7 +459,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertNotIn("1", result)
         self.assertNotIn("3", result)
 
-    def test_get_objects_by_class_pedestrian(self):
+    def test_get_objects_by_class_pedestrian(self) -> None:
         """Test get_objects_by_class for pedestrian class."""
         frame_objects = {
             "0": {"object_type": "Car"},
@@ -468,7 +473,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertIn("1", result)
         self.assertIn("2", result)
 
-    def test_get_objects_by_class_unknown_class(self):
+    def test_get_objects_by_class_unknown_class(self) -> None:
         """Test get_objects_by_class for unknown class."""
         frame_objects = {
             "0": {"object_type": "Car"},
@@ -480,8 +485,88 @@ class TestRdsDataLoader(unittest.TestCase):
         # Should filter by exact match when class not in mapping
         self.assertEqual(len(result), 0)
 
+    def test_get_all_traffic_light_status_returns_empty_when_tar_missing(self) -> None:
+        """Test _get_all_traffic_light_status returns empty dict when tar does not exist."""
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+        loader.TRAFFIC_LIGHT_STATUS_FOLDER = "3d_traffic_lights_status"
+
+        result = loader._get_all_traffic_light_status()
+
+        self.assertEqual(result, {})
+        self.assertIsInstance(result, dict)
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_all_traffic_light_status_returns_empty_when_no_json(self, mock_get_sample: MagicMock) -> None:
+        """Test _get_all_traffic_light_status returns empty dict when sample has no .json key."""
+        mock_get_sample.return_value = {"other_file.npy": np.array([1, 2, 3])}
+
+        (self.dataset_dir / "3d_traffic_lights_status").mkdir(parents=True)
+        tar_path = self.dataset_dir / "3d_traffic_lights_status" / f"{self.clip_id}.tar"
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+        loader.TRAFFIC_LIGHT_STATUS_FOLDER = "3d_traffic_lights_status"
+
+        result = loader._get_all_traffic_light_status()
+
+        self.assertEqual(result, {})
+        mock_get_sample.assert_called_once()
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_all_traffic_light_status_returns_states_when_present(self, mock_get_sample: MagicMock) -> None:
+        """Test _get_all_traffic_light_status returns traffic_light_states from sample."""
+        traffic_light_states = {"0": {"state": ["red", "green"]}, "1": {"state": ["yellow"]}}
+        mock_get_sample.return_value = {"traffic_light_states.json": {"traffic_light_states": traffic_light_states}}
+
+        (self.dataset_dir / "3d_traffic_lights_status").mkdir(parents=True)
+        tar_path = self.dataset_dir / "3d_traffic_lights_status" / f"{self.clip_id}.tar"
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+        loader.TRAFFIC_LIGHT_STATUS_FOLDER = "3d_traffic_lights_status"
+
+        result = loader._get_all_traffic_light_status()
+
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result, traffic_light_states)
+        self.assertEqual(result["0"]["state"], ["red", "green"])
+        self.assertEqual(result["1"]["state"], ["yellow"])
+        mock_get_sample.assert_called_once()
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_all_traffic_light_status_returns_empty_when_key_missing(self, mock_get_sample: MagicMock) -> None:
+        """Test _get_all_traffic_light_status returns empty dict when traffic_light_states key is absent."""
+        mock_get_sample.return_value = {"traffic_light_states.json": {"other_key": "other_value"}}
+
+        (self.dataset_dir / "3d_traffic_lights_status").mkdir(parents=True)
+        tar_path = self.dataset_dir / "3d_traffic_lights_status" / f"{self.clip_id}.tar"
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+        loader.TRAFFIC_LIGHT_STATUS_FOLDER = "3d_traffic_lights_status"
+
+        result = loader._get_all_traffic_light_status()
+
+        self.assertEqual(result, {})
+        mock_get_sample.assert_called_once()
+
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_geometry(self, mock_get_labels):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_geometry(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+    ) -> None:
         """Test get_static_geometry method."""
         mock_get_labels.side_effect = [
             [  # LaneLine
@@ -510,18 +595,109 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         result = loader._get_static_objects()
 
         self.assertIsInstance(result, dict)
         self.assertEqual(len(result), 2)  # Two polylines
-        for obj_id, obj_info in result.items():
+        for obj_info in result.values():
             self.assertTrue(obj_info["is_static"])
             self.assertIn("object_type", obj_info)
+            # Canonical and per-frame entries point at the same instance
+            # in Phase 1 (canonical replicated across the frame axis).
             self.assertIn("geometry", obj_info)
+            self.assertIn("geometry_per_frame", obj_info)
+            self.assertIn(0, obj_info["geometry_per_frame"])
+            self.assertIs(obj_info["geometry_per_frame"][0], obj_info["geometry"])
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_geometry_with_cuboid(self, mock_get_labels):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status")
+    def test_get_static_objects_traffic_light_with_state(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+    ) -> None:
+        """Test _get_static_objects assigns state_per_frame when traffic light status has state."""
+        cuboid_vertices = np.array(
+            [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1.0]]
+        )
+        mock_get_traffic_light_status.return_value = {"0": {"state": ["red", "green", "red"]}}
+        mock_get_labels.side_effect = [
+            [],  # LaneLine
+            [],  # RoadBoundary
+            [],  # WaitLine
+            [{"vertices": cuboid_vertices, "geom_type": "cuboid"}],  # TrafficLight
+            [],  # TrafficSign
+            [],  # Crosswalk
+        ]
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.object_count = 0
+        loader.LANE_LINE_FOLDER = "3d_lanelines"
+        loader.ROAD_BOUNDARY_FOLDER = "3d_road_boundaries"
+        loader.WAIT_LINE_FOLDER = "3d_wait_lines"
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
+        loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
+
+        result = loader._get_static_objects()
+
+        obj = next(iter(result.values()))
+        self.assertEqual(obj["object_type"], "TrafficLight")
+        self.assertEqual(obj["state_per_frame"], ["red", "green", "red"])
+
+    @patch.object(RdsDataLoader, "get_labels")
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status")
+    def test_get_static_objects_traffic_light_missing_state_key(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+    ) -> None:
+        """Test _get_static_objects omits state_per_frame when status entry lacks state key."""
+        cuboid_vertices = np.array(
+            [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1.0]]
+        )
+        mock_get_traffic_light_status.return_value = {"0": {"other_field": "value"}}
+        mock_get_labels.side_effect = [
+            [],  # LaneLine
+            [],  # RoadBoundary
+            [],  # WaitLine
+            [{"vertices": cuboid_vertices, "geom_type": "cuboid"}],  # TrafficLight
+            [],  # TrafficSign
+            [],  # Crosswalk
+        ]
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.object_count = 0
+        loader.LANE_LINE_FOLDER = "3d_lanelines"
+        loader.ROAD_BOUNDARY_FOLDER = "3d_road_boundaries"
+        loader.WAIT_LINE_FOLDER = "3d_wait_lines"
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
+        loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
+
+        result = loader._get_static_objects()
+
+        obj = next(iter(result.values()))
+        self.assertEqual(obj["object_type"], "TrafficLight")
+        self.assertNotIn("state_per_frame", obj)
+
+    @patch.object(RdsDataLoader, "get_labels")
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_geometry_with_cuboid(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+    ) -> None:
         """Test get_static_geometry with cuboid geometry."""
         # Create cuboid vertices (8 corners)
         cuboid_vertices = np.array(
@@ -559,16 +735,26 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         result = loader._get_static_objects()
 
         self.assertEqual(len(result), 1)
-        obj_info = list(result.values())[0]
+        obj_info = next(iter(result.values()))
         self.assertEqual(obj_info["object_type"], "TrafficLight")
         self.assertIsNotNone(obj_info["geometry"])
+        self.assertIn("geometry_per_frame", obj_info)
+        self.assertIs(obj_info["geometry_per_frame"][0], obj_info["geometry"])
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_geometry_skips_invalid_labels(self, mock_get_labels):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_geometry_skips_invalid_labels(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+    ) -> None:
         """Test get_static_geometry skips labels without vertices or geom_type."""
         mock_get_labels.side_effect = [
             [
@@ -592,6 +778,7 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         result = loader._get_static_objects()
 
@@ -599,7 +786,14 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(len(result), 1)
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_geometry_with_attributes(self, mock_get_labels):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_geometry_with_attributes(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+    ) -> None:
         """Test get_static_geometry preserves attributes."""
         mock_get_labels.side_effect = [
             [
@@ -624,54 +818,89 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         result = loader._get_static_objects()
 
-        obj_info = list(result.values())[0]
-        self.assertIn("attributes", obj_info)
+        obj_info = next(iter(result.values()))
+        # Canonical attributes (frame-independent) and per-frame attributes
+        # both reflect the source label.
         self.assertEqual(obj_info["attributes"]["color"], "yellow")
+        self.assertIs(obj_info["attributes_per_frame"][0], obj_info["attributes"])
 
-    def test_get_object_data_for_frame(self):
-        """Test get_object_data_for_frame method."""
+    def test_get_object_data_for_frame(self) -> None:
+        """Test get_object_data_for_frame method.
+
+        Static objects use per-frame indexed dicts; the per-frame view at
+        ``frame_id`` plucks geometry/attributes for that frame from
+        ``geometry_per_frame`` / ``attributes_per_frame`` (not from the
+        canonical clip-level ``geometry`` / ``attributes`` fields), and
+        omits static objects whose ``geometry_per_frame`` does not include
+        ``frame_id``.
+        """
+        # Use distinct sentinel values for canonical vs per-frame so the
+        # test can verify that the per-frame view sources from
+        # geometry_per_frame, not from the clip-level canonical.
+        canonical_geometry = ("polyline", "canonical")
+        per_frame_geometry = ("polyline", "frame-0")
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.all_dynamic_objects = {0: {"0": {"object_type": "Car"}}, 1: {"1": {"object_type": "Pedestrian"}}}
-        loader.all_static_objects = {"100": {"object_type": "LaneLine", "is_static": True}}
+        loader.all_static_objects = {
+            "100": {
+                "object_type": "LaneLine",
+                "is_static": True,
+                "geometry": canonical_geometry,
+                "geometry_per_frame": {0: per_frame_geometry},
+            }
+        }
 
         # Test without static
         result = loader.get_object_data_for_frame(0, include_static=False)
         self.assertEqual(len(result), 1)
         self.assertIn("0", result)
 
-        # Test with static
+        # Test with static — frame 0 has the static object surfaced.
         result = loader.get_object_data_for_frame(0, include_static=True)
         self.assertEqual(len(result), 2)
         self.assertIn("0", result)
         self.assertIn("100", result)
+        # Geometry was plucked from geometry_per_frame[0] (not the canonical);
+        # per-frame indexed dicts and the canonical fields are stripped from
+        # the per-frame view.
+        self.assertEqual(result["100"]["geometry"], per_frame_geometry)
+        self.assertNotEqual(result["100"]["geometry"], canonical_geometry)
+        self.assertNotIn("geometry_per_frame", result["100"])
+
+        # Frame 1 has dynamic but not static (geometry_per_frame omits it).
+        result = loader.get_object_data_for_frame(1, include_static=True)
+        self.assertEqual(len(result), 1)
+        self.assertIn("1", result)
+        self.assertNotIn("100", result)
 
         # Test missing frame
         result = loader.get_object_data_for_frame(999, include_static=False)
         self.assertEqual(len(result), 0)
 
-    def test_get_fps_object(self):
+    def test_get_fps_object(self) -> None:
         """Test get_fps for object data type."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         result = loader.get_fps("object")
         self.assertEqual(result, 10.0)
 
-    def test_get_fps_pose(self):
+    def test_get_fps_pose(self) -> None:
         """Test get_fps for pose data type."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         result = loader.get_fps("pose")
         self.assertEqual(result, 30.0)
 
-    def test_get_fps_invalid(self):
+    def test_get_fps_invalid(self) -> None:
         """Test get_fps with invalid data type."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         with self.assertRaises(ValueError) as context:
             loader.get_fps("invalid")
         self.assertIn("Invalid data_type", str(context.exception))
 
-    def test_get_time_range(self):
+    def test_get_time_range(self) -> None:
         """Test get_time_range method."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.clip_id = "uuid_1000000"
@@ -683,7 +912,7 @@ class TestRdsDataLoader(unittest.TestCase):
         # 3 frames at 10 FPS = 0.3 seconds = 300000 microseconds
         self.assertEqual(end_us, 1000000 + 300000)
 
-    def test_get_time_range_invalid_clip_id(self):
+    def test_get_time_range_invalid_clip_id(self) -> None:
         """Test get_time_range with invalid clip_id format."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.clip_id = "invalid"
@@ -693,7 +922,7 @@ class TestRdsDataLoader(unittest.TestCase):
             loader.get_time_range()
         self.assertIn("Invalid clip_id format", str(context.exception))
 
-    def test_get_time_range_invalid_timestamp(self):
+    def test_get_time_range_invalid_timestamp(self) -> None:
         """Test get_time_range with non-numeric timestamp."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.clip_id = "test_uuid_not_a_number"
@@ -703,7 +932,7 @@ class TestRdsDataLoader(unittest.TestCase):
             loader.get_time_range()
         self.assertIn("Failed to parse timestamp", str(context.exception))
 
-    def test_extract_shape_attributes_with_enums(self):
+    def test_extract_shape_attributes_with_enums(self) -> None:
         """Test _extract_shape_attributes with enumsList."""
         shape3d = {
             "attributes": [
@@ -720,7 +949,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result["colors"], ["red", "yellow", "white"])
         self.assertEqual(result["styles"], ["solid", "dashed"])
 
-    def test_extract_shape_attributes_with_text(self):
+    def test_extract_shape_attributes_with_text(self) -> None:
         """Test _extract_shape_attributes with text values."""
         shape3d = {
             "attributes": [
@@ -734,25 +963,25 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result["type"], "solid")
         self.assertEqual(result["material"], "concrete")
 
-    def test_extract_shape_attributes_empty(self):
+    def test_extract_shape_attributes_empty(self) -> None:
         """Test _extract_shape_attributes with empty attributes."""
-        shape3d = {"attributes": []}
+        shape3d: dict[str, Any] = {"attributes": []}
         result = RdsDataLoader._extract_shape_attributes(shape3d)
         self.assertEqual(result, {})
 
-    def test_extract_shape_attributes_missing_name(self):
+    def test_extract_shape_attributes_missing_name(self) -> None:
         """Test _extract_shape_attributes with missing name."""
         shape3d = {"attributes": [{"text": "value"}]}
         result = RdsDataLoader._extract_shape_attributes(shape3d)
         self.assertEqual(result, {})
 
-    def test_extract_shape_attributes_none_text(self):
+    def test_extract_shape_attributes_none_text(self) -> None:
         """Test _extract_shape_attributes with None text."""
         shape3d = {"attributes": [{"name": "attr", "text": None}]}
         result = RdsDataLoader._extract_shape_attributes(shape3d)
         self.assertEqual(result, {})
 
-    def test_parse_shape3d_entry_polyline(self):
+    def test_parse_shape3d_entry_polyline(self) -> None:
         """Test _parse_shape3d_entry with polyline3d."""
         shape3d = {
             "polyline3d": {
@@ -763,10 +992,11 @@ class TestRdsDataLoader(unittest.TestCase):
         result = RdsDataLoader._parse_shape3d_entry(shape3d)
 
         self.assertIsNotNone(result)
+        assert result is not None
         self.assertEqual(result["geom_type"], "polyline")
         assert_array_almost_equal(result["vertices"], np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 2.0, 0.0]]))
 
-    def test_parse_shape3d_entry_cuboid(self):
+    def test_parse_shape3d_entry_cuboid(self) -> None:
         """Test _parse_shape3d_entry with cuboid3d."""
         shape3d = {
             "cuboid3d": {
@@ -786,31 +1016,33 @@ class TestRdsDataLoader(unittest.TestCase):
         result = RdsDataLoader._parse_shape3d_entry(shape3d)
 
         self.assertIsNotNone(result)
+        assert result is not None
         self.assertEqual(result["geom_type"], "cuboid")
         self.assertEqual(len(result["vertices"]), 8)
 
-    def test_parse_shape3d_entry_surface(self):
+    def test_parse_shape3d_entry_surface(self) -> None:
         """Test _parse_shape3d_entry with surface."""
         shape3d = {"surface": {"vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]}}
 
         result = RdsDataLoader._parse_shape3d_entry(shape3d)
 
         self.assertIsNotNone(result)
+        assert result is not None
         self.assertEqual(result["geom_type"], "surface")
 
-    def test_parse_shape3d_entry_invalid(self):
+    def test_parse_shape3d_entry_invalid(self) -> None:
         """Test _parse_shape3d_entry with invalid input."""
         self.assertIsNone(RdsDataLoader._parse_shape3d_entry(None))
         self.assertIsNone(RdsDataLoader._parse_shape3d_entry("not a dict"))
         self.assertIsNone(RdsDataLoader._parse_shape3d_entry({}))
 
-    def test_parse_shape3d_entry_empty_vertices(self):
+    def test_parse_shape3d_entry_empty_vertices(self) -> None:
         """Test _parse_shape3d_entry with empty vertices."""
-        shape3d = {"polyline3d": {"vertices": []}}
+        shape3d: dict[str, Any] = {"polyline3d": {"vertices": []}}
         result = RdsDataLoader._parse_shape3d_entry(shape3d)
         self.assertIsNone(result)
 
-    def test_parse_shape3d_entry_with_attributes(self):
+    def test_parse_shape3d_entry_with_attributes(self) -> None:
         """Test _parse_shape3d_entry with attributes."""
         shape3d = {
             "polyline3d": {
@@ -822,11 +1054,12 @@ class TestRdsDataLoader(unittest.TestCase):
         result = RdsDataLoader._parse_shape3d_entry(shape3d)
 
         self.assertIsNotNone(result)
+        assert result is not None
         self.assertIn("attributes", result)
         self.assertEqual(result["attributes"]["color"], "yellow")
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels(self, mock_get_sample):
+    def test_get_labels(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels method."""
         label_data = self._create_mock_label_data()
         mock_get_sample.return_value = label_data
@@ -845,7 +1078,369 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result[1]["geom_type"], "cuboid")
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels_file_not_found(self, mock_get_sample):
+    def test_get_labels_picks_canonical_when_per_frame_keys_present(self, mock_get_sample: MagicMock) -> None:
+        """Regression: when a label tar bundles canonical and per-frame entries,
+        ``get_labels`` must read the canonical even when per-frame keys come
+        first in the sample dict.
+
+        WebDataset groups every entry of a static label tar into one sample
+        keyed by the file's filename suffix.  A typical tar-order iteration
+        puts ``000000.<type>.json`` (the per-frame entry for frame 0) before
+        ``<type>.json`` (the clip-level canonical), so a naive "first json
+        key" pick would silently surface frame-0 data as if it were the
+        canonical.
+        """
+        mock_get_sample.return_value = {
+            "000000.crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {"surface": {"vertices": [[1.0, 1.0, 0.0], [2.0, 1.0, 0.0], [2.0, 2.0, 0.0]]}}
+                        }
+                    },
+                ]
+            },
+            "000003.crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {"surface": {"vertices": [[3.0, 3.0, 0.0], [4.0, 3.0, 0.0], [4.0, 4.0, 0.0]]}}
+                        }
+                    },
+                ]
+            },
+            "crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {
+                                "surface": {
+                                    "vertices": [
+                                        [10.0, 10.0, 0.0],
+                                        [11.0, 10.0, 0.0],
+                                        [11.0, 11.0, 0.0],
+                                        [10.0, 11.0, 0.0],
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                ]
+            },
+        }
+
+        tar_path = self.dataset_dir / "3d_crosswalks" / f"{self.clip_id}.tar"
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+
+        result = loader.get_labels("3d_crosswalks")
+
+        # The canonical entry has 4 vertices; the per-frame entries have 3.
+        # Asserting on vertex count proves we read the canonical, not a
+        # per-frame entry that happened to come first in iteration order.
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["geom_type"], "surface")
+        self.assertEqual(result[0]["vertices"].shape, (4, 3))
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_labels_returns_empty_when_only_per_frame_keys(self, mock_get_sample: MagicMock) -> None:
+        """A label sample that contains only per-frame entries (no canonical)
+        yields an empty list.  Phase 2 will add a separate per-frame reader
+        so callers can opt in explicitly."""
+        mock_get_sample.return_value = {
+            "000000.crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {"surface": {"vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]}}
+                        }
+                    }
+                ]
+            },
+        }
+        tar_path = self.dataset_dir / "3d_crosswalks" / f"{self.clip_id}.tar"
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+
+        self.assertEqual(loader.get_labels("3d_crosswalks"), [])
+
+    def test_find_canonical_label_key(self) -> None:
+        """``_find_canonical_label_key`` returns the non-frame-numbered json key."""
+        sample = {
+            "000000.crosswalks.json": {},
+            "000003.crosswalks.json": {},
+            "crosswalks.json": {},
+            "__key__": "ignored",
+            "__url__": "ignored.tar",
+        }
+        self.assertEqual(RdsDataLoader._find_canonical_label_key(sample), "crosswalks.json")
+
+        # Per-frame-only sample yields None — the caller treats that as "no canonical present".
+        self.assertIsNone(
+            RdsDataLoader._find_canonical_label_key(
+                {
+                    "000000.crosswalks.json": {},
+                    "000003.crosswalks.json": {},
+                }
+            )
+        )
+
+        # Empty sample yields None.
+        self.assertIsNone(RdsDataLoader._find_canonical_label_key({}))
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_per_frame_labels_parses_indexed_entries(self, mock_get_sample: MagicMock) -> None:
+        """``get_per_frame_labels`` returns parsed labels keyed by frame index.
+
+        It must skip the canonical (non-frame-numbered) entry, only consume
+        per-frame entries, and surface their parsed shape3d data the same
+        way ``get_labels`` does for the canonical.
+        """
+        mock_get_sample.return_value = {
+            "crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {
+                                "surface": {
+                                    "vertices": [
+                                        [0.0, 0.0, 0.0],
+                                        [1.0, 0.0, 0.0],
+                                        [1.0, 1.0, 0.0],
+                                        [0.0, 1.0, 0.0],
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+            "000000.crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {
+                                "surface": {
+                                    "vertices": [
+                                        [0.0, 0.0, 0.0],
+                                        [2.0, 0.0, 0.0],
+                                        [2.0, 2.0, 0.0],
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+            "000003.crosswalks.json": {
+                "labels": [
+                    {
+                        "labelData": {
+                            "shape3d": {
+                                "surface": {
+                                    "vertices": [
+                                        [10.0, 10.0, 0.0],
+                                        [11.0, 10.0, 0.0],
+                                        [11.0, 11.0, 0.0],
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+        }
+        tar_path = self.dataset_dir / "3d_crosswalks" / f"{self.clip_id}.tar"
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+
+        result = loader.get_per_frame_labels("3d_crosswalks")
+
+        self.assertEqual(set(result), {0, 3})
+        self.assertEqual(len(result[0]), 1)
+        self.assertEqual(result[0][0]["geom_type"], "surface")
+        self.assertEqual(result[0][0]["vertices"].shape, (3, 3))
+        self.assertEqual(result[3][0]["vertices"].shape, (3, 3))
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_per_frame_labels_empty_when_only_canonical(self, mock_get_sample: MagicMock) -> None:
+        """Tars containing only a canonical entry yield ``{}`` from
+        ``get_per_frame_labels`` — Phase 2 then falls back to canonical
+        replication for the type."""
+        mock_get_sample.return_value = {
+            "traffic_lights.json": {"labels": []},
+        }
+        tar_path = self.dataset_dir / "3d_traffic_lights" / f"{self.clip_id}.tar"
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+
+        self.assertEqual(loader.get_per_frame_labels("3d_traffic_lights"), {})
+
+    @patch.object(RdsDataLoader, "get_per_frame_labels")
+    def test_frame_indices_from_per_frame_static_unions_across_folders(
+        self, mock_get_per_frame_labels: MagicMock
+    ) -> None:
+        """``_frame_indices_from_per_frame_static`` returns the sorted union
+        of frame indices observed across all six static label tars.  Types
+        without per-frame data simply contribute nothing."""
+
+        def fake_per_frame(folder: str) -> dict[int, list[dict[str, Any]]]:
+            # Different folders contribute different (overlapping) frame sets.
+            if folder == "3d_lanelines":
+                return {0: [], 3: [], 6: []}
+            if folder == "3d_road_boundaries":
+                return {3: [], 9: []}
+            if folder == "3d_crosswalks":
+                return {0: [], 12: []}
+            return {}
+
+        mock_get_per_frame_labels.side_effect = fake_per_frame
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.LANE_LINE_FOLDER = "3d_lanelines"
+        loader.ROAD_BOUNDARY_FOLDER = "3d_road_boundaries"
+        loader.WAIT_LINE_FOLDER = "3d_wait_lines"
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
+        loader.CROSSWALK_FOLDER = "3d_crosswalks"
+
+        self.assertEqual(loader._frame_indices_from_per_frame_static(), [0, 3, 6, 9, 12])
+
+    @patch.object(RdsDataLoader, "get_per_frame_labels")
+    @patch.object(RdsDataLoader, "get_labels")
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_objects_uses_per_frame_for_typed_with_per_frame_files(
+        self,
+        _mock_status: MagicMock,
+        mock_get_labels: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+    ) -> None:
+        """Per-frame parsing path: when a type's tar carries per-frame entries,
+        the static-object tracker matches them to the canonical and the
+        resulting ``geometry_per_frame`` carries per-frame instances (not
+        the canonical replicated)."""
+
+        # Single canonical lane line, plus two per-frame detections that
+        # geometrically match the canonical (within MATCH_GATE_METERS) and
+        # one that doesn't (giving a synthesized track).
+        canonical_vertices = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=np.float32)
+        per_frame_match_0 = np.array([[0.1, 0.1, 0.0], [10.1, 0.1, 0.0]], dtype=np.float32)
+        per_frame_match_3 = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=np.float32)
+        per_frame_far_3 = np.array([[500.0, 500.0, 0.0], [510.0, 500.0, 0.0]], dtype=np.float32)
+
+        def fake_get_labels(folder: str) -> list[dict[str, Any]]:
+            if folder == "3d_lanelines":
+                return [{"vertices": canonical_vertices, "geom_type": "polyline"}]
+            return []
+
+        def fake_get_per_frame_labels(folder: str) -> dict[int, list[dict[str, Any]]]:
+            if folder == "3d_lanelines":
+                return {
+                    0: [{"vertices": per_frame_match_0, "geom_type": "polyline"}],
+                    3: [
+                        {"vertices": per_frame_match_3, "geom_type": "polyline"},
+                        {"vertices": per_frame_far_3, "geom_type": "polyline"},
+                    ],
+                }
+            return {}
+
+        mock_get_labels.side_effect = fake_get_labels
+        mock_get_per_frame_labels.side_effect = fake_get_per_frame_labels
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.object_count = 0
+        loader.LANE_LINE_FOLDER = "3d_lanelines"
+        loader.ROAD_BOUNDARY_FOLDER = "3d_road_boundaries"
+        loader.WAIT_LINE_FOLDER = "3d_wait_lines"
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
+        loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0, 3]
+
+        result = loader._get_static_objects()
+
+        # Canonical track keeps id "0"; the unmatched detection at frame 3
+        # spawns a synthesized track at id "1".
+        self.assertEqual(set(result), {"0", "1"})
+
+        canonical_track = result["0"]
+        self.assertEqual(canonical_track["object_type"], "LaneLine")
+        # Canonical geometry is preserved (frame-independent).
+        self.assertIsNotNone(canonical_track["geometry"])
+        # Per-frame entries are the per-frame instances, NOT the canonical
+        # replicated. Compare object identities.
+        self.assertIn(0, canonical_track["geometry_per_frame"])
+        self.assertIn(3, canonical_track["geometry_per_frame"])
+        self.assertIsNot(canonical_track["geometry_per_frame"][0], canonical_track["geometry"])
+        self.assertIsNot(canonical_track["geometry_per_frame"][3], canonical_track["geometry"])
+
+        # Synthesized track exists at frame 3 only and adopts that frame's
+        # geometry as its canonical.
+        synthesized = result["1"]
+        self.assertEqual(synthesized["object_type"], "LaneLine")
+        self.assertIsNone(synthesized["object_type_index"])
+        self.assertEqual(set(synthesized["geometry_per_frame"]), {3})
+        self.assertIs(synthesized["geometry"], synthesized["geometry_per_frame"][3])
+
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "get_labels")
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_objects_replicates_canonical_when_no_per_frame(
+        self,
+        _mock_status: MagicMock,
+        mock_get_labels: MagicMock,
+        _mock_per_frame: MagicMock,
+    ) -> None:
+        """Canonical-only fallback: when ``get_per_frame_labels`` returns
+        ``{}`` for every folder, each canonical object's ``geometry_per_frame``
+        is the canonical instance replicated across the structural axis
+        (preserves Phase 1 behavior)."""
+        canonical_vertices = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], dtype=np.float32)
+
+        def fake_get_labels(folder: str) -> list[dict[str, Any]]:
+            if folder == "3d_lanelines":
+                return [{"vertices": canonical_vertices, "geom_type": "polyline"}]
+            return []
+
+        mock_get_labels.side_effect = fake_get_labels
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.object_count = 0
+        loader.LANE_LINE_FOLDER = "3d_lanelines"
+        loader.ROAD_BOUNDARY_FOLDER = "3d_road_boundaries"
+        loader.WAIT_LINE_FOLDER = "3d_wait_lines"
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
+        loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0, 3, 6]
+
+        result = loader._get_static_objects()
+
+        self.assertEqual(set(result), {"0"})
+        track = result["0"]
+        self.assertEqual(set(track["geometry_per_frame"]), {0, 3, 6})
+        # Every per-frame entry is the canonical instance (Phase 1 fallback).
+        for fi in (0, 3, 6):
+            self.assertIs(track["geometry_per_frame"][fi], track["geometry"])
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_labels_file_not_found(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels when tar file doesn't exist."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.dataset_dir = self.dataset_dir
@@ -857,7 +1452,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_get_sample.assert_not_called()
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels_no_json_key(self, mock_get_sample):
+    def test_get_labels_no_json_key(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels when no JSON key is found."""
         mock_get_sample.return_value = {"other_file.npy": np.array([1, 2, 3])}
 
@@ -873,7 +1468,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result, [])
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels_invalid_data_structure(self, mock_get_sample):
+    def test_get_labels_invalid_data_structure(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels with invalid data structure."""
         mock_get_sample.return_value = {"labels.json": "not a dict"}
 
@@ -889,7 +1484,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result, [])
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels_missing_label_data(self, mock_get_sample):
+    def test_get_labels_missing_label_data(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels with missing labelData."""
         mock_get_sample.return_value = {
             "labels.json": {
@@ -921,7 +1516,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(len(result), 1)
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels_missing_shape3d(self, mock_get_sample):
+    def test_get_labels_missing_shape3d(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels with missing shape3d."""
         mock_get_sample.return_value = {
             "labels.json": {
@@ -947,7 +1542,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result, [])
 
     @patch.object(RdsDataLoader, "get_sample")
-    def test_get_labels_skips_invalid_parsed_entries(self, mock_get_sample):
+    def test_get_labels_skips_invalid_parsed_entries(self, mock_get_sample: MagicMock) -> None:
         """Test get_labels skips entries that fail to parse."""
         mock_get_sample.return_value = {
             "labels.json": {
@@ -987,7 +1582,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(len(result), 1)
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_lanelines(self, mock_get_labels):
+    def test_get_lanelines(self, mock_get_labels: MagicMock) -> None:
         """Test get_lanelines method."""
         mock_get_labels.return_value = [{"vertices": np.array([[0, 0, 0]]), "geom_type": "polyline"}]
 
@@ -1002,7 +1597,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(len(result), 1)
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_road_boundaries(self, mock_get_labels):
+    def test_get_road_boundaries(self, mock_get_labels: MagicMock) -> None:
         """Test get_road_boundaries method."""
         mock_get_labels.return_value = []
 
@@ -1017,7 +1612,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(result, [])
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_wait_lines(self, mock_get_labels):
+    def test_get_wait_lines(self, mock_get_labels: MagicMock) -> None:
         """Test get_wait_lines method."""
         mock_get_labels.return_value = []
 
@@ -1031,7 +1626,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_get_labels.assert_called_once_with("3d_wait_lines")
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_crosswalks(self, mock_get_labels):
+    def test_get_crosswalks(self, mock_get_labels: MagicMock) -> None:
         """Test get_crosswalks method."""
         mock_get_labels.return_value = []
 
@@ -1045,7 +1640,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_get_labels.assert_called_once_with("3d_crosswalks")
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_traffic_lights(self, mock_get_labels):
+    def test_get_traffic_lights(self, mock_get_labels: MagicMock) -> None:
         """Test get_traffic_lights method."""
         mock_get_labels.return_value = []
 
@@ -1059,7 +1654,7 @@ class TestRdsDataLoader(unittest.TestCase):
         mock_get_labels.assert_called_once_with("3d_traffic_lights")
 
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_traffic_signs(self, mock_get_labels):
+    def test_get_traffic_signs(self, mock_get_labels: MagicMock) -> None:
         """Test get_traffic_signs method."""
         mock_get_labels.return_value = []
 
@@ -1074,7 +1669,7 @@ class TestRdsDataLoader(unittest.TestCase):
 
     @patch("numpy.savetxt")
     @patch.object(RdsDataLoader, "_get_camera_intrinsics_array")
-    def test_dump_camera_intrinsics_to_csv_success(self, mock_get_array, mock_savetxt):
+    def test_dump_camera_intrinsics_to_csv_success(self, mock_get_array: MagicMock, mock_savetxt: MagicMock) -> None:
         """Test dump_camera_intrinsics_to_csv with successful dump."""
         mock_intrinsic = np.array([[800.0, 0.0, 640.0], [0.0, 800.0, 360.0], [0.0, 0.0, 1.0]])
         mock_get_array.return_value = mock_intrinsic
@@ -1092,7 +1687,7 @@ class TestRdsDataLoader(unittest.TestCase):
 
     @patch("numpy.savetxt")
     @patch.object(RdsDataLoader, "_get_camera_intrinsics_array")
-    def test_dump_camera_intrinsics_to_csv_failure(self, mock_get_array, mock_savetxt):
+    def test_dump_camera_intrinsics_to_csv_failure(self, mock_get_array: MagicMock, mock_savetxt: MagicMock) -> None:
         """Test dump_camera_intrinsics_to_csv with failure."""
         mock_get_array.side_effect = [np.array([[1, 2], [3, 4]]), FileNotFoundError("Not found")]
 
@@ -1108,7 +1703,7 @@ class TestRdsDataLoader(unittest.TestCase):
 
     @patch("numpy.savetxt")
     @patch.object(RdsDataLoader, "get_camera_poses")
-    def test_dump_camera_frame_egomotion_to_csv(self, mock_get_poses, mock_savetxt):
+    def test_dump_camera_frame_egomotion_to_csv(self, mock_get_poses: MagicMock, mock_savetxt: MagicMock) -> None:
         """Test dump_camera_frame_egomotion_to_csv method."""
         pose_data = {}
         for frame_idx in range(6):  # 6 frames at 30 FPS
@@ -1130,7 +1725,7 @@ class TestRdsDataLoader(unittest.TestCase):
         rows = call_args[0][1]  # Second argument is the data
         self.assertEqual(len(rows), 2)  # 6 frames / 3 = 2 frames at 10 FPS
 
-    def test_dump_camera_frame_egomotion_to_csv_invalid_fps_too_high(self):
+    def test_dump_camera_frame_egomotion_to_csv_invalid_fps_too_high(self) -> None:
         """Test dump_camera_frame_egomotion_to_csv with FPS > 30."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
 
@@ -1138,7 +1733,7 @@ class TestRdsDataLoader(unittest.TestCase):
             loader.dump_camera_frame_egomotion_to_csv("camera_front", 31.0, self.temp_dir)
         self.assertIn("Invalid video FPS", str(context.exception))
 
-    def test_dump_camera_frame_egomotion_to_csv_invalid_fps_zero(self):
+    def test_dump_camera_frame_egomotion_to_csv_invalid_fps_zero(self) -> None:
         """Test dump_camera_frame_egomotion_to_csv with FPS <= 0."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
 
@@ -1146,7 +1741,7 @@ class TestRdsDataLoader(unittest.TestCase):
             loader.dump_camera_frame_egomotion_to_csv("camera_front", 0.0, self.temp_dir)
         self.assertIn("Invalid video FPS", str(context.exception))
 
-    def test_dump_camera_frame_egomotion_to_csv_invalid_fps_not_divisible(self):
+    def test_dump_camera_frame_egomotion_to_csv_invalid_fps_not_divisible(self) -> None:
         """Test dump_camera_frame_egomotion_to_csv with FPS that doesn't divide 30."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.dataset_dir = self.dataset_dir
@@ -1159,9 +1754,17 @@ class TestRdsDataLoader(unittest.TestCase):
                 loader.dump_camera_frame_egomotion_to_csv("camera_front", 7.0, self.temp_dir)
             self.assertIn("Invalid video FPS", str(context.exception))
 
-    @patch("checks.utils.rds_data_loader.logging")
+    @patch("checks.utils.rds_data_loader.logger")
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_objects_handles_geometry_instantiation_exception(self, mock_get_labels, mock_logging):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_objects_handles_geometry_instantiation_exception(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+        mock_logger: MagicMock,
+    ) -> None:
         """Test get_static_objects catches and logs exceptions during geometry instantiation."""
         # First label has invalid vertices that will cause Polyline to raise
         # Second label is valid and should still be processed
@@ -1191,6 +1794,7 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         # Mock Polyline to raise on first call (invalid vertices) but succeed on second
         with patch("checks.utils.rds_data_loader.Polyline") as mock_polyline:
@@ -1199,19 +1803,27 @@ class TestRdsDataLoader(unittest.TestCase):
             result = loader._get_static_objects()
 
             # Should have logged a warning for the failed instantiation
-            mock_logging.warning.assert_called_once()
-            warning_call = mock_logging.warning.call_args[0][0]
-            self.assertIn("Failed to instantiate", warning_call)
-            self.assertIn("polyline", warning_call)
-            self.assertIn("LaneLine", warning_call)
+            mock_logger.warning.assert_called_once()
+            warning_args = mock_logger.warning.call_args.args
+            self.assertIn("Failed to instantiate", warning_args[0])
+            self.assertEqual(warning_args[1], "polyline")
+            self.assertEqual(warning_args[2], "LaneLine")
 
             # Should still have processed the second valid label
             self.assertEqual(len(result), 1)
-            self.assertEqual(list(result.values())[0]["object_type"], "LaneLine")
+            self.assertEqual(next(iter(result.values()))["object_type"], "LaneLine")
 
-    @patch("checks.utils.rds_data_loader.logging")
+    @patch("checks.utils.rds_data_loader.logger")
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_objects_handles_cuboid_exception(self, mock_get_labels, mock_logging):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_objects_handles_cuboid_exception(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+        mock_logger: MagicMock,
+    ) -> None:
         """Test get_static_objects catches and logs exceptions during Cuboid instantiation."""
         # Invalid cuboid vertices that will cause compute_pose_and_lwh_from_corners to fail
         invalid_cuboid_vertices = np.array([[0.0, 0.0, 0.0]])  # Too few vertices for a cuboid
@@ -1238,6 +1850,7 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         with patch("checks.utils.rds_data_loader.Cuboid") as mock_cuboid:
             mock_cuboid.compute_pose_and_lwh_from_corners.side_effect = ValueError("Invalid cuboid vertices")
@@ -1245,18 +1858,26 @@ class TestRdsDataLoader(unittest.TestCase):
             result = loader._get_static_objects()
 
             # Should have logged a warning
-            mock_logging.warning.assert_called_once()
-            warning_call = mock_logging.warning.call_args[0][0]
-            self.assertIn("Failed to instantiate", warning_call)
-            self.assertIn("cuboid", warning_call)
-            self.assertIn("TrafficLight", warning_call)
+            mock_logger.warning.assert_called_once()
+            warning_args = mock_logger.warning.call_args.args
+            self.assertIn("Failed to instantiate", warning_args[0])
+            self.assertEqual(warning_args[1], "cuboid")
+            self.assertEqual(warning_args[2], "TrafficLight")
 
             # Should return empty since the only label failed
             self.assertEqual(len(result), 0)
 
-    @patch("checks.utils.rds_data_loader.logging")
+    @patch("checks.utils.rds_data_loader.logger")
     @patch.object(RdsDataLoader, "get_labels")
-    def test_get_static_objects_handles_surface_exception(self, mock_get_labels, mock_logging):
+    @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_objects_handles_surface_exception(
+        self,
+        mock_get_traffic_light_status: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_get_labels: MagicMock,
+        mock_logger: MagicMock,
+    ) -> None:
         """Test get_static_objects catches and logs exceptions during Surface instantiation."""
         mock_get_labels.side_effect = [
             [],  # LaneLine
@@ -1280,6 +1901,7 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
         loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
         loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0]
 
         with patch("checks.utils.rds_data_loader.Surface") as mock_surface:
             mock_surface.side_effect = RuntimeError("Cannot create surface from single point")
@@ -1287,16 +1909,16 @@ class TestRdsDataLoader(unittest.TestCase):
             result = loader._get_static_objects()
 
             # Should have logged a warning
-            mock_logging.warning.assert_called_once()
-            warning_call = mock_logging.warning.call_args[0][0]
-            self.assertIn("Failed to instantiate", warning_call)
-            self.assertIn("surface", warning_call)
-            self.assertIn("Crosswalk", warning_call)
+            mock_logger.warning.assert_called_once()
+            warning_args = mock_logger.warning.call_args.args
+            self.assertIn("Failed to instantiate", warning_args[0])
+            self.assertEqual(warning_args[1], "surface")
+            self.assertEqual(warning_args[2], "Crosswalk")
 
             # Should return empty since the only label failed
             self.assertEqual(len(result), 0)
 
-    def test_get_object_data_for_frame_does_not_modify_class_members(self):
+    def test_get_object_data_for_frame_does_not_modify_class_members(self) -> None:
         """Test that get_object_data_for_frame does not expose internal state to mutation."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
         loader.all_dynamic_objects = {
@@ -1306,13 +1928,21 @@ class TestRdsDataLoader(unittest.TestCase):
             },
         }
         loader.all_static_objects = {
-            "100": {"object_type": "LaneLine", "is_static": True, "tags": ["a", "b"]},
-            "101": {"object_type": "RoadBoundary", "is_static": True, "tags": ["c"]},
+            "100": {
+                "object_type": "LaneLine",
+                "is_static": True,
+                "tags": ["a", "b"],
+                "geometry_per_frame": {0: ("polyline-a",)},
+            },
+            "101": {
+                "object_type": "RoadBoundary",
+                "is_static": True,
+                "tags": ["c"],
+                "geometry_per_frame": {0: ("polyline-b",)},
+            },
         }
 
         # Snapshot the original state for later comparison
-        import copy
-
         original_dynamic = copy.deepcopy(loader.all_dynamic_objects)
         original_static = copy.deepcopy(loader.all_static_objects)
 
@@ -1342,7 +1972,7 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(loader.all_dynamic_objects, original_dynamic)
         self.assertEqual(loader.all_static_objects, original_static)
 
-    def test_class_to_object_types_mapping(self):
+    def test_class_to_object_types_mapping(self) -> None:
         """Test CLASS_TO_OBJECT_TYPES class variable."""
         self.assertIn("vehicle", RdsDataLoader.CLASS_TO_OBJECT_TYPES)
         self.assertIn("pedestrian", RdsDataLoader.CLASS_TO_OBJECT_TYPES)

@@ -15,7 +15,7 @@
 
 filegroup(
     name = "config",
-    srcs = ["config.yaml"],
+    srcs = ["cosmos_evaluator.yaml"],
     visibility = [
         "//checks:__subpackages__",
         "//services:__subpackages__",

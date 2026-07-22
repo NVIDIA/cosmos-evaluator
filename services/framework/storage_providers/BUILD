@@ -19,31 +19,28 @@ load("@rules_python//python:py_library.bzl", "py_library")
 py_library(
     name = "exceptions",
     srcs = ["exceptions.py"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
     name = "config",
     srcs = ["config.py"],
+    visibility = ["//visibility:public"],
     deps = [requirement("pydantic")],
-)
-
-py_library(
-    name = "s3_url_utils",
-    srcs = ["s3_url_utils.py"],
-    visibility = ["//services:__subpackages__"],
 )
 
 py_library(
     name = "s3_storage_provider",
     srcs = ["s3_storage_provider.py"],
-    visibility = ["//services:__subpackages__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":config",
         ":exceptions",
-        ":s3_url_utils",
         "//services:settings_base",
-        "//services/framework:url_security",
         "//services/framework/protocols:storage_provider",
+        "//services/framework/storage_providers/utils:local",
+        "//services/framework/storage_providers/utils:s3",
+        "//services/framework/url:security",
         requirement("aioboto3"),
         requirement("aiohttp"),
         requirement("boto3"),
@@ -55,9 +52,10 @@ py_library(
 py_library(
     name = "local_storage_provider",
     srcs = ["local_storage_provider.py"],
-    visibility = ["//services:__subpackages__"],
+    visibility = ["//visibility:public"],
     deps = [
         "//services/framework/protocols:storage_provider",
+        "//services/framework/storage_providers/utils:local",
         requirement("aiohttp"),
     ],
 )
@@ -65,12 +63,13 @@ py_library(
 py_library(
     name = "factory",
     srcs = ["factory.py"],
-    visibility = ["//services:__subpackages__"],
+    visibility = ["//visibility:public"],
     deps = [
         ":config",
         ":local_storage_provider",
         ":s3_storage_provider",
         "//services:settings_base",
         "//services/framework/protocols:storage_provider",
+        "//utils:s3",
     ],
 )

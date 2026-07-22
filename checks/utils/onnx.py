@@ -21,15 +21,19 @@ import warnings
 
 import onnxruntime as ort
 
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 
 def clear_gpu_memory() -> None:
     """Clear GPU memory caches to reduce fragmentation and free unused memory.
 
-    This function should be called between heavy GPU operations (e.g., between
-    running different models) to consolidate GPU memory and prevent OOM errors
-    from memory fragmentation.
+    This function should be called between heavy GPU operations (e.g., between running different models) to consolidate
+    GPU memory and prevent OOM errors from memory fragmentation.
 
     The function:
     1. Runs Python garbage collection to free unreferenced objects
@@ -40,26 +44,19 @@ def clear_gpu_memory() -> None:
     gc.collect()
 
     # Clear PyTorch CUDA cache if torch is available
+    if torch is None or not hasattr(torch, "cuda"):
+        return
+
     try:
-        import torch
-
-        # Defensive check: ensure torch is not None and has cuda attribute
-        if torch is None or not hasattr(torch, "cuda"):
-            return
-
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
             logger.debug("Cleared PyTorch CUDA cache")
-    except ImportError:
-        # PyTorch not available, skip CUDA cache clearing
-        pass
-    except Exception as e:
-        # Best-effort cleanup; log and continue rather than failing the caller
+    except Exception as e:  # noqa: BLE001 - best-effort CUDA cache clear; log and continue
         logger.warning("Failed to clear CUDA cache during clear_gpu_memory: %s", e)
 
 
-def configure_onnx_logging(verbose: bool = False):
+def configure_onnx_logging(verbose: bool = False) -> None:
     """Configure ONNX runtime logging to reduce warnings.
 
     Args:
@@ -74,7 +71,7 @@ def configure_onnx_logging(verbose: bool = False):
         warnings.filterwarnings("ignore", category=UserWarning, module="onnxruntime")
 
 
-def get_inference_session(model_path: str, model_device: str = "cuda", verbose: bool = False):
+def get_inference_session(model_path: str, model_device: str = "cuda", verbose: bool = False) -> ort.InferenceSession:
     """Takes as input an ONNX model path and returns an ORT inference session.
 
     Args:
@@ -86,15 +83,15 @@ def get_inference_session(model_path: str, model_device: str = "cuda", verbose: 
         Onnx inference session.
     """
     # Configure providers with performance-optimized settings
-    providers = ["CPUExecutionProvider"]
+    providers: list[str | tuple[str, dict[str, object]]] = ["CPUExecutionProvider"]
 
     if model_device == "cuda":
-        providers = [
+        cuda_providers: list[str | tuple[str, dict[str, object]]] = [
             (
                 "CUDAExecutionProvider",
                 {
-                    # Use kSameAsRequested to allocate exactly what's needed, avoiding power-of-2 jumps
-                    # that can cause the arena to get stuck at certain sizes
+                    # Use kSameAsRequested to allocate exactly what's needed, avoiding power-of-2 jumps that can cause
+                    # the arena to get stuck at certain sizes
                     "arena_extend_strategy": "kSameAsRequested",
                     # Set high GPU memory limit to allow arena to grow as needed
                     "gpu_mem_limit": 16 * 1024 * 1024 * 1024,  # 16GB (generous for 24GB GPU)
@@ -107,7 +104,8 @@ def get_inference_session(model_path: str, model_device: str = "cuda", verbose: 
                     "cudnn_conv_use_max_workspace": False,
                 },
             )
-        ] + providers
+        ]
+        providers = cuda_providers + providers
 
     sess_options = ort.SessionOptions()
 
@@ -133,30 +131,29 @@ def get_inference_session(model_path: str, model_device: str = "cuda", verbose: 
         # Always log which provider is being used
         active_providers = ort_session.get_providers()
         # Use print to ensure visibility regardless of logging config
-        print(
-            f"[ONNX] Providers: {active_providers}, GPU mem limit: {providers[0][1].get('gpu_mem_limit', 'N/A') if isinstance(providers[0], tuple) else 'N/A'}"
-        )
-        logger.info(f"ONNX Runtime using providers: {active_providers}")
+        gpu_mem_limit = providers[0][1].get("gpu_mem_limit", "N/A") if isinstance(providers[0], tuple) else "N/A"
+        print(f"[ONNX] Providers: {active_providers}, GPU mem limit: {gpu_mem_limit}")
+        logger.info("ONNX Runtime using providers: %s, GPU mem limit: %s", active_providers, gpu_mem_limit)
 
         if verbose:
-            logger.info("ORT device: {}".format(ort.get_device()))
+            logger.info("ORT device: %s", ort.get_device())
 
             model_inputs = ort_session.get_inputs()
             for i, model_input in enumerate(model_inputs):
                 input_name = model_input.name
                 input_shape = model_input.shape
-                logger.info("Model input{} name: {}, shape: {}".format(i, input_name, input_shape))
+                logger.info("Model input%s name: %s, shape: %s", i, input_name, input_shape)
 
             model_outputs = ort_session.get_outputs()
             for i, model_output in enumerate(model_outputs):
                 output_name = model_output.name
                 output_shape = model_output.shape
-                logger.info("Model output{} name: {}, shape: {}".format(i, output_name, output_shape))
+                logger.info("Model output%s name: %s, shape: %s", i, output_name, output_shape)
 
         return ort_session
 
-    except Exception as e:
-        logger.error(f"Failed to create ONNX inference session: {e}")
+    except Exception as e:  # noqa: BLE001 - any GPU-provider failure should fall back to CPU execution
+        logger.error("Failed to create ONNX inference session: %s", e)
         # Fallback to CPU-only if CUDA fails
         logger.info("Falling back to CPU-only execution")
         providers = ["CPUExecutionProvider"]

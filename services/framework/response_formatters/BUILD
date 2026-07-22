@@ -19,22 +19,14 @@ load("@rules_python//python:py_library.bzl", "py_library")
 py_library(
     name = "json_response_formatter",
     srcs = ["json_response_formatter.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//services:__subpackages__",
-    ],
-    deps = [
-        requirement("fastapi"),
-    ],
+    visibility = ["//visibility:public"],
+    deps = [requirement("fastapi")],
 )
 
 py_library(
     name = "streaming_response_formatter",
     srcs = ["streaming_response_formatter.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//services:__subpackages__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         ":json_response_formatter",
         requirement("aiofiles"),

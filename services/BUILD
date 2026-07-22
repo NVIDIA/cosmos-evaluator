@@ -14,28 +14,46 @@
 # limitations under the License.
 
 load("@pypi//:requirements.bzl", "requirement")
+load("@rules_multirun//:defs.bzl", "multirun")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
+load(":image_layers.bzl", "gpu_core_layer")
 
-py_library(
-    name = "settings_base",
-    srcs = ["settings_base.py"],
-    visibility = [":__subpackages__"],
-    deps = [requirement("pydantic-settings")],
+exports_files(
+    ["image_layers.bzl"],
+    visibility = ["//visibility:public"],
 )
 
-# Separate layer for git SHA so it doesn't invalidate the app_layer cache on every commit
-pkg_tar(
-    name = "git_sha_layer",
-    srcs = ["//utils:git_sha"],
-    package_dir = "/app",
-    tags = ["manual"],
-    visibility = [":__subpackages__"],
+# Runs all cosmos_eval checker REST API services concurrently on the local machine
+multirun(
+    name = "rest_apis",
+    commands = [
+        "//services/arbitrator:rest_api_command",
+        "//services/attribute_verification:rest_api_command",
+        "//services/database:rest_api_command",
+        "//services/hallucination:rest_api_command",
+        "//services/objects/single_view:rest_api_command",
+    ],
+    jobs = 0,  # 0 means run all targets concurrently
 )
 
-# Pre-downloaded NVIDIA CUDA .deb files (installed via dpkg -i at startup).
-# These come from NVIDIA's flat apt repo which rules_distroless cannot resolve.
+# Public alias to the CUDA CUDNN base image (pulled in MODULE.bazel).
+alias(
+    name = "cuda_cudnn_image",
+    actual = "@cuda_cudnn_image",
+    visibility = ["//visibility:public"],
+)
+
+# Public alias to the platform-specific (linux/amd64) CUDA base image layer index
+alias(
+    name = "cuda_cudnn_image_index",
+    actual = "@cuda_cudnn_image_linux_amd64",
+    visibility = ["//visibility:public"],
+)
+
+# Pre-downloaded NVIDIA CUDA .deb files (installed via dpkg -i at startup). These come from NVIDIA's flat apt repo
+# which rules_distroless cannot resolve.
 pkg_tar(
     name = "cuda_debs_layer",
     srcs = [
@@ -48,44 +66,72 @@ pkg_tar(
     ],
     package_dir = "/tmp/cuda-debs",
     tags = ["manual"],
-    visibility = [
-        "//services/obstacle_correspondence:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
 )
 
-# Pre-built LGPL FFmpeg 8.0.1 with NVENC/CUVID hardware acceleration and OpenH264.
-# Provides both CLI tools (ffmpeg, ffprobe) and shared libraries (libavutil, libavcodec, libopenh264, etc.)
-# as an OCI image layer tar. See third_party/ffmpeg/tar.sh to rebuild.
+# Separate layer for git SHA so it doesn't invalidate the app_layer cache on every commit. The deployed
+# rest_api_deployment py_binary intentionally excludes //utils:git_sha from its data; the running service reads the
+# SHA from /app/git_sha.txt provided by this layer (see services.utils.get_git_sha).
+pkg_tar(
+    name = "git_sha_layer",
+    srcs = ["//utils:git_sha"],
+    package_dir = "/app",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+# Pre-built LGPL FFmpeg 8.1.2 with NVENC/CUVID hardware acceleration and OpenH264. Provides both CLI tools
+# (ffmpeg, ffprobe) and shared libraries (libavutil, libavcodec, libopenh264, etc.) as an OCI image layer tar.
+# See //third_party/ffmpeg/tar.sh to rebuild.
 alias(
     name = "ffmpeg_layer",
     actual = "//third_party/ffmpeg:ffmpeg_lgpl_tar",
     tags = ["manual"],
-    visibility = [":__subpackages__"],
+    visibility = ["//visibility:public"],
 )
 
-# Symlink /usr/bin/python3 to the hermetic python3.13 bundled in the py_binary runfiles.
-# The Bazel py_binary wrapper uses #!/usr/bin/env python3 as its shebang.
-pkg_tar(
-    name = "python3_symlink_layer",
-    symlinks = {
-        "/usr/bin/python3": "/app/rest_api_deployment.runfiles/rules_python++python+python_3_13_x86_64-unknown-linux-gnu/bin/python3",
-    },
-    tags = ["manual"],
-    visibility = [":__subpackages__"],
+py_library(
+    name = "settings_base",
+    srcs = ["settings_base.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//utils:environment",
+        requirement("pydantic-settings"),
+    ],
+)
+
+py_library(
+    name = "utils",
+    srcs = ["utils.py"],
+    visibility = ["//visibility:public"],
+    deps = ["@cosmos_eval//utils:bazel"],
 )
 
 py_binary(
     name = "merge_dpkg_status",
     srcs = ["merge_dpkg_status.py"],
     tags = ["manual"],
-    visibility = [":__subpackages__"],
+    visibility = ["//visibility:public"],
 )
 
-py_library(
-    name = "utils",
-    srcs = ["utils.py"],
-    visibility = [":__subpackages__"],
-    deps = [
-        "//utils:bazel",
-    ],
+# Anchor binary whose only purpose is to pull in torch's transitive closure (torch + triton + nvidia_*_cu12), the exact
+# byte-identical GPU core shared by every GPU image. Never executed; see gpu_core_deps.py.
+py_binary(
+    name = "gpu_core_deps",
+    srcs = ["gpu_core_deps.py"],
+    tags = ["manual"],
+    deps = [requirement("torch")],
+)
+
+# Shared GPU core OCI layer (~6.4 GiB torch/triton/CUDA closure), built once here and reused across every GPU image
+# instead of each image emitting its own copy. Archive paths are rooted at /app/rest_api_deployment.runfiles/... so the
+# layer overlays into each image's runfiles.
+gpu_core_layer(
+    name = "gpu_core",
+    binary = ":gpu_core_deps",
+    owner = "1001",
+    ownername = "appuser",
+    package_dir = "/app",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
 )

@@ -14,24 +14,26 @@
 # limitations under the License.
 
 import asyncio
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 import logging
 import os
 import time
-from typing import Any, AsyncGenerator, Dict, Optional
+from typing import Any
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from checks.utils.multistorage import setup_msc_config
+from services import utils
+from services.framework.concurrency import CapacityError, ConcurrencyLimiter
 from services.framework.response_formatters.json_response_formatter import JsonResponseFormatter
-from services.hallucination.hallucination_service import (
-    HallucinationRequest,
-    HallucinationService,
-)
+from services.framework.streaming import accepted_event, completed_event, error_event, progress_pump
+from services.hallucination.models import HallucinationCloudRequest, HallucinationRequest
+from services.hallucination.service import HallucinationService
 from services.hallucination.settings import get_settings
-from services.settings_base import Environment, LogLevel
-import services.utils as utils
+from services.settings_base import LOG_FORMAT, LogLevel, build_log_config
+from utils.environment import Environment
 
 settings = get_settings()
 
@@ -39,16 +41,14 @@ settings = get_settings()
 logger = logging.getLogger(__name__)
 
 # Global service instance
-service: Optional[HallucinationService] = None
-process_concurrency_limit = settings.process_concurrency_limit
-_inflight_count = 0
-_inflight_lock = asyncio.Lock()
+service: HallucinationService | None = None
+_limiter: ConcurrencyLimiter = ConcurrencyLimiter(settings.process_concurrency_limit)
 
 log_level: LogLevel = LogLevel.INFO
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
     """Application lifespan manager for service initialization and cleanup.
 
     Args:
@@ -57,7 +57,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     global service
 
     # Startup
-    logger.info(f"Initializing HallucinationService for {settings.env.value} environment...")
+    logger.info("Initializing HallucinationService for %s environment...", settings.env.value)
 
     service = HallucinationService(verbose=log_level.value)
     setup_msc_config(os.environ.get("MULTISTORAGECLIENT_CONFIGURATION"))
@@ -83,6 +83,22 @@ app = FastAPI(
 json_formatter = JsonResponseFormatter()
 
 
+def _to_local_request(request: HallucinationCloudRequest) -> HallucinationRequest:
+    """Map the URL-based cloud request onto the local-path request.
+
+    The processor downloads remote inputs itself via ``multistorageclient``, so the URLs flow straight into the
+    local-path fields without a separate transport download step.
+    """
+    return HallucinationRequest(
+        clip_id=request.clip_id,
+        original_video_path=request.original_video_url,
+        augmented_video_path=request.augmented_video_url,
+        config=request.config,
+        verbose=request.verbose,
+        output_storage_prefix=request.output_storage_prefix,
+    )
+
+
 @app.get("/health")
 async def health_check() -> JSONResponse:
     """Health check endpoint."""
@@ -100,8 +116,8 @@ async def health_check() -> JSONResponse:
     )
 
 
-@app.post("/process", response_model=Dict[str, Any])
-async def process(request: HallucinationRequest) -> JSONResponse:
+@app.post("/process", response_model=dict[str, Any])
+async def process(request: HallucinationCloudRequest) -> JSONResponse:
     """
     Process hallucination detection (synchronous).
 
@@ -111,41 +127,98 @@ async def process(request: HallucinationRequest) -> JSONResponse:
     if not service:
         return await json_formatter.format_error(Exception("Service not initialized"), status_code=503)
 
-    global _inflight_count
-    admitted = False
-    async with _inflight_lock:
-        if _inflight_count >= process_concurrency_limit:
-            response = await json_formatter.format_error(
-                Exception("Service is at capacity. Please retry."),
-                status_code=503,
-            )
-            response.headers["Retry-After"] = "1"
-            return response
-        _inflight_count += 1
-        admitted = True
-
     start_time = time.perf_counter()
+    local_request = _to_local_request(request)
     try:
-        try:
-            # Validate hallucination service input
-            logger.info("Validating hallucination service input: {}".format(request))
-            await service.validate_input(request)
-        except Exception as e:
-            return await json_formatter.format_error(e, status_code=400)
+        async with _limiter.slot():
+            try:
+                # Validate hallucination service input
+                logger.info(
+                    "Validating hallucination service input: clip_id=%s verbose=%s",
+                    request.clip_id,
+                    request.verbose,
+                )
+                await service.validate_input(local_request)
+            except Exception as e:
+                logger.exception("Hallucination input validation failed")
+                return await json_formatter.format_error(e, status_code=400)
 
-        try:
-            result = await service.process(request)
-        except Exception as e:
-            return await json_formatter.format_error(e, status_code=500)
+            try:
+                result = await service.process(local_request)
+            except Exception as e:
+                logger.exception("Hallucination processing failed")
+                return await json_formatter.format_error(e, status_code=500)
 
-        duration_ms = (time.perf_counter() - start_time) * 1000
-        return await json_formatter.format_success(
-            data=result.model_dump(mode="json"), metadata={"duration_ms": duration_ms}
+            duration_ms = (time.perf_counter() - start_time) * 1000
+            return await json_formatter.format_success(
+                data=result.model_dump(mode="json"), metadata={"duration_ms": duration_ms}
+            )
+    except CapacityError as e:
+        logger.warning("Rejecting /process request because capacity is full (%s)", e)
+        response = await json_formatter.format_error(
+            Exception("Service is at capacity. Please retry."),
+            status_code=503,
         )
-    finally:
-        if admitted:
-            async with _inflight_lock:
-                _inflight_count -= 1
+        response.headers["Retry-After"] = "1"
+        return response
+
+
+@app.post("/process/stream", response_model=None)
+async def process_stream(request: HallucinationCloudRequest) -> StreamingResponse | JSONResponse:
+    """
+    Process hallucination detection (streaming).
+
+    Immediately returns an NDJSON stream. The first event is 'accepted' once a concurrency slot is reserved; the final
+    event is 'completed' (with results) or 'error'. Returns HTTP 503 without streaming if the service is at capacity.
+    """
+    if not service:
+        return await json_formatter.format_error(Exception("Service not initialized"), status_code=503)
+
+    local_request = _to_local_request(request)
+
+    async def event_stream() -> AsyncGenerator[str]:
+        assert service is not None
+        yield accepted_event()
+
+        async def _pipeline() -> dict[str, Any]:
+            await service.validate_input(local_request)
+            result = await service.process(local_request)
+            return result.model_dump(mode="json")
+
+        work = asyncio.create_task(_pipeline())
+        try:
+            async for ev in progress_pump(work, interval=30.0):
+                yield ev
+            response_data = await work
+            yield completed_event(response_data)
+        except asyncio.CancelledError:
+            # Client disconnect / generator teardown: never swallow cancellation — propagate after the finally
+            # block has cancelled and awaited the in-flight pipeline task below.
+            raise
+        except Exception as e:
+            logger.exception("Stream processing error")
+            yield error_event(str(e))
+        finally:
+            # Ensure the background pipeline never outlives the stream: cancel and await it if it is still running
+            # (e.g. client disconnect mid-processing), suppressing the resulting cancellation.
+            if not work.done():
+                work.cancel()
+                try:
+                    await work
+                except asyncio.CancelledError:
+                    pass
+
+    try:
+        stream_gen = await _limiter.slot_for_stream(event_stream())
+    except CapacityError as e:
+        logger.warning("Rejecting /process/stream request because capacity is full (%s)", e)
+        response = await json_formatter.format_error(
+            Exception("Service is at capacity. Please retry."),
+            status_code=503,
+        )
+        response.headers["Retry-After"] = "1"
+        return response
+    return StreamingResponse(stream_gen, media_type="application/x-ndjson")
 
 
 @app.get("/config")
@@ -193,16 +266,14 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    # log_level is a module global the lifespan reads to set the service's verbosity, so keep it assigned here.
     log_level = LogLevel(args.log_level)
-    logger.setLevel(log_level.value)
-    logger.propagate = True
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-    console_handler = logging.StreamHandler()
-    console_handler.setLevel(log_level.value)
-    console_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    console_handler.setFormatter(console_formatter)
-    logger.addHandler(console_handler)
-    logger.info(f"Starting Hallucination API on {args.host}:{args.port}")
-
-    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level.lower())
+    logging.basicConfig(level=log_level.value, format=LOG_FORMAT)
+    logger.info("Starting Hallucination API on %s:%s", args.host, args.port)
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level=args.log_level.lower(),
+        log_config=build_log_config(log_level.value),
+    )

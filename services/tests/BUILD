@@ -17,21 +17,22 @@ load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
-    name = "settings_test",
-    srcs = ["settings_test.py"],
+    name = "settings_base_test",
+    srcs = ["settings_base_test.py"],
     deps = [
         "//services:settings_base",
+        "//utils:environment",
         requirement("pydantic"),
+        requirement("pydantic-settings"),
     ],
 )
 
 py_test(
     name = "utils_test",
     srcs = ["utils_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services:utils",
-        "//services/framework/storage_providers:s3_url_utils",
+        "//services/framework/storage_providers/utils:s3",
         requirement("pytest"),
     ],
 )

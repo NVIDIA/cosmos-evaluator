@@ -25,7 +25,7 @@ from services.framework.service_base import ServiceBase
 class TestService(ServiceBase[dict, str]):
     """Minimal test implementation of ServiceBase for testing purposes."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize the test service."""
         super().__init__()
 
@@ -39,21 +39,21 @@ class TestService(ServiceBase[dict, str]):
 
 
 @pytest.mark.asyncio
-async def test_service_process():
+async def test_service_process() -> None:
     service = TestService()
     result = await service.process({"test": "data"})
     assert result == "processed"
 
 
 @pytest.mark.asyncio
-async def test_service_validate_input():
+async def test_service_validate_input() -> None:
     service = TestService()
     is_valid = await service.validate_input({"test": "data"})
     assert is_valid is True
 
 
 @pytest.mark.asyncio
-async def test_service_optional_methods():
+async def test_service_optional_methods() -> None:
     service = TestService()
 
     # Test cleanup doesn't raise

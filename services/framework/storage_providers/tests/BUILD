@@ -19,11 +19,10 @@ load("@rules_python//python:py_test.bzl", "py_test")
 py_test(
     name = "s3_storage_provider_test",
     srcs = ["s3_storage_provider_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services/framework/protocols:storage_provider",
         "//services/framework/storage_providers:s3_storage_provider",
-        "//services/framework/storage_providers:s3_url_utils",
+        "//services/framework/storage_providers/utils:s3",
         requirement("aiohttp"),
         requirement("botocore"),
         requirement("pytest-asyncio"),
@@ -33,11 +32,27 @@ py_test(
 py_test(
     name = "factory_test",
     srcs = ["factory_test.py"],
-    tags = ["no-mypy"],
     deps = [
         "//services:settings_base",
         "//services/framework/storage_providers:factory",
         "//services/framework/storage_providers:local_storage_provider",
         "//services/framework/storage_providers:s3_storage_provider",
+    ],
+)
+
+py_test(
+    name = "local_storage_provider_test",
+    srcs = ["local_storage_provider_test.py"],
+    deps = [
+        "//services/framework/protocols:storage_provider",
+        "//services/framework/storage_providers:local_storage_provider",
+    ],
+)
+
+py_test(
+    name = "local_test",
+    srcs = ["local_test.py"],
+    deps = [
+        "//services/framework/storage_providers/utils:local",
     ],
 )

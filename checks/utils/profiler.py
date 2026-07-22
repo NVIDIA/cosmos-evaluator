@@ -14,34 +14,34 @@
 # limitations under the License.
 
 from collections import defaultdict
+import logging
 import time
-from typing import Dict
 
 
 class Profiler:
     """Simple profiler to track timing of different operations."""
 
-    def __init__(self):
-        self.timings = defaultdict(list)
-        self.current_timer = None
-        self.current_operation = None
+    def __init__(self) -> None:
+        self.timings: defaultdict[str, list[float]] = defaultdict(list)
+        self.current_timer: float | None = None
+        self.current_operation: str | None = None
 
-    def start(self, operation: str):
+    def start(self, operation: str) -> None:
         """Start timing an operation."""
         if self.current_timer is not None:
             self.end()
         self.current_operation = operation
         self.current_timer = time.time()
 
-    def end(self):
+    def end(self) -> None:
         """End timing the current operation."""
-        if self.current_timer is not None:
+        if self.current_timer is not None and self.current_operation is not None:
             duration = time.time() - self.current_timer
             self.timings[self.current_operation].append(duration)
             self.current_timer = None
             self.current_operation = None
 
-    def get_summary(self) -> Dict[str, Dict[str, float]]:
+    def get_summary(self) -> dict[str, dict[str, float]]:
         """Get timing summary statistics."""
         summary = {}
         for operation, times in self.timings.items():
@@ -55,7 +55,7 @@ class Profiler:
                 }
         return summary
 
-    def print_summary(self, logger):
+    def print_summary(self, logger: logging.Logger) -> None:
         """Print timing summary to logger."""
         summary = self.get_summary()
         if not summary:
@@ -72,12 +72,12 @@ class Profiler:
 
         for operation, stats in top_5_ops:
             percentage = (stats["total_time"] / sum(s["total_time"] for _, s in sorted_ops)) * 100
-            logger.info(f"{operation}:")
-            logger.info(f"  Total: {stats['total_time']:.3f}s ({percentage:.1f}%)")
-            logger.info(f"  Average: {stats['avg_time']:.3f}s")
-            logger.info(f"  Count: {stats['count']}")
-            logger.info(f"  Range: {stats['min_time']:.3f}s - {stats['max_time']:.3f}s")
+            logger.info("%s:", operation)
+            logger.info("  Total: %.3fs (%.1f%%)", stats["total_time"], percentage)
+            logger.info("  Average: %.3fs", stats["avg_time"])
+            logger.info("  Count: %s", stats["count"])
+            logger.info("  Range: %.3fs - %.3fs", stats["min_time"], stats["max_time"])
 
         total_time = sum(stats["total_time"] for stats in summary.values())
-        logger.info(f"\nTotal processing time: {total_time:.3f}s")
+        logger.info("\nTotal processing time: %.3fs", total_time)
         logger.info("=" * LINE_WIDTH)

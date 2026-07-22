@@ -19,21 +19,20 @@ Base visualization helper for modules that render overlays into videos.
 
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
 import cv2
 import numpy as np
 
-from checks.utils.video import VideoWriter, convert_video_ffmpeg, get_h264_ffmpeg_args
+from checks.utils.video import VideoWriter, get_h264_ffmpeg_args, get_video_frame_count, read_video_frame
 
 
 class OverlayVideoHelper:
     """
     Handles common operations for drawing overlays on videos.
 
-    This class manages video reading/writing and frame extraction so that
-    downstream modules can implement custom overlays and add them back to
-    the video.
+    This class manages video reading/writing and frame extraction so that downstream modules can implement custom
+    overlays and add them back to the video.
     """
 
     def __init__(self, clip_id: str, output_dir: str, verbose: bool = False):
@@ -48,14 +47,16 @@ class OverlayVideoHelper:
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        # Video writer and capture
-        self.video_writer: Optional[VideoWriter] = None
-        self.original_video_cap = None
-        self.video_output_path: Optional[Path] = None
+        # Output writer (always our ffmpeg-backed :class:`VideoWriter`) plus the source video path used for
+        # frame-accurate reads of the original frames via the vendored ffmpeg binary.
+        self.video_writer: VideoWriter | None = None
+        self.original_video_path: str | None = None
+        self.total_frames: int = 0
+        self.video_output_path: Path | None = None
 
         # Video properties
-        self.frame_width: Optional[int] = None
-        self.frame_height: Optional[int] = None
+        self.frame_width: int | None = None
+        self.frame_height: int | None = None
         self.fps: float = 10.0
 
     def initialize_video_writer(
@@ -68,9 +69,10 @@ class OverlayVideoHelper:
     ) -> bool:
         try:
             self.naming_suffix = naming_suffix
-            self.original_video_cap = cv2.VideoCapture(video_path)
-            if not self.original_video_cap.isOpened():
-                self.logger.error(f"Failed to open video: {video_path}")
+            self.original_video_path = video_path
+            self.total_frames = get_video_frame_count(video_path) or 0
+            if self.total_frames <= 0:
+                self.logger.error("Failed to open video: %s", video_path)
                 return False
 
             self.frame_width = target_width
@@ -86,26 +88,31 @@ class OverlayVideoHelper:
                 ffmpeg_args=get_h264_ffmpeg_args(include_audio=True),
             )
             if not self.video_writer.open():
-                self.logger.error(f"Failed to create video writer: {self.video_output_path}")
+                self.logger.error("Failed to create video writer: %s", self.video_output_path)
                 return False
 
             return True
-        except Exception as e:
-            self.logger.error(f"Error initializing video writer: {e}")
+        except Exception as e:  # noqa: BLE001 - writer init is best-effort; log and report failure
+            self.logger.error("Error initializing video writer: %s", e)
             return False
 
+    def get_frame_count(self) -> int:
+        """Return the number of frames in the source video (0 if not initialized)."""
+        return self.total_frames
+
     def get_original_frame(self, frame_idx: int) -> np.ndarray:
-        if self.original_video_cap is not None:
-            self.original_video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, original_frame = self.original_video_cap.read()
-            if ret:
+        if self.original_video_path is not None:
+            original_frame = read_video_frame(self.original_video_path, frame_idx)
+            if original_frame is not None:
                 base_image = cv2.cvtColor(original_frame, cv2.COLOR_BGR2RGB)
+                assert self.frame_width is not None and self.frame_height is not None
                 base_image = cv2.resize(base_image, (self.frame_width, self.frame_height))
                 return base_image
 
+        assert self.frame_height is not None and self.frame_width is not None
         return np.full((self.frame_height, self.frame_width, 3), 128, dtype=np.uint8)
 
-    def add_legend(self, vis_image: np.ndarray, frame_idx: int, legend_items):
+    def add_legend(self, vis_image: np.ndarray, frame_idx: int, legend_items: list[Any]) -> np.ndarray:
         frame_text = f"Frame: {frame_idx}"
         font = cv2.FONT_HERSHEY_SIMPLEX
         font_scale = 0.6
@@ -181,49 +188,19 @@ class OverlayVideoHelper:
 
     def write_frame(self, frame: np.ndarray, frame_idx: int) -> bool:
         if self.video_writer is not None:
-            try:
-                # Delegate only if this is our VideoWriter class
-                if isinstance(self.video_writer, VideoWriter):
-                    return self.video_writer.write_frame(frame, frame_idx)
-
-                # Fallback path: behave like legacy base helper
-                if frame.shape[:2] != (self.frame_height, self.frame_width):
-                    frame = cv2.resize(frame, (self.frame_width, self.frame_height))
-                frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                if frame_bgr.dtype != np.uint8:
-                    frame_bgr = frame_bgr.astype(np.uint8)
-                self.video_writer.write(frame_bgr)
-                return True
-            except Exception as e:
-                self.logger.error(f"Error writing frame {frame_idx}: {e}")
-                return False
-        else:
-            self.logger.warning(f"Video writer not available for frame {frame_idx}")
-            return False
+            return self.video_writer.write_frame(frame, frame_idx)
+        self.logger.warning("Video writer not available for frame %s", frame_idx)
+        return False
 
     def save_frame_image(self, frame: np.ndarray, frame_idx: int) -> bool:
         try:
             output_file = self.output_dir / f"{self.naming_suffix}_frame_{frame_idx:04d}.png"
             cv2.imwrite(str(output_file), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
             return True
-        except Exception as e:
-            self.logger.error(f"Error saving frame {frame_idx}: {e}")
+        except Exception as e:  # noqa: BLE001 - per-frame image save failure must not abort the run
+            self.logger.error("Error saving frame %s: %s", frame_idx, e)
             return False
 
-    def release(self):
+    def release(self) -> None:
         if self.video_writer:
-            try:
-                self.video_writer.release()
-            finally:
-                # Only run a fallback conversion if the writer isn't our VideoWriter
-                if self.video_output_path:
-                    if not isinstance(self.video_writer, VideoWriter):
-                        maybe_video_output_path = convert_video_ffmpeg(
-                            input_video_path=self.video_output_path,
-                            ffmpeg_args=get_h264_ffmpeg_args(include_audio=True),
-                        )
-                        if maybe_video_output_path:
-                            self.video_output_path = maybe_video_output_path
-
-        if self.original_video_cap:
-            self.original_video_cap.release()
+            self.video_writer.release()

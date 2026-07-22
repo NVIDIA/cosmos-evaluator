@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, ClassVar
 
 import openai
 from openai import AsyncOpenAI
@@ -32,7 +32,7 @@ class LLMQuestionGenerator:
     """Generate multiple choice verification questions using LLM."""
 
     # Define expected parameter types for validation
-    _PARAM_TYPES = {
+    _PARAM_TYPES: ClassVar[dict[str, type]] = {
         "system_prompt": str,
         "retry": int,
         "temperature": float,
@@ -46,7 +46,7 @@ class LLMQuestionGenerator:
     }
 
     # JSON schema for structured output (guided JSON)
-    _QUESTION_SCHEMA: ResponseFormatJSONSchema = {
+    _QUESTION_SCHEMA: ClassVar[ResponseFormatJSONSchema] = {
         "type": "json_schema",
         "json_schema": {
             "name": "verification_question",
@@ -105,7 +105,7 @@ class LLMQuestionGenerator:
         }
 
         self.logger = logger
-        self.logger.info(f"Initializing QuestionGenerator with params: {params}")
+        self.logger.info("Initializing QuestionGenerator with params: %s", params)
         validated_params = validate_and_cast_config_params(params, self._PARAM_TYPES, logger)
 
         self.system_prompt = validated_params["system_prompt"]
@@ -195,7 +195,7 @@ class LLMQuestionGenerator:
 
         return sanitized
 
-    def _parse_llm_response(self, result: str) -> Dict[str, Any]:
+    def _parse_llm_response(self, result: str) -> dict[str, Any]:
         """
         Parse the LLM response to extract a single question JSON.
 
@@ -211,22 +211,25 @@ class LLMQuestionGenerator:
         # Step 1: cut away any leading chain-of-thought like </think> blocks
         think_close_idx = result.rfind("</think>")
         base_text = result[think_close_idx + len("</think>") :].strip() if think_close_idx != -1 else result.strip()
-        self.logger.debug(f"Post-think text length={len(base_text)} (think_found={think_close_idx != -1})")
+        self.logger.debug("Post-think text length=%s (think_found=%s)", len(base_text), think_close_idx != -1)
 
-        # Step 2: prefer content inside the first fenced code block, if present
+        # Step 2: prefer content inside the first fenced code block, if present.
+        # The capture group is deliberately not bracketed by `\s*` quantifiers: pairing `\s*` with the adjacent lazy
+        # `[\s\S]*?` creates overlapping whitespace matches that backtrack polynomially (ReDoS) on a long whitespace run
+        # with no closing fence. `.strip()` below trims the result, so the surrounding `\s*` were redundant anyway.
         fence_match = re.search(
-            r"```(?:json|javascript|js|python)?\s*([\s\S]*?)\s*```",
+            r"```(?:json|javascript|js|python)?([\s\S]*?)```",
             base_text,
             flags=re.IGNORECASE,
         )
         candidate_text = fence_match.group(1).strip() if fence_match else base_text
         self.logger.debug(
-            f"Fenced block {'found' if fence_match else 'not found'}; candidate length={len(candidate_text)}"
+            "Fenced block %s; candidate length=%s", "found" if fence_match else "not found", len(candidate_text)
         )
 
         # Step 3: sanitize comments and stray fences
         sanitized = self._sanitize_model_output(candidate_text)
-        self.logger.debug(f"Sanitized candidate length={len(sanitized)}")
+        self.logger.debug("Sanitized candidate length=%s", len(sanitized))
 
         # Step 4: attempt to decode JSON
         try:
@@ -236,18 +239,18 @@ class LLMQuestionGenerator:
                 start_idx = match.start()
                 try:
                     obj, end_idx = decoder.raw_decode(sanitized, idx=start_idx)
-                    self.logger.debug(f"Decoded JSON segment start={start_idx} end={end_idx}")
+                    self.logger.debug("Decoded JSON segment start=%s end=%s", start_idx, end_idx)
                     return self._normalize_question_output(obj)
                 except json.JSONDecodeError:
                     continue
             raise json.JSONDecodeError("No decodable JSON value found", sanitized, 0)
 
         except json.JSONDecodeError as e:
-            self.logger.error(f"JSON decode failed: msg={getattr(e, 'msg', '')}, pos={getattr(e, 'pos', None)}")
+            self.logger.error("JSON decode failed: msg=%s, pos=%s", getattr(e, "msg", ""), getattr(e, "pos", None))
             error_msg = "Could not parse JSON from model output. Enable debug logs to inspect sanitized text."
             raise ValueError(error_msg) from e
 
-    def _normalize_question_output(self, obj: Any) -> Dict[str, Any]:
+    def _normalize_question_output(self, obj: Any) -> dict[str, Any]:
         """
         Normalize the LLM output to expected format for a single question.
 
@@ -275,13 +278,17 @@ class LLMQuestionGenerator:
                     return inner
 
         # If it's a list with one item, extract that item
-        if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
-            if all(field in obj[0] for field in required_fields):
-                return obj[0]
+        if (
+            isinstance(obj, list)
+            and len(obj) == 1
+            and isinstance(obj[0], dict)
+            and all(field in obj[0] for field in required_fields)
+        ):
+            return obj[0]
 
         raise ValueError(f"Output must be a dict with required fields: {required_fields}. Got: {type(obj).__name__}")
 
-    def _create_user_prompt(self, variable_name: str, selected_value: str, all_options: List[str]) -> str:
+    def _create_user_prompt(self, variable_name: str, selected_value: str, all_options: list[str]) -> str:
         """
         Create the user prompt for generating a single question.
 
@@ -302,7 +309,8 @@ class LLMQuestionGenerator:
 
             Requirements:
             1. The question must have 2-4 answer options (A, B, C, D)
-            2. Each option must be taken from this list of all possible values: {all_options}. Options not in the list are not allowed.
+            2. Each option must be taken from this list of all possible values: {all_options}.
+                Options not in the list are not allowed.
             3. The selected value '{selected_value}' MUST be one of the options
             4. The question should be simple and direct
             5. Options should include other possible values from the list above
@@ -320,8 +328,8 @@ class LLMQuestionGenerator:
             Do NOT include any explanatory text, markdown fences, or comments. Output ONLY the JSON object."""
 
     async def generate_question(
-        self, variable_name: str, selected_value: str, all_options: List[str]
-    ) -> Dict[str, Any]:
+        self, variable_name: str, selected_value: str, all_options: list[str]
+    ) -> dict[str, Any]:
         """
         Generate a verification question for a single variable.
 
@@ -336,7 +344,7 @@ class LLMQuestionGenerator:
         Raises:
             RuntimeError: If question generation fails
         """
-        self.logger.debug(f"Generating question for variable '{variable_name}' with value '{selected_value}'")
+        self.logger.debug("Generating question for variable '%s' with value '%s'", variable_name, selected_value)
         retries_remaining = self.max_retries
         user_prompt = self._create_user_prompt(variable_name, selected_value, all_options)
 
@@ -349,7 +357,7 @@ class LLMQuestionGenerator:
                         {"role": "system", "content": self.system_prompt},
                         {"role": "user", "content": user_prompt},
                     ]
-                    self.logger.info(f"LLM endpoint call starting (model={self.model}, variable='{variable_name}')")
+                    self.logger.info("LLM endpoint call starting (model=%s, variable='%s')", self.model, variable_name)
                     _llm_t0 = time.perf_counter()
                     completion = await self.client.chat.completions.create(
                         model=self.model,
@@ -363,19 +371,22 @@ class LLMQuestionGenerator:
                         stream=False,  # Structured output doesn't support streaming
                     )
                     self.logger.info(
-                        f"LLM endpoint call completed in {(time.perf_counter() - _llm_t0) * 1000:.0f}ms"
-                        f" (variable='{variable_name}')"
+                        "LLM endpoint call completed in %.0fms (variable='%s')",
+                        (time.perf_counter() - _llm_t0) * 1000,
+                        variable_name,
                     )
                     result = completion.choices[0].message.content
                     if result is None:
-                        raise Exception("No content returned from LLM")
+                        # Raise a retryable error so the surrounding except falls back to manual parsing
+                        # instead of failing the whole call immediately.
+                        raise ValueError("No content returned from LLM")
                     question = json.loads(result)
                     self.logger.debug("Successfully used structured output (guided JSON)")
                 except (openai.APIError, openai.BadRequestError, json.JSONDecodeError, ValueError) as e:
                     # Fall back to manual parsing if structured output not supported
-                    self.logger.debug(f"Structured output not available ({e}), falling back to manual parsing")
+                    self.logger.debug("Structured output not available (%s), falling back to manual parsing", e)
                     self.logger.info(
-                        f"LLM endpoint call starting (model={self.model}, variable='{variable_name}', fallback=True)"
+                        "LLM endpoint call starting (model=%s, variable='%s', fallback=True)", self.model, variable_name
                     )
                     _llm_t0 = time.perf_counter()
                     completion = await self.client.chat.completions.create(
@@ -389,8 +400,9 @@ class LLMQuestionGenerator:
                         stream=self.stream,
                     )
                     self.logger.info(
-                        f"LLM endpoint call completed in {(time.perf_counter() - _llm_t0) * 1000:.0f}ms"
-                        f" (variable='{variable_name}', fallback=True)"
+                        "LLM endpoint call completed in %.0fms (variable='%s', fallback=True)",
+                        (time.perf_counter() - _llm_t0) * 1000,
+                        variable_name,
                     )
 
                     result = ""
@@ -408,8 +420,8 @@ class LLMQuestionGenerator:
                     # Parse the result
                     question = self._parse_llm_response(result)
 
-                self.logger.info(f"Successfully generated question for '{variable_name}'")
-                self.logger.debug(f"Generated question: {question}")
+                self.logger.info("Successfully generated question for '%s'", variable_name)
+                self.logger.debug("Generated question: %s", question)
                 return question
             # Retryable errors only
             except (
@@ -420,27 +432,30 @@ class LLMQuestionGenerator:
                 openai.InternalServerError,
                 openai.UnprocessableEntityError,
             ) as e:
-                self.logger.error(f"Failed to generate question for '{variable_name}' with LLM: {e}", exc_info=True)
+                self.logger.exception("Failed to generate question for '%s' with LLM", variable_name)
 
                 if retries_remaining > 0:
                     retries_remaining -= 1
                     self.logger.info(
-                        f"Retrying failed call to LLM. Retries remaining: {retries_remaining}/{self.max_retries}"
+                        "Retrying failed call to LLM. Retries remaining: %s/%s", retries_remaining, self.max_retries
                     )
                     # Continue the while loop to retry
                 else:
                     self.logger.exception(
-                        f"Max retries reached. LLM failed to generate question after {self.max_retries + 1} total attempts",
-                        exc_info=True,
+                        "Max retries reached. LLM failed to generate question for variable_name='%s' "
+                        "after %s total attempts",
+                        variable_name,
+                        self.max_retries + 1,
                     )
                     raise RuntimeError(
-                        f"Max retries reached. LLM failed to generate question after {self.max_retries + 1} total attempts"
+                        f"Max retries reached. LLM failed to generate question for variable_name="
+                        f"'{variable_name}' after {self.max_retries + 1} total attempts"
                     ) from e
         return {}
 
     async def generate_questions(
-        self, variables: Dict[str, str], variable_options: Dict[str, List[str]]
-    ) -> List[Dict[str, Any]]:
+        self, variables: dict[str, str], variable_options: dict[str, list[str]]
+    ) -> list[dict[str, Any]]:
         """
         Generate verification questions for all given variables (one at a time).
 
@@ -454,7 +469,7 @@ class LLMQuestionGenerator:
         Raises:
             RuntimeError: If question generation fails for any variable
         """
-        self.logger.info(f"Generating questions for {len(variables)} variables")
+        self.logger.info("Generating questions for %s variables", len(variables))
         questions = []
 
         for variable_name, selected_value in variables.items():
@@ -466,5 +481,5 @@ class LLMQuestionGenerator:
         if not questions:
             raise RuntimeError("Failed to generate any questions")
 
-        self.logger.info(f"Successfully generated {len(questions)} questions")
+        self.logger.info("Successfully generated %s questions", len(questions))
         return questions

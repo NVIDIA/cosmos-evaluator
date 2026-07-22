@@ -16,12 +16,16 @@
 """Unit tests for onnx module."""
 
 import builtins
+import importlib
+import shutil
 import tempfile
+from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
 
 import onnxruntime as ort
 
+import checks.utils.onnx
 from checks.utils.onnx import clear_gpu_memory, configure_onnx_logging, get_inference_session
 
 
@@ -30,7 +34,9 @@ class TestConfigureOnnxLogging(unittest.TestCase):
 
     @patch("onnxruntime.set_default_logger_severity")
     @patch("warnings.filterwarnings")
-    def test_configure_onnx_logging_not_verbose(self, mock_filterwarnings, mock_set_severity):
+    def test_configure_onnx_logging_not_verbose(
+        self, mock_filterwarnings: MagicMock, mock_set_severity: MagicMock
+    ) -> None:
         """Test ONNX logging configuration in non-verbose mode."""
         configure_onnx_logging(verbose=False)
 
@@ -42,7 +48,7 @@ class TestConfigureOnnxLogging(unittest.TestCase):
 
     @patch("onnxruntime.set_default_logger_severity")
     @patch("warnings.filterwarnings")
-    def test_configure_onnx_logging_verbose(self, mock_filterwarnings, mock_set_severity):
+    def test_configure_onnx_logging_verbose(self, mock_filterwarnings: MagicMock, mock_set_severity: MagicMock) -> None:
         """Test ONNX logging configuration in verbose mode."""
         configure_onnx_logging(verbose=True)
 
@@ -54,7 +60,7 @@ class TestConfigureOnnxLogging(unittest.TestCase):
 
     @patch("onnxruntime.set_default_logger_severity")
     @patch("warnings.filterwarnings")
-    def test_configure_onnx_logging_default(self, mock_filterwarnings, mock_set_severity):
+    def test_configure_onnx_logging_default(self, mock_filterwarnings: MagicMock, mock_set_severity: MagicMock) -> None:
         """Test ONNX logging configuration with default parameters."""
         configure_onnx_logging()  # Default is verbose=False
 
@@ -67,11 +73,11 @@ class TestClearGpuMemory(unittest.TestCase):
     """Test cases for clear_gpu_memory function."""
 
     @patch("gc.collect")
-    def test_clear_gpu_memory_without_torch(self, mock_gc_collect):
+    def test_clear_gpu_memory_without_torch(self, mock_gc_collect: MagicMock) -> None:
         """Test clear_gpu_memory when torch is not available."""
         original_import = builtins.__import__
 
-        def mock_import(name, *args, **kwargs):
+        def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
             if name == "torch":
                 raise ImportError("No module named 'torch'")
             return original_import(name, *args, **kwargs)
@@ -82,56 +88,46 @@ class TestClearGpuMemory(unittest.TestCase):
             mock_gc_collect.assert_called_once()
 
     @patch("gc.collect")
-    def test_clear_gpu_memory_with_torch_cuda_available(self, mock_gc_collect):
+    def test_clear_gpu_memory_with_torch_cuda_available(self, mock_gc_collect: MagicMock) -> None:
         """Test clear_gpu_memory when torch CUDA is available."""
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = True
 
-        with patch.dict("sys.modules", {"torch": mock_torch}):
-            with patch("checks.utils.onnx.logger"):
-                # Re-import to get the patched version
-                import importlib
+        with patch.dict("sys.modules", {"torch": mock_torch}), patch("checks.utils.onnx.logger"):
+            # Re-import to get the patched version
+            importlib.reload(checks.utils.onnx)
 
-                import checks.utils.onnx
+            checks.utils.onnx.clear_gpu_memory()
 
-                importlib.reload(checks.utils.onnx)
+            # Verify gc.collect was called
+            mock_gc_collect.assert_called()
 
-                checks.utils.onnx.clear_gpu_memory()
-
-                # Verify gc.collect was called
-                mock_gc_collect.assert_called()
-
-                # Verify cuda.empty_cache and cuda.synchronize were called
-                mock_torch.cuda.empty_cache.assert_called_once()
-                mock_torch.cuda.synchronize.assert_called_once()
+            # Verify cuda.empty_cache and cuda.synchronize were called
+            mock_torch.cuda.empty_cache.assert_called_once()
+            mock_torch.cuda.synchronize.assert_called_once()
 
     @patch("gc.collect")
-    def test_clear_gpu_memory_with_torch_cuda_not_available(self, mock_gc_collect):
+    def test_clear_gpu_memory_with_torch_cuda_not_available(self, mock_gc_collect: MagicMock) -> None:
         """Test clear_gpu_memory when torch CUDA is not available."""
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = False
 
-        with patch.dict("sys.modules", {"torch": mock_torch}):
-            with patch("checks.utils.onnx.logger"):
-                import importlib
+        with patch.dict("sys.modules", {"torch": mock_torch}), patch("checks.utils.onnx.logger"):
+            importlib.reload(checks.utils.onnx)
 
-                import checks.utils.onnx
+            checks.utils.onnx.clear_gpu_memory()
 
-                importlib.reload(checks.utils.onnx)
+            mock_gc_collect.assert_called()
 
-                checks.utils.onnx.clear_gpu_memory()
-
-                mock_gc_collect.assert_called()
-
-                # Verify cuda.empty_cache and cuda.synchronize were NOT called
-                mock_torch.cuda.empty_cache.assert_not_called()
-                mock_torch.cuda.synchronize.assert_not_called()
+            # Verify cuda.empty_cache and cuda.synchronize were NOT called
+            mock_torch.cuda.empty_cache.assert_not_called()
+            mock_torch.cuda.synchronize.assert_not_called()
 
 
 class TestGetInferenceSession(unittest.TestCase):
     """Test cases for get_inference_session function."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         self.temp_dir = tempfile.mkdtemp()
         self.model_path = f"{self.temp_dir}/test_model.onnx"
@@ -140,14 +136,12 @@ class TestGetInferenceSession(unittest.TestCase):
         with open(self.model_path, "wb") as f:
             f.write(b"dummy onnx model content")
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up test fixtures."""
-        import shutil
-
         shutil.rmtree(self.temp_dir)
 
     @patch("onnxruntime.InferenceSession")
-    def test_get_inference_session_success(self, mock_inference_session):
+    def test_get_inference_session_success(self, mock_inference_session: MagicMock) -> None:
         """Test successful inference session creation."""
         # Mock the inference session
         mock_session = MagicMock()
@@ -197,7 +191,7 @@ class TestGetInferenceSession(unittest.TestCase):
         self.assertFalse(sess_options.enable_profiling)
 
     @patch("onnxruntime.InferenceSession")
-    def test_get_inference_session_verbose(self, mock_inference_session):
+    def test_get_inference_session_verbose(self, mock_inference_session: MagicMock) -> None:
         """Test inference session creation in verbose mode."""
         # Mock the inference session and its methods
         mock_session = MagicMock()
@@ -228,7 +222,7 @@ class TestGetInferenceSession(unittest.TestCase):
         self.assertEqual(sess_options.log_severity_level, 0)  # Verbose
 
     @patch("onnxruntime.InferenceSession")
-    def test_get_inference_session_fallback_to_cpu(self, mock_inference_session):
+    def test_get_inference_session_fallback_to_cpu(self, mock_inference_session: MagicMock) -> None:
         """Test fallback to CPU when CUDA session creation fails."""
         # First call raises exception, second call succeeds
         mock_session = MagicMock()
@@ -251,7 +245,9 @@ class TestGetInferenceSession(unittest.TestCase):
 
     @patch("onnxruntime.InferenceSession")
     @patch("onnxruntime.SessionOptions")
-    def test_session_options_configuration(self, mock_session_options, mock_inference_session):
+    def test_session_options_configuration(
+        self, mock_session_options: MagicMock, mock_inference_session: MagicMock
+    ) -> None:
         """Test that session options are configured correctly."""
         mock_session = MagicMock()
         mock_session.get_providers.return_value = ["CPUExecutionProvider"]
@@ -270,7 +266,7 @@ class TestGetInferenceSession(unittest.TestCase):
         self.assertEqual(mock_options.graph_optimization_level, ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
 
     @patch("onnxruntime.InferenceSession")
-    def test_provider_configuration(self, mock_inference_session):
+    def test_provider_configuration(self, mock_inference_session: MagicMock) -> None:
         """Test that providers are configured correctly."""
         mock_session = MagicMock()
         mock_session.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
@@ -291,7 +287,7 @@ class TestGetInferenceSession(unittest.TestCase):
         self.assertEqual(providers[1], "CPUExecutionProvider")
 
     @patch("onnxruntime.InferenceSession")
-    def test_model_info_logging_verbose(self, mock_inference_session):
+    def test_model_info_logging_verbose(self, mock_inference_session: MagicMock) -> None:
         """Test that model info is logged in verbose mode."""
         mock_session = MagicMock()
         mock_session.get_providers.return_value = ["CUDAExecutionProvider"]
@@ -325,12 +321,14 @@ class TestGetInferenceSession(unittest.TestCase):
 
         self.assertEqual(result, mock_session)
 
-    def test_nonexistent_model_path(self):
+    def test_nonexistent_model_path(self) -> None:
         """Test with non-existent model path."""
         nonexistent_path = "/path/to/nonexistent/model.onnx"
 
-        # This should raise an exception when trying to create the session
-        with self.assertRaises(Exception):
+        # Negative smoke test: a bad path must raise rather than silently succeed. The concrete type is
+        # onnxruntime.capi.onnxruntime_pybind11_state.NoSuchFile, which lives in a private pybind module not
+        # worth coupling the test to, so we assert on the broad base here.
+        with self.assertRaises(Exception):  # noqa: B017
             get_inference_session(nonexistent_path)
 
 

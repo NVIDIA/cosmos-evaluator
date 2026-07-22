@@ -18,20 +18,17 @@ load("@rules_python//python:py_library.bzl", "py_library")
 py_library(
     name = "request_handler",
     srcs = ["request_handler.py"],
-    tags = ["no-mypy"],
-    visibility = ["//services/framework/request_handlers:__subpackages__"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
     name = "response_formatter",
     srcs = ["response_formatter.py"],
-    tags = ["no-mypy"],
-    visibility = ["//services/framework/response_formatters:__subpackages__"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
     name = "storage_provider",
     srcs = ["storage_provider.py"],
-    tags = ["no-mypy"],
-    visibility = ["//services:__subpackages__"],
+    visibility = ["//visibility:public"],
 )

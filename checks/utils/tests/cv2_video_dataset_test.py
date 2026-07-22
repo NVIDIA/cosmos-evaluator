@@ -13,24 +13,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
+
 """Unit tests for cv2_video_dataset module."""
 
+from collections.abc import Callable, Generator
 import os
+from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-import cv2
 import numpy as np
 import torch
 
 from checks.utils.cv2_video_dataset import VideoDataset
+from checks.utils.video import VideoWriter
+
+
+def _empty_frame_gen() -> Generator[np.ndarray]:
+    """A frame generator that yields nothing (simulates an unreadable/empty video)."""
+    yield from ()
 
 
 class TestVideoDataset(unittest.TestCase):
     """Test cases for VideoDataset class."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         self.temp_dir = tempfile.mkdtemp()
         self.test_video_path = os.path.join(self.temp_dir, "test_video.mp4")
@@ -40,35 +50,35 @@ class TestVideoDataset(unittest.TestCase):
         # Create a simple test video
         self.create_test_video()
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         """Clean up test fixtures."""
-        import shutil
-
         shutil.rmtree(self.temp_dir)
 
-    def create_test_video(self):
-        """Create a simple test video for testing."""
+    def create_test_video(self) -> None:
+        """Create a simple test video for testing using the shared ffmpeg-backed VideoWriter."""
         # Video properties
         width, height = 640, 480
         fps = 30
         num_frames = 10
 
-        # Create video writer
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        out = cv2.VideoWriter(self.test_video_path, fourcc, fps, (width, height))
+        # H.264 mp4 written via the vendored LGPL ffmpeg binary (cv2 here is built without the ffmpeg backend).
+        writer = VideoWriter(Path(self.test_video_path), fps=fps, frame_width=width, frame_height=height)
+        self.assertTrue(writer.open(), f"VideoWriter failed to open {self.test_video_path}")
+        try:
+            for i in range(num_frames):
+                # Create a frame with different colors per frame (RGB; VideoWriter handles conversion).
+                frame = np.zeros((height, width, 3), dtype=np.uint8)
+                frame[:, :, 0] = 255 - i * 25  # Red channel varies inversely
+                frame[:, :, 1] = 128  # Green channel constant
+                frame[:, :, 2] = i * 25  # Blue channel varies by frame
+                self.assertTrue(
+                    writer.write_frame(frame, i),
+                    f"VideoWriter failed to write frame {i} to {self.test_video_path}",
+                )
+        finally:
+            writer.release()
 
-        # Write frames
-        for i in range(num_frames):
-            # Create a simple frame with different colors for each frame
-            frame = np.zeros((height, width, 3), dtype=np.uint8)
-            frame[:, :, 0] = i * 25  # Blue channel varies by frame
-            frame[:, :, 1] = 128  # Green channel constant
-            frame[:, :, 2] = 255 - i * 25  # Red channel varies inversely
-            out.write(frame)
-
-        out.release()
-
-    def test_init_valid_video(self):
+    def test_init_valid_video(self) -> None:
         """Test VideoDataset initialization with valid video."""
         dataset = VideoDataset(self.test_video_path)
 
@@ -83,12 +93,12 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    def test_init_file_not_found(self):
+    def test_init_file_not_found(self) -> None:
         """Test VideoDataset initialization with non-existent file."""
         with self.assertRaises(FileNotFoundError):
             VideoDataset(self.nonexistent_path)
 
-    def test_init_invalid_extension(self):
+    def test_init_invalid_extension(self) -> None:
         """Test VideoDataset initialization with invalid file extension."""
         # Create a file with .avi extension
         with open(self.invalid_video_path, "w") as f:
@@ -97,19 +107,19 @@ class TestVideoDataset(unittest.TestCase):
         with self.assertRaises(ValueError):
             VideoDataset(self.invalid_video_path)
 
-    def test_init_with_transforms(self):
+    def test_init_with_transforms(self) -> None:
         """Test VideoDataset initialization with transform functions."""
 
-        def dummy_transform(x):
+        def dummy_transform(x: torch.Tensor) -> torch.Tensor:
             return x * 2
 
-        transforms = [dummy_transform]
+        transforms: list[Callable[[torch.Tensor], torch.Tensor]] = [dummy_transform]
         dataset = VideoDataset(self.test_video_path, transforms_fn=transforms)
 
         self.assertEqual(dataset._transforms_fn, transforms)
         dataset.release()
 
-    def test_init_with_skip(self):
+    def test_init_with_skip(self) -> None:
         """Test VideoDataset initialization with skip parameter."""
         skip = 2
         dataset = VideoDataset(self.test_video_path, skip=skip)
@@ -117,7 +127,7 @@ class TestVideoDataset(unittest.TestCase):
         self.assertEqual(dataset._skip, skip)
         dataset.release()
 
-    def test_init_invalid_skip(self):
+    def test_init_invalid_skip(self) -> None:
         """Test VideoDataset initialization with invalid skip parameter."""
         with self.assertRaises(ValueError):
             VideoDataset(self.test_video_path, skip=0)
@@ -125,7 +135,7 @@ class TestVideoDataset(unittest.TestCase):
         with self.assertRaises(ValueError):
             VideoDataset(self.test_video_path, skip=-1)
 
-    def test_init_with_start_frame(self):
+    def test_init_with_start_frame(self) -> None:
         """Test VideoDataset initialization with start_frame parameter."""
         start_frame = 5
         dataset = VideoDataset(self.test_video_path, start_frame=start_frame)
@@ -133,14 +143,14 @@ class TestVideoDataset(unittest.TestCase):
         self.assertEqual(dataset.start_frame, start_frame)
         dataset.release()
 
-    def test_len(self):
+    def test_len(self) -> None:
         """Test __len__ method."""
         dataset = VideoDataset(self.test_video_path)
         expected_length = 10  # number of frames
         self.assertEqual(len(dataset), expected_length)
         dataset.release()
 
-    def test_len_with_skip(self):
+    def test_len_with_skip(self) -> None:
         """Test __len__ method with skip parameter."""
         skip = 2
         dataset = VideoDataset(self.test_video_path, skip=skip)
@@ -148,7 +158,7 @@ class TestVideoDataset(unittest.TestCase):
         self.assertEqual(len(dataset), expected_length)
         dataset.release()
 
-    def test_len_with_start_frame(self):
+    def test_len_with_start_frame(self) -> None:
         """Test __len__ method with start_frame parameter."""
         start_frame = 3
         dataset = VideoDataset(self.test_video_path, start_frame=start_frame)
@@ -156,7 +166,7 @@ class TestVideoDataset(unittest.TestCase):
         self.assertEqual(len(dataset), expected_length)
         dataset.release()
 
-    def test_len_with_skip_and_start_frame(self):
+    def test_len_with_skip_and_start_frame(self) -> None:
         """Test __len__ method with both skip and start_frame parameters."""
         skip = 2
         start_frame = 2
@@ -165,7 +175,7 @@ class TestVideoDataset(unittest.TestCase):
         self.assertEqual(len(dataset), expected_length)
         dataset.release()
 
-    def test_iter_basic(self):
+    def test_iter_basic(self) -> None:
         """Test basic iteration over dataset."""
         dataset = VideoDataset(self.test_video_path)
 
@@ -184,7 +194,7 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    def test_iter_with_skip(self):
+    def test_iter_with_skip(self) -> None:
         """Test iteration with skip parameter."""
         skip = 3
         dataset = VideoDataset(self.test_video_path, skip=skip)
@@ -198,16 +208,16 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    def test_iter_with_transforms(self):
+    def test_iter_with_transforms(self) -> None:
         """Test iteration with transform functions."""
 
-        def multiply_transform(x):
+        def multiply_transform(x: torch.Tensor) -> torch.Tensor:
             return x * 2
 
-        def add_transform(x):
+        def add_transform(x: torch.Tensor) -> torch.Tensor:
             return x + 10
 
-        transforms = [multiply_transform, add_transform]
+        transforms: list[Callable[[torch.Tensor], torch.Tensor]] = [multiply_transform, add_transform]
         dataset = VideoDataset(self.test_video_path, transforms_fn=transforms)
 
         frames = list(dataset)
@@ -218,7 +228,7 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    def test_iter_with_start_frame(self):
+    def test_iter_with_start_frame(self) -> None:
         """Test iteration with start_frame parameter."""
         start_frame = 5
         dataset = VideoDataset(self.test_video_path, start_frame=start_frame)
@@ -231,27 +241,16 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    @patch("cv2.VideoCapture")
-    def test_iter_video_read_failure(self, mock_video_capture):
-        """Test iteration when video read fails."""
-        # Mock video capture to simulate read failure
-        mock_video = MagicMock()
-        mock_video.get.side_effect = lambda prop: {
-            cv2.CAP_PROP_FRAME_COUNT: 5,
-            cv2.CAP_PROP_FRAME_WIDTH: 640,
-            cv2.CAP_PROP_FRAME_HEIGHT: 480,
-            cv2.CAP_PROP_FPS: 30,
-        }[prop]
-        mock_video.read.return_value = (False, None)  # Simulate read failure
-        mock_video_capture.return_value = mock_video
-
+    @patch("checks.utils.cv2_video_dataset.iter_video_frames", side_effect=lambda *a, **k: _empty_frame_gen())
+    def test_iter_video_read_failure(self, _mock_iter: MagicMock) -> None:
+        """Test iteration when the decode yields no frames."""
         dataset = VideoDataset(self.test_video_path)
         frames = list(dataset)
 
-        # Should return empty list when read fails
+        # Should return empty list when the decoder yields nothing
         self.assertEqual(len(frames), 0)
 
-    def test_release(self):
+    def test_release(self) -> None:
         """Test release method."""
         dataset = VideoDataset(self.test_video_path)
 
@@ -261,7 +260,7 @@ class TestVideoDataset(unittest.TestCase):
         # Calling release multiple times should be safe
         dataset.release()
 
-    def test_color_conversion(self):
+    def test_color_conversion(self) -> None:
         """Test that BGR to RGB conversion is working."""
         dataset = VideoDataset(self.test_video_path)
 
@@ -281,7 +280,7 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    def test_data_type_conversion(self):
+    def test_data_type_conversion(self) -> None:
         """Test that data type conversion to float32 is working."""
         dataset = VideoDataset(self.test_video_path)
 
@@ -297,7 +296,7 @@ class TestVideoDataset(unittest.TestCase):
 
         dataset.release()
 
-    def test_channel_order(self):
+    def test_channel_order(self) -> None:
         """Test that channels are correctly transposed from H,W,C to C,H,W."""
         dataset = VideoDataset(self.test_video_path)
 

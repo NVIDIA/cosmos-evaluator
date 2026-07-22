@@ -21,8 +21,7 @@ This module handles the detection of hallucinations in the augmented video.
 
 import logging
 import os
-import sys
-from typing import Any, Dict, Optional
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -31,10 +30,13 @@ from checks.utils.config_manager import ConfigManager
 from checks.utils.frame_processing import compute_dynamic_mask, ensure_same_size, to_gray
 from checks.utils.multistorage import download_if_remote
 from checks.utils.types import DynParams
+from checks.utils.video import VideoDecodeError, iter_video_frames
 
-# OpenCV's loader can recurse under PEX layouts unless it replaces sys.path[0].
-sys.OpenCV_REPLACE_SYS_PATH_0 = True  # type: ignore[attr-defined]
-import cv2  # noqa: E402
+logger = logging.getLogger(__name__)
+
+
+class HallucinationProcessingError(Exception):
+    """Raised when the hallucination processor cannot read or decode the input videos."""
 
 
 class HallucinationResult(BaseModel):
@@ -52,7 +54,7 @@ class HallucinationProcessor:
     Processor for the hallucination checker.
     """
 
-    def __init__(self, params: Dict[str, Any] | None, config_dir: Optional[str] = None, verbose: str = "INFO"):
+    def __init__(self, params: dict[str, Any] | None, config_dir: str | None = None, verbose: str = "INFO") -> None:
         """
         Initialize the processor.
         """
@@ -75,13 +77,13 @@ class HallucinationProcessor:
         self._setup_logging(verbose)
 
         self.logger.info("Hallucination processor initialized with the following parameters:")
-        self.logger.info(f"- grad_thresh: {self.grad_thresh}")
-        self.logger.info(f"- blur_ksize: {self.blur_ksize}")
-        self.logger.info(f"- morph_k: {self.morph_k}")
-        self.logger.info(f"- dist_tol_px: {self.dist_tol_px}")
-        self.logger.info(f"- moving_window_size: {self.moving_window_size}")
-        self.logger.info(f"- max_frames: {self.max_frames}")
-        self.logger.info(f"- threshold: {self.threshold}")
+        self.logger.info("- grad_thresh: %s", self.grad_thresh)
+        self.logger.info("- blur_ksize: %s", self.blur_ksize)
+        self.logger.info("- morph_k: %s", self.morph_k)
+        self.logger.info("- dist_tol_px: %s", self.dist_tol_px)
+        self.logger.info("- moving_window_size: %s", self.moving_window_size)
+        self.logger.info("- max_frames: %s", self.max_frames)
+        self.logger.info("- threshold: %s", self.threshold)
 
     def _setup_logging(self, verbose: str) -> None:
         """Setup logging."""
@@ -104,7 +106,7 @@ class HallucinationProcessor:
         console_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         console_handler.setFormatter(console_formatter)
         self.logger.addHandler(console_handler)
-        self.logger.info("Logging level set to: {}".format(verbose))
+        self.logger.info("Logging level set to: %s", verbose)
 
     def process(self, clip_id: str, original_video_path: str, augmented_video_path: str) -> HallucinationResult:
         """
@@ -124,8 +126,8 @@ class HallucinationProcessor:
             - total_augmented_dynamic_pixels: Total dynamic pixels in augmented video
         """
         self.logger.info("Starting hallucination check...")
-        self.logger.debug(f"Original video: {original_video_path}")
-        self.logger.debug(f"Augmented video: {augmented_video_path}")
+        self.logger.debug("Original video: %s", original_video_path)
+        self.logger.debug("Augmented video: %s", augmented_video_path)
 
         params = DynParams(
             grad_thresh=self.grad_thresh,
@@ -147,78 +149,78 @@ class HallucinationProcessor:
             if aug_path != augmented_video_path:
                 temp_files.append(aug_path)
 
-            # Open videos
-            cap_o = cv2.VideoCapture(orig_path)
-            cap_a = cv2.VideoCapture(aug_path)
+            # Decode videos via the vendored LGPL ffmpeg binary (cv2.VideoCapture replacement, so cv2 ships no bundled
+            # ffmpeg). The generators advance in lockstep and stop at the shorter stream; closing them kills ffmpeg.
+            orig_frames = iter_video_frames(orig_path)
+            aug_frames = iter_video_frames(aug_path)
 
-            if not cap_o.isOpened():
-                error_msg = f"Failed to open original video downloaded from {original_video_path}"
-                self.logger.error(error_msg)
-                raise Exception(error_msg)
-            if not cap_a.isOpened():
-                error_msg = f"Failed to open augmented video downloaded from {augmented_video_path}"
-                self.logger.error(error_msg)
-                raise Exception(error_msg)
+            try:
+                # Read first frames (a failure to probe/launch ffmpeg surfaces here as VideoDecodeError).
+                try:
+                    fo = next(orig_frames, None)
+                except VideoDecodeError as e:
+                    error_msg = f"Failed to open original video downloaded from {original_video_path}"
+                    self.logger.error(error_msg)
+                    raise HallucinationProcessingError(error_msg) from e
+                try:
+                    fa = next(aug_frames, None)
+                except VideoDecodeError as e:
+                    error_msg = f"Failed to open augmented video downloaded from {augmented_video_path}"
+                    self.logger.error(error_msg)
+                    raise HallucinationProcessingError(error_msg) from e
 
-            # Read first frames
-            ok_o, fo = cap_o.read()
-            ok_a, fa = cap_a.read()
+                if fo is None:
+                    error_msg = f"Failed to read first frames from original video downloaded from {original_video_path}"
+                    self.logger.error(error_msg)
+                    raise HallucinationProcessingError(error_msg)
+                if fa is None:
+                    error_msg = (
+                        f"Failed to read first frames from augmented video downloaded from {augmented_video_path}"
+                    )
+                    self.logger.error(error_msg)
+                    raise HallucinationProcessingError(error_msg)
 
-            if not ok_o or fo is None:
-                error_msg = f"Failed to read first frames from original video downloaded from {original_video_path}"
-                self.logger.error(error_msg)
-                cap_o.release()
-                cap_a.release()
-                raise Exception(error_msg)
-
-            if not ok_a or fa is None:
-                error_msg = f"Failed to read first frames from augmented video downloaded from {augmented_video_path}"
-                self.logger.error(error_msg)
-                cap_o.release()
-                cap_a.release()
-                raise Exception(error_msg)
-
-            # Get dimensions and ensure augmented matches original
-            h, w = fo.shape[:2]
-            fa = ensure_same_size(fa, (h, w))
-            prev_o = to_gray(fo)
-            prev_a = to_gray(fa)
-
-            # Process frames
-            total_h = 0
-            total_aug = 0
-            frame_count = 1
-
-            while True:
-                ok_o, fo = cap_o.read()
-                ok_a, fa = cap_a.read()
-
-                if not ok_o or not ok_a:
-                    break
-
+                # Get dimensions and ensure augmented matches original
+                h, w = fo.shape[:2]
                 fa = ensure_same_size(fa, (h, w))
-                go = to_gray(fo)
-                ga = to_gray(fa)
+                prev_o = to_gray(fo)
+                prev_a = to_gray(fa)
 
-                # Compute dynamic masks
-                mo, prev_o = compute_dynamic_mask(prev_o, go, params)
-                ma, prev_a = compute_dynamic_mask(prev_a, ga, params)
+                # Process frames
+                total_h = 0
+                total_aug = 0
+                frame_count = 1
 
-                # Count hallucinated pixels
-                nh, nau = hallucination_counts(mo, ma, self.dist_tol_px)
-                total_h += nh
-                total_aug += nau
+                while True:
+                    fo = next(orig_frames, None)
+                    fa = next(aug_frames, None)
 
-                frame_count += 1
+                    if fo is None or fa is None:
+                        break
 
-                # Check frame limit
-                if self.max_frames is not None and frame_count >= self.max_frames:
-                    self.logger.debug(f"Reached max_frames limit: {self.max_frames}")
-                    break
+                    fa = ensure_same_size(fa, (h, w))
+                    go = to_gray(fo)
+                    ga = to_gray(fa)
 
-            # Release videos
-            cap_o.release()
-            cap_a.release()
+                    # Compute dynamic masks
+                    mo, prev_o = compute_dynamic_mask(prev_o, go, params)
+                    ma, prev_a = compute_dynamic_mask(prev_a, ga, params)
+
+                    # Count hallucinated pixels
+                    nh, nau = hallucination_counts(mo, ma, self.dist_tol_px)
+                    total_h += nh
+                    total_aug += nau
+
+                    frame_count += 1
+
+                    # Check frame limit
+                    if self.max_frames is not None and frame_count >= self.max_frames:
+                        self.logger.debug("Reached max_frames limit: %s", self.max_frames)
+                        break
+            finally:
+                # Close generators so ffmpeg is terminated/reaped even when we stop early or raise.
+                orig_frames.close()
+                aug_frames.close()
 
             # Calculate score
             if total_aug == 0:
@@ -226,9 +228,9 @@ class HallucinationProcessor:
             else:
                 score = max(0.0, 1.0 - (float(total_h) / float(total_aug)))
 
-            self.logger.info(f"Hallucination check complete: score={score:.4f}")
-            self.logger.debug(f"Frames processed: {frame_count}")
-            self.logger.debug(f"Hallucinated pixels: {total_h} / {total_aug}")
+            self.logger.info("Hallucination check complete: score=%.4f", score)
+            self.logger.debug("Frames processed: %s", frame_count)
+            self.logger.debug("Hallucinated pixels: %s / %s", total_h, total_aug)
 
             return HallucinationResult(
                 clip_id=clip_id,
@@ -240,9 +242,9 @@ class HallucinationProcessor:
                 total_augmented_dynamic_pixels=total_aug,
             )
 
-        except Exception as e:
-            self.logger.error(f"Error during hallucination check: {e}", exc_info=True)
-            raise e
+        except Exception:
+            self.logger.exception("Error during hallucination check")
+            raise
 
         finally:
             # Cleanup temp files
@@ -250,12 +252,12 @@ class HallucinationProcessor:
                 try:
                     if os.path.exists(temp_file):
                         os.remove(temp_file)
-                        self.logger.debug(f"Cleaned up temp file: {temp_file}")
-                except Exception as e:
-                    self.logger.warning(f"Failed to cleanup temp file {temp_file}: {e}")
+                        self.logger.debug("Cleaned up temp file: %s", temp_file)
+                except OSError as e:
+                    self.logger.warning("Failed to cleanup temp file %s: %s", temp_file, e)
 
     @staticmethod
-    def get_default_config(config_dir: Optional[str] = None) -> Dict[str, Any]:
+    def get_default_config(config_dir: str | None = None) -> dict[str, Any]:
         """
         Get the default configuration for hallucination processing.
 
@@ -264,12 +266,12 @@ class HallucinationProcessor:
                        checks/config relative to the current working directory.
 
         Returns:
-            Default configuration for hallucination processing loaded from config.yaml
+            Default configuration for hallucination processing loaded from cosmos_evaluator.yaml
         """
         try:
             config_manager = ConfigManager(config_dir)
-            config = config_manager.load_config("config")
+            config = config_manager.load_config("cosmos_evaluator")
             return {"metropolis.hallucination": config["metropolis.hallucination"]}
-        except Exception as e:
-            logging.error("Error loading default configuration: {}".format(e))
-            raise e
+        except Exception:
+            logger.exception("Error loading default configuration")
+            raise

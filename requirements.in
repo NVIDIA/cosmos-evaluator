@@ -1,8 +1,8 @@
 # This file is used to manage Python dependencies via pip.
 #
 # The current design choice is to only pin when necessary. Otherwise, allow updating to the latest version.
-# The tradeoff here is we risk breaking changes if/when a dependency version updates, but the benefit is we
-# stay at the forefront of new features and bug fixes.
+# The tradeoff here is we risk breaking changes if/when a dependency version updates, but the benefit is we stay at the
+# forefront of new features and bug fixes.
 #
 # Add new direct (not transitive!) dependencies below (pin versions as needed).
 # Run the command `dazel run //:requirements.update` to update the requirements.txt file.
@@ -10,28 +10,33 @@
 aioboto3
 aiofiles
 aiohttp
+asyncpg
+attrs>=25.3.0
 boto3
 botocore
 certifi
-decord>=0.6.0
+cloudpickle
 einops
 fastapi
-httpx
+fvcore
+httpx[http2]
+huggingface_hub
 hydra-core
 lcov_cobertura
 matplotlib
 minio
 moderngl
 mpire
-multi-storage-client
 multi-storage-client[boto3]
 mypy
 numba>=0.57.0
 numpy
 omegaconf>=2.3.0
-onnxruntime-gpu
+# Starting with onnxruntime-gpu 1.27.0 the default PyPI wheel links against the CUDA 13 runtime (libcudart.so.13), but
+# the service images ship the CUDA 12.8 runtime (see torch==...+cu128 below). 1.26.x is the last release whose default
+# PyPI wheel targets CUDA 12.x. Lift this cap only when the image base moves to CUDA 13.
+onnxruntime-gpu<1.27.0
 openai>=1.40.0
-opencv-python-headless
 pydantic
 pydantic-settings
 pymap3d
@@ -46,9 +51,13 @@ scipy
 shapely
 termcolor
 testcontainers
-torch==2.9.0
+timm>=1.0.15
+torch==2.9.0+cu128
+torchcodec==0.9+cu128
+torchinfo>=1.8.0
 torchvision
 tqdm
+transformers
 trimesh
 uvicorn
 webdataset

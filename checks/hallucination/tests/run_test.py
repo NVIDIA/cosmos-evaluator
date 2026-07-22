@@ -78,14 +78,13 @@ class TestLoadConfig(unittest.TestCase):
 
     def test_load_config_default_location(self) -> None:
         """Test loading config from default location."""
-        config = load_config("config")
+        config = load_config("cosmos_evaluator")
         self.assertIsNotNone(config)
 
     def test_load_config_nonexistent_file(self) -> None:
         """Test loading nonexistent config file."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with self.assertRaises(FileNotFoundError):
-                load_config("nonexistent", tmpdir)
+        with tempfile.TemporaryDirectory() as tmpdir, self.assertRaises(FileNotFoundError):
+            load_config("nonexistent", tmpdir)
 
     def test_load_config_invalid_yaml(self) -> None:
         """Test loading invalid YAML file."""
@@ -197,7 +196,7 @@ class TestParseArgs(unittest.TestCase):
             ],
         ):
             args = parse_args()
-            self.assertEqual(args.config, "config")
+            self.assertEqual(args.config, "cosmos_evaluator")
             self.assertIsNone(args.config_dir)
             self.assertEqual(args.verbose, "INFO")
             self.assertEqual(args.output_dir, "outputs")
@@ -261,8 +260,9 @@ class TestMain(unittest.TestCase):
 
     def test_main_missing_env_file(self) -> None:
         """Test main with missing .env file (should warn but continue)."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
@@ -279,14 +279,16 @@ class TestMain(unittest.TestCase):
                     "--env-file",
                     "/nonexistent/.env",
                 ],
-            ):
-                # Should not raise exception
-                main()
+            ),
+        ):
+            # Should not raise exception
+            main()
 
     def test_main_missing_config_file(self) -> None:
         """Test main with missing config file (should warn but continue with empty config)."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
@@ -301,9 +303,10 @@ class TestMain(unittest.TestCase):
                     "--config",
                     "nonexistent",
                 ],
-            ):
-                # Should not raise exception, uses empty config
-                main()
+            ),
+        ):
+            # Should not raise exception, uses empty config
+            main()
 
     def test_main_invalid_yaml_config(self) -> None:
         """Test main with invalid YAML config file."""
@@ -335,8 +338,9 @@ class TestMain(unittest.TestCase):
 
     def test_main_validation_failure(self) -> None:
         """Test main with invalid arguments."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
@@ -351,10 +355,11 @@ class TestMain(unittest.TestCase):
                     "--config",
                     "config",
                 ],
-            ):
-                with self.assertRaises(SystemExit) as cm:
-                    main()
-                self.assertEqual(cm.exception.code, 1)
+            ),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 1)
 
     @patch("checks.hallucination.run.HallucinationProcessor")
     def test_main_processor_exception(self, mock_processor_class: MagicMock) -> None:
@@ -363,8 +368,9 @@ class TestMain(unittest.TestCase):
         mock_processor.process.side_effect = Exception("Processing error")
         mock_processor_class.return_value = mock_processor
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch(
                 "sys.argv",
                 [
                     "run.py",
@@ -379,10 +385,11 @@ class TestMain(unittest.TestCase):
                     "--config",
                     "config",
                 ],
-            ):
-                with self.assertRaises(SystemExit) as cm:
-                    main()
-                self.assertEqual(cm.exception.code, 1)
+            ),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertEqual(cm.exception.code, 1)
 
     def test_main_with_verbose_debug(self) -> None:
         """Test main with DEBUG verbose level."""
@@ -413,25 +420,24 @@ class TestMain(unittest.TestCase):
 
     def test_main_config_none_handling(self) -> None:
         """Test main when config loading returns None."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch("checks.hallucination.run.load_config") as mock_load:
-                mock_load.return_value = None
+        with tempfile.TemporaryDirectory() as tmpdir, patch("checks.hallucination.run.load_config") as mock_load:
+            mock_load.return_value = None
 
-                with patch(
-                    "sys.argv",
-                    [
-                        "run.py",
-                        "--augmented-video-path",
-                        "./checks/hallucination/tests/data/augmented.mp4",
-                        "--original-video-path",
-                        "./checks/hallucination/tests/data/original.mp4",
-                        "--output-dir",
-                        tmpdir,
-                    ],
-                ):
-                    with self.assertRaises(SystemExit) as cm:
-                        main()
-                    self.assertEqual(cm.exception.code, 1)
+            with patch(
+                "sys.argv",
+                [
+                    "run.py",
+                    "--augmented-video-path",
+                    "./checks/hallucination/tests/data/augmented.mp4",
+                    "--original-video-path",
+                    "./checks/hallucination/tests/data/original.mp4",
+                    "--output-dir",
+                    tmpdir,
+                ],
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+                self.assertEqual(cm.exception.code, 1)
 
 
 if __name__ == "__main__":

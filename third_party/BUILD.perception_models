@@ -1,0 +1,19 @@
+load("@pypi//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library")
+
+py_library(
+    name = "vision_encoder",
+    srcs = [
+        "third_party/perception_models/core/vision_encoder/config.py",
+        "third_party/perception_models/core/vision_encoder/pe.py",
+        "third_party/perception_models/core/vision_encoder/rope.py",
+    ],
+    imports = ["third_party/perception_models"],
+    visibility = ["//visibility:public"],
+    deps = [
+        requirement("einops"),
+        requirement("numpy"),
+        requirement("timm"),
+        requirement("torch"),
+    ],
+)

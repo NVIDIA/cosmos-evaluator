@@ -13,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
+
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Any, AsyncIterator, Dict, Optional, Protocol, Self, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
 
 
 @dataclass
@@ -33,7 +36,7 @@ class StorageUrls:
 class StorageProvider(Protocol):
     """Protocol for storage operations."""
 
-    async def store(self, data: Any, key: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    async def store(self, data: Any, key: str, metadata: dict[str, Any] | None = None) -> str:
         """Stores data.
 
         Args:
@@ -95,7 +98,7 @@ class StorageProvider(Protocol):
         file_path: Path,
         key: str,
         content_type: str | None = None,
-        metadata: Dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> StorageUrls:
         """Stores a file from disk and returns both raw and temporary access URLs.
 
@@ -107,6 +110,32 @@ class StorageProvider(Protocol):
 
         Returns:
             StorageUrls with raw and presigned/temporary access URLs
+        """
+        ...
+
+    def make_key_prefix(self, *parts: str | None) -> str:
+        """Combines path-like parts into a key prefix for this backend.
+
+        Each backend interprets the parts according to its own semantics:
+
+        - Object stores (S3, future Azure/GCS) treat parts as relative key segments. Leading and trailing slashes are
+          stripped from every part; empty/None parts are dropped; the surviving parts are joined with ``/`` and the
+          result ends with ``/``.
+
+        - Filesystems use pathlib semantics: the first non-empty part is taken as-is so an absolute path anchors at the
+          filesystem root, while a relative path is resolved against the process CWD. Subsequent parts have leading
+          slashes stripped (preventing accidental re-anchoring) and are joined via ``Path.__truediv__``. The result ends
+           with ``/`` for caller convenience so callers can concatenate filenames directly: ``f"{prefix}{filename}"``.
+
+        Returns ``""`` when all parts are empty/``None`` so callers can write to the bucket root or service CWD with no
+        prefix.
+
+        Args:
+            *parts: Path-like segments, in order from outer-most to inner-most. ``None`` and empty strings are skipped.
+
+        Returns:
+            A normalised key prefix (e.g. ``"foo/bar/"`` for object stores or ``"/tmp/output/foo/bar/"`` for an
+            absolute filesystem target), or ``""`` if all parts were empty.
         """
         ...
 
@@ -126,8 +155,7 @@ class StorageProvider(Protocol):
     async def download_from_url(self, url: str, destination: Path) -> Path:
         """Downloads a file from a URL (presigned or raw) to a local path.
 
-        HTTP(S) URLs are downloaded directly, making this compatible with
-        presigned URLs from any cloud provider.
+        HTTP(S) URLs are downloaded directly, making this compatible with presigned URLs from any cloud provider.
 
         Args:
             url: HTTP(S) URL or provider-specific URI
@@ -135,6 +163,22 @@ class StorageProvider(Protocol):
 
         Returns:
             Path to the downloaded file
+        """
+        ...
+
+    async def download_file(self, key: str, destination: Path) -> Path:
+        """Downloads an object by storage key to a local path.
+
+        Unlike ``download_from_url`` this fetches directly through the backend (e.g. an authenticated
+        S3 ``get_object``) rather than presigning + HTTP, so it works against backends/endpoints that
+        a URL fetch can't reach (e.g. internal S3-compatible clusters behind private addresses).
+
+        Args:
+            key: Storage key/path of the object to download.
+            destination: Local file path to write to.
+
+        Returns:
+            Path to the downloaded file.
         """
         ...
 

@@ -29,12 +29,12 @@ from checks.utils.rasterization import (
 class TestRasterizeTriangleWithDepth(unittest.TestCase):
     """Test cases for rasterize_triangle_with_depth function."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         self.image_width = 100
         self.image_height = 100
 
-    def test_basic_triangle(self):
+    def test_basic_triangle(self) -> None:
         """Test rasterizing a basic triangle."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -54,7 +54,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         filled_mask = ~np.isinf(depth_mask)
         self.assertTrue(np.allclose(depth_mask[filled_mask], 5.0))
 
-    def test_triangle_with_varying_depth(self):
+    def test_triangle_with_varying_depth(self) -> None:
         """Test rasterizing a triangle with varying depth values."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -75,7 +75,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         self.assertGreaterEqual(np.min(depths), z0 - 0.1)
         self.assertLessEqual(np.max(depths), z2 + 0.1)
 
-    def test_degenerate_triangle(self):
+    def test_degenerate_triangle(self) -> None:
         """Test that degenerate triangles (zero area) are handled."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -91,7 +91,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         # Depth mask should remain all inf (no pixels filled)
         self.assertTrue(np.all(np.isinf(depth_mask)))
 
-    def test_triangle_outside_image(self):
+    def test_triangle_outside_image(self) -> None:
         """Test triangle completely outside image bounds."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -106,7 +106,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         # Depth mask should remain all inf
         self.assertTrue(np.all(np.isinf(depth_mask)))
 
-    def test_triangle_partially_outside_image(self):
+    def test_triangle_partially_outside_image(self) -> None:
         """Test triangle partially outside image bounds."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -122,7 +122,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         filled_pixels = np.sum(~np.isinf(depth_mask))
         self.assertGreater(filled_pixels, 0)
 
-    def test_zbuffer_minimum_depth(self):
+    def test_zbuffer_minimum_depth(self) -> None:
         """Test that z-buffer keeps minimum depth for overlapping triangles."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -141,7 +141,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         # Check that some pixels have depth 5 (from closer triangle)
         self.assertTrue(np.any(np.isclose(depth_mask, 5.0)))
 
-    def test_zbuffer_does_not_overwrite_closer(self):
+    def test_zbuffer_does_not_overwrite_closer(self) -> None:
         """Test that z-buffer does not overwrite closer pixels with farther ones."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -164,7 +164,7 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
         close_mask = np.isclose(depths_before, 5.0)
         self.assertTrue(np.all(np.isclose(depth_mask[close_mask], 5.0)))
 
-    def test_single_pixel_triangle(self):
+    def test_single_pixel_triangle(self) -> None:
         """Test very small triangle that might only cover one pixel."""
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
 
@@ -184,12 +184,12 @@ class TestRasterizeTriangleWithDepth(unittest.TestCase):
 class TestRasterizePolygonWithDepth(unittest.TestCase):
     """Test cases for rasterize_polygon_with_depth function."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up test fixtures."""
         self.image_width = 100
         self.image_height = 100
 
-    def test_triangle_polygon(self):
+    def test_triangle_polygon(self) -> None:
         """Test rasterizing a triangular polygon."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -206,7 +206,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         filled_pixels = np.sum(~np.isinf(depth_mask))
         self.assertGreater(filled_pixels, 0)
 
-    def test_quad_polygon(self):
+    def test_quad_polygon(self) -> None:
         """Test rasterizing a quadrilateral polygon."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -224,7 +224,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         filled_mask = ~np.isinf(depth_mask)
         self.assertTrue(np.allclose(depth_mask[filled_mask], 10.0))
 
-    def test_pentagon_polygon(self):
+    def test_pentagon_polygon(self) -> None:
         """Test rasterizing a pentagon polygon."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -245,7 +245,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         filled_mask = ~np.isinf(depth_mask)
         self.assertTrue(np.allclose(depth_mask[filled_mask], 8.0))
 
-    def test_too_few_points(self):
+    def test_too_few_points(self) -> None:
         """Test that polygons with fewer than 3 points are handled."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -261,7 +261,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         self.assertEqual(np.sum(mask), 0)
         self.assertTrue(np.all(np.isinf(depth_mask)))
 
-    def test_empty_polygon(self):
+    def test_empty_polygon(self) -> None:
         """Test that empty polygons are handled."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -276,7 +276,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         self.assertEqual(np.sum(mask), 0)
         self.assertTrue(np.all(np.isinf(depth_mask)))
 
-    def test_polygon_with_varying_depth(self):
+    def test_polygon_with_varying_depth(self) -> None:
         """Test polygon with varying depth at vertices."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -296,7 +296,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         self.assertGreaterEqual(np.min(depths), 5.0 - 0.1)
         self.assertLessEqual(np.max(depths), 15.0 + 0.1)
 
-    def test_polygon_outside_image(self):
+    def test_polygon_outside_image(self) -> None:
         """Test polygon completely outside image."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -310,7 +310,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
         # Mask might have some pixels from fillPoly clipping
         self.assertTrue(np.all(np.isinf(depth_mask)))
 
-    def test_concave_polygon(self):
+    def test_concave_polygon(self) -> None:
         """Test rasterizing a concave polygon (fan triangulation may not work perfectly)."""
         mask = np.zeros((self.image_height, self.image_width), dtype=np.uint8)
         depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
@@ -337,7 +337,7 @@ class TestRasterizePolygonWithDepth(unittest.TestCase):
 class TestDepthInterpolationAccuracy(unittest.TestCase):
     """Test cases for depth interpolation accuracy."""
 
-    def test_centroid_depth(self):
+    def test_centroid_depth(self) -> None:
         """Test that the centroid of a triangle has correctly interpolated depth."""
         image_width, image_height = 200, 200
         depth_mask = np.full((image_height, image_width), np.inf, dtype=np.float32)
@@ -362,7 +362,7 @@ class TestDepthInterpolationAccuracy(unittest.TestCase):
         self.assertFalse(np.isinf(actual_depth))
         self.assertAlmostEqual(actual_depth, expected_depth, places=1)
 
-    def test_vertex_depths(self):
+    def test_vertex_depths(self) -> None:
         """Test that depths near vertices are close to vertex depths."""
         image_width, image_height = 200, 200
         depth_mask = np.full((image_height, image_width), np.inf, dtype=np.float32)
@@ -399,7 +399,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         """Identity-like projection that just returns x, y (for testing)."""
         return pts_cam[:, :2]
 
-    def test_all_vertices_in_front_no_clipping(self):
+    def test_all_vertices_in_front_no_clipping(self) -> None:
         """When all vertices are in front, skip clipping and project directly."""
         pts_cam = np.array(
             [
@@ -410,6 +410,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         )
         result = clip_and_project_polygon(pts_cam, self._simple_project, near_z=1e-6)
         self.assertIsNotNone(result)
+        assert result is not None
         pts_2d, pts_z = result
         self.assertEqual(pts_2d.shape, (3, 2))
         self.assertEqual(pts_z.shape, (3,))
@@ -418,7 +419,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         # Check projection is correct (x/z, y/z)
         np.testing.assert_array_almost_equal(pts_2d[0], [1.0 / 5.0, 0.0 / 5.0])
 
-    def test_all_vertices_behind_camera_returns_none(self):
+    def test_all_vertices_behind_camera_returns_none(self) -> None:
         """When all vertices are behind the camera, return None immediately."""
         pts_cam = np.array(
             [
@@ -430,7 +431,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         result = clip_and_project_polygon(pts_cam, self._simple_project, near_z=1e-6)
         self.assertIsNone(result)
 
-    def test_all_vertices_at_near_plane_returns_none(self):
+    def test_all_vertices_at_near_plane_returns_none(self) -> None:
         """When all vertices are exactly below near_z, return None."""
         near_z = 1.0
         pts_cam = np.array(
@@ -443,7 +444,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         result = clip_and_project_polygon(pts_cam, self._simple_project, near_z=near_z)
         self.assertIsNone(result)
 
-    def test_mixed_in_front_and_behind_clips(self):
+    def test_mixed_in_front_and_behind_clips(self) -> None:
         """When polygon straddles the near plane, clipping is performed."""
         # Two vertices in front, one behind
         pts_cam = np.array(
@@ -455,6 +456,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         )
         result = clip_and_project_polygon(pts_cam, self._identity_project, near_z=1e-6)
         self.assertIsNotNone(result)
+        assert result is not None
         pts_2d, pts_z = result
         # After clipping, all z-values should be >= near_z
         self.assertTrue(np.all(pts_z >= 1e-6))
@@ -462,7 +464,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         # produces a quad = 4 vertices)
         self.assertGreaterEqual(pts_2d.shape[0], 3)
 
-    def test_far_plane_clipping(self):
+    def test_far_plane_clipping(self) -> None:
         """Vertices beyond far_z are clipped."""
         pts_cam = np.array(
             [
@@ -473,11 +475,12 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         )
         result = clip_and_project_polygon(pts_cam, self._identity_project, near_z=1e-6, far_z=50.0)
         self.assertIsNotNone(result)
-        pts_2d, pts_z = result
+        assert result is not None
+        _pts_2d, pts_z = result
         # After clipping, all z-values should be <= 50.0
         self.assertTrue(np.all(pts_z <= 50.0 + 1e-9))
 
-    def test_all_within_near_and_far_no_clipping(self):
+    def test_all_within_near_and_far_no_clipping(self) -> None:
         """When all vertices are within [near_z, far_z], skip clipping."""
         pts_cam = np.array(
             [
@@ -488,12 +491,13 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         )
         result = clip_and_project_polygon(pts_cam, self._identity_project, near_z=1.0, far_z=20.0)
         self.assertIsNotNone(result)
+        assert result is not None
         pts_2d, pts_z = result
         # Should have exactly 3 vertices (no clipping)
         self.assertEqual(pts_2d.shape[0], 3)
         np.testing.assert_array_almost_equal(pts_z, [5.0, 10.0, 15.0])
 
-    def test_all_beyond_far_plane_returns_none(self):
+    def test_all_beyond_far_plane_returns_none(self) -> None:
         """When all vertices are beyond far_z, return None."""
         pts_cam = np.array(
             [
@@ -505,7 +509,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         result = clip_and_project_polygon(pts_cam, self._identity_project, near_z=1.0, far_z=50.0)
         self.assertIsNone(result)
 
-    def test_too_few_vertices_returns_none(self):
+    def test_too_few_vertices_returns_none(self) -> None:
         """Polygons with fewer than 3 vertices return None."""
         pts_cam = np.array(
             [
@@ -516,19 +520,19 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         result = clip_and_project_polygon(pts_cam, self._simple_project)
         self.assertIsNone(result)
 
-    def test_empty_polygon_returns_none(self):
+    def test_empty_polygon_returns_none(self) -> None:
         """Empty polygon returns None."""
         pts_cam = np.zeros((0, 3))
         result = clip_and_project_polygon(pts_cam, self._simple_project)
         self.assertIsNone(result)
 
-    def test_invalid_shape_raises(self):
+    def test_invalid_shape_raises(self) -> None:
         """Non-Nx3 input raises ValueError."""
         pts_cam = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
         with self.assertRaises(ValueError):
             clip_and_project_polygon(pts_cam, self._simple_project)
 
-    def test_quad_polygon_all_in_front(self):
+    def test_quad_polygon_all_in_front(self) -> None:
         """Test with a 4-vertex polygon fully in front of the camera."""
         pts_cam = np.array(
             [
@@ -540,11 +544,12 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         )
         result = clip_and_project_polygon(pts_cam, self._simple_project)
         self.assertIsNotNone(result)
+        assert result is not None
         pts_2d, pts_z = result
         self.assertEqual(pts_2d.shape, (4, 2))
         np.testing.assert_array_almost_equal(pts_z, [10.0, 10.0, 10.0, 10.0])
 
-    def test_project_fn_returning_bad_shape_returns_none(self):
+    def test_project_fn_returning_bad_shape_returns_none(self) -> None:
         """If project_fn returns unexpected shape, return None."""
         pts_cam = np.array(
             [
@@ -554,13 +559,13 @@ class TestClipAndProjectPolygon(unittest.TestCase):
             ]
         )
 
-        def bad_project(pts):
+        def bad_project(pts: np.ndarray) -> np.ndarray:
             return np.array([1.0, 2.0])  # Wrong shape
 
         result = clip_and_project_polygon(pts_cam, bad_project)
         self.assertIsNone(result)
 
-    def test_z_values_are_copied(self):
+    def test_z_values_are_copied(self) -> None:
         """Returned z-values should be a copy, not a view into the input."""
         pts_cam = np.array(
             [
@@ -571,6 +576,7 @@ class TestClipAndProjectPolygon(unittest.TestCase):
         )
         result = clip_and_project_polygon(pts_cam, self._identity_project)
         self.assertIsNotNone(result)
+        assert result is not None
         _, pts_z = result
         # Mutating pts_z should not affect pts_cam
         pts_z[0] = 999.0

@@ -20,7 +20,7 @@ One test per code branch for 100% coverage without redundant tests.
 
 from io import BytesIO
 import logging
-from typing import Optional
+import subprocess
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,7 +29,7 @@ import openai
 from checks.attribute_verification.vlm_verifier import VLMVerifier
 
 
-def _make_mock_chat_completion(content: Optional[str]) -> MagicMock:
+def _make_mock_chat_completion(content: str | None) -> MagicMock:
     """Build a mock chat completion with the given message content."""
     completion = MagicMock()
     completion.choices = [MagicMock()]
@@ -69,17 +69,30 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(instance.max_retries, 2)
         self.assertEqual(instance.temperature, 0.1)
 
-    def test_extract_first_frame_succeeds_when_cv2_returns_frame(self) -> None:
-        """_extract_first_frame returns True when VideoCapture opens and read returns a frame."""
-        with patch("checks.attribute_verification.vlm_verifier.cv2") as mock_cv2:
-            mock_cap = MagicMock()
-            mock_cap.isOpened.return_value = True
-            mock_cap.read.return_value = (True, MagicMock())
-            mock_cv2.VideoCapture.return_value = mock_cap
+    def test_extract_first_frame_succeeds_when_ffmpeg_writes_frame(self) -> None:
+        """_extract_first_frame returns True when ffmpeg exits 0 and writes a non-empty output file."""
+        with (
+            patch("checks.attribute_verification.vlm_verifier.subprocess.run") as mock_run,
+            patch("checks.attribute_verification.vlm_verifier.os.path.exists", return_value=True),
+            patch("checks.attribute_verification.vlm_verifier.os.path.getsize", return_value=1024),
+        ):
+            mock_run.return_value = MagicMock(returncode=0, stderr="")
             result = self.verifier._extract_first_frame("/fake/video.mp4", "/fake/out.jpg")
         self.assertTrue(result)
-        mock_cap.release.assert_called_once()
-        mock_cv2.imwrite.assert_called_once()
+        mock_run.assert_called_once()
+
+        # Pin the ffmpeg invocation so regressions in the argv are caught.
+        args = mock_run.call_args[0][0]
+        # The packaged ffmpeg binary is invoked by name (resolved on PATH via //services:ffmpeg_layer).
+        self.assertEqual(args[0], "ffmpeg")
+        # Exactly the first video frame is extracted.
+        self.assertEqual(args[args.index("-frames:v") + 1], "1")
+        # Errors-only logging keeps stderr meaningful for the failure path.
+        self.assertEqual(args[args.index("-loglevel") + 1], "error")
+        # The caller-provided output path is the final positional target.
+        self.assertIn("/fake/out.jpg", args)
+        # A timeout guards against a hung ffmpeg process.
+        self.assertEqual(mock_run.call_args.kwargs["timeout"], 30)
 
     def test_format_question_returns_formatted_string(self) -> None:
         """_format_question returns question plus sorted options and instruction."""
@@ -123,29 +136,34 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
 
     # --- One test per additional branch for 100% coverage ---
 
-    def test_extract_first_frame_returns_false_when_capture_not_opened(self) -> None:
-        """_extract_first_frame: cap.isOpened() False → return False."""
-        with patch("checks.attribute_verification.vlm_verifier.cv2") as mock_cv2:
-            mock_cap = MagicMock()
-            mock_cap.isOpened.return_value = False
-            mock_cv2.VideoCapture.return_value = mock_cap
+    def test_extract_first_frame_returns_false_when_ffmpeg_nonzero(self) -> None:
+        """_extract_first_frame: ffmpeg exits non-zero → return False."""
+        with patch("checks.attribute_verification.vlm_verifier.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stderr="decode error")
             result = self.verifier._extract_first_frame("/fake/video.mp4", "/fake/out.jpg")
         self.assertFalse(result)
 
-    def test_extract_first_frame_returns_false_when_read_fails(self) -> None:
-        """_extract_first_frame: cap.read() returns (False, ...) → return False."""
-        with patch("checks.attribute_verification.vlm_verifier.cv2") as mock_cv2:
-            mock_cap = MagicMock()
-            mock_cap.isOpened.return_value = True
-            mock_cap.read.return_value = (False, None)
-            mock_cv2.VideoCapture.return_value = mock_cap
+    def test_extract_first_frame_returns_false_when_output_missing(self) -> None:
+        """_extract_first_frame: ffmpeg exits 0 but produced no output file → return False."""
+        with (
+            patch("checks.attribute_verification.vlm_verifier.subprocess.run") as mock_run,
+            patch("checks.attribute_verification.vlm_verifier.os.path.exists", return_value=False),
+        ):
+            mock_run.return_value = MagicMock(returncode=0, stderr="")
+            result = self.verifier._extract_first_frame("/fake/video.mp4", "/fake/out.jpg")
+        self.assertFalse(result)
+
+    def test_extract_first_frame_returns_false_on_timeout(self) -> None:
+        """_extract_first_frame: ffmpeg exceeds the timeout → return False."""
+        with patch("checks.attribute_verification.vlm_verifier.subprocess.run") as mock_run:
+            mock_run.side_effect = subprocess.TimeoutExpired(cmd="ffmpeg", timeout=30)
             result = self.verifier._extract_first_frame("/fake/video.mp4", "/fake/out.jpg")
         self.assertFalse(result)
 
     def test_extract_first_frame_returns_false_on_exception(self) -> None:
-        """_extract_first_frame: exception in try → return False."""
-        with patch("checks.attribute_verification.vlm_verifier.cv2") as mock_cv2:
-            mock_cv2.VideoCapture.side_effect = OSError("no such file")
+        """_extract_first_frame: ffmpeg binary missing (OSError) → return False."""
+        with patch("checks.attribute_verification.vlm_verifier.subprocess.run") as mock_run:
+            mock_run.side_effect = OSError("ffmpeg not found")
             result = self.verifier._extract_first_frame("/fake/video.mp4", "/fake/out.jpg")
         self.assertFalse(result)
 

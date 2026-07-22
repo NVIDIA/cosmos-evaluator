@@ -15,9 +15,10 @@
 
 import json
 import sys
-from typing import List, Optional
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
+from fastapi import Request
 from pydantic import BaseModel, Field
 import pytest
 
@@ -40,24 +41,31 @@ class ComplexModel(BaseModel):
     name: str
     email: str = Field(..., pattern=r"^[^@]+@[^@]+\.[^@]+$")
     active: bool = True
-    tags: List[str] = []
-    metadata: Optional[dict] = None
+    tags: list[str] = []
+    metadata: dict | None = None
 
 
 class OptionalFieldsModel(BaseModel):
     """Model with optional fields."""
 
     required_field: str
-    optional_field: Optional[str] = None
+    optional_field: str | None = None
     default_value: int = 42
 
 
-class MockRequest:
+class MockRequest(Request):
     """Mock FastAPI Request object for testing."""
 
-    def __init__(self, body_content: bytes = b"", headers: dict = None):
+    def __init__(self, body_content: bytes = b"", headers: dict[str, Any] | None = None) -> None:
+        scope: dict[str, Any] = {"type": "http", "headers": [], "method": "POST", "path": "/"}
+        super().__init__(scope)
         self._body = body_content
-        self.headers = headers if headers is not None else {"content-type": "application/json"}
+        self._mock_headers: dict[str, Any] = headers if headers is not None else {"content-type": "application/json"}
+
+    @property
+    def headers(self) -> dict[str, Any]:  # type: ignore[override]
+        """Return the mocked headers dict."""
+        return self._mock_headers
 
     async def body(self) -> bytes:
         """Return the request body."""
@@ -68,31 +76,33 @@ class TestJsonRequestHandler:
     """Tests suite for JsonRequestHandler."""
 
     @pytest.fixture
-    def simple_handler(self):
+    def simple_handler(self) -> JsonRequestHandler:
         """Provides a handler for simple model."""
         return JsonRequestHandler(SimpleModel)
 
     @pytest.fixture
-    def complex_handler(self):
+    def complex_handler(self) -> JsonRequestHandler:
         """Provides a handler for complex model."""
         return JsonRequestHandler(ComplexModel)
 
     @pytest.fixture
-    def optional_handler(self):
+    def optional_handler(self) -> JsonRequestHandler:
         """Provides a handler for model with optional fields."""
         return JsonRequestHandler(OptionalFieldsModel)
 
-    def test_json_handler_implements_protocol(self, simple_handler, complex_handler):
+    def test_json_handler_implements_protocol(
+        self, simple_handler: JsonRequestHandler, complex_handler: JsonRequestHandler
+    ) -> None:
         assert isinstance(simple_handler, RequestHandler)
         assert isinstance(complex_handler, RequestHandler)
 
-    def test_handler_initialization(self, simple_handler):
+    def test_handler_initialization(self, simple_handler: JsonRequestHandler) -> None:
         """Tests that handler initializes correctly."""
         assert simple_handler.model_class == SimpleModel
         assert simple_handler.get_content_type() == "application/json"
 
     @pytest.mark.asyncio
-    async def test_parse_valid_simple_json(self, simple_handler):
+    async def test_parse_valid_simple_json(self, simple_handler: JsonRequestHandler) -> None:
         """Tests parsing valid simple JSON request."""
         test_data = {"name": "Alice", "age": 30}
         request = MockRequest(body_content=json.dumps(test_data).encode(), headers={"content-type": "application/json"})
@@ -104,7 +114,7 @@ class TestJsonRequestHandler:
         assert result.age == 30
 
     @pytest.mark.asyncio
-    async def test_parse_valid_complex_json(self, complex_handler):
+    async def test_parse_valid_complex_json(self, complex_handler: JsonRequestHandler) -> None:
         """Tests parsing valid complex JSON request."""
         test_data = {
             "id": 123,
@@ -127,13 +137,13 @@ class TestJsonRequestHandler:
         assert result.metadata == {"source": "api", "version": 1}
 
     @pytest.mark.asyncio
-    async def test_parse_with_optional_fields(self, optional_handler):
+    async def test_parse_with_optional_fields(self, optional_handler: JsonRequestHandler) -> None:
         """Tests parsing JSON with optional fields."""
         # Test with all fields
         test_data = {"required_field": "value", "optional_field": "optional_value", "default_value": 100}
         request = MockRequest(body_content=json.dumps(test_data).encode())
 
-        result = await optional_handler.parse(request)
+        result = cast(OptionalFieldsModel, await optional_handler.parse(request))
         assert result.required_field == "value"
         assert result.optional_field == "optional_value"
         assert result.default_value == 100
@@ -142,13 +152,13 @@ class TestJsonRequestHandler:
         test_data_minimal = {"required_field": "value"}
         request_minimal = MockRequest(body_content=json.dumps(test_data_minimal).encode())
 
-        result_minimal = await optional_handler.parse(request_minimal)
+        result_minimal = cast(OptionalFieldsModel, await optional_handler.parse(request_minimal))
         assert result_minimal.required_field == "value"
         assert result_minimal.optional_field is None
         assert result_minimal.default_value == 42  # Default value
 
     @pytest.mark.asyncio
-    async def test_parse_empty_body_error(self, simple_handler):
+    async def test_parse_empty_body_error(self, simple_handler: JsonRequestHandler) -> None:
         """Tests that empty body raises error."""
         request = MockRequest(body_content=b"")
 
@@ -158,7 +168,7 @@ class TestJsonRequestHandler:
         assert "Empty request body" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_parse_invalid_json_error(self, simple_handler):
+    async def test_parse_invalid_json_error(self, simple_handler: JsonRequestHandler) -> None:
         """Tests that invalid JSON raises error."""
         request = MockRequest(body_content=b'{"invalid": json}')
 
@@ -168,7 +178,7 @@ class TestJsonRequestHandler:
         assert "Invalid JSON" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_parse_wrong_content_type_error(self, simple_handler):
+    async def test_parse_wrong_content_type_error(self, simple_handler: JsonRequestHandler) -> None:
         """Tests that wrong content type raises error."""
         test_data = {"name": "Alice", "age": 30}
         request = MockRequest(body_content=json.dumps(test_data).encode(), headers={"content-type": "application/xml"})
@@ -182,7 +192,7 @@ class TestJsonRequestHandler:
         assert error.value == "application/xml"
 
     @pytest.mark.asyncio
-    async def test_parse_missing_content_type(self, simple_handler):
+    async def test_parse_missing_content_type(self, simple_handler: JsonRequestHandler) -> None:
         """Tests handling of missing content-type header."""
         test_data = {"name": "Alice", "age": 30}
         request = MockRequest(
@@ -199,7 +209,7 @@ class TestJsonRequestHandler:
         assert error.value == ""
 
     @pytest.mark.asyncio
-    async def test_parse_validation_error_missing_field(self, simple_handler):
+    async def test_parse_validation_error_missing_field(self, simple_handler: JsonRequestHandler) -> None:
         """Tests validation error for missing required field."""
         test_data = {"name": "Alice"}  # Missing age field
         request = MockRequest(body_content=json.dumps(test_data).encode())
@@ -212,7 +222,7 @@ class TestJsonRequestHandler:
         assert "validation_errors" in error.details
 
     @pytest.mark.asyncio
-    async def test_parse_validation_error_wrong_type(self, simple_handler):
+    async def test_parse_validation_error_wrong_type(self, simple_handler: JsonRequestHandler) -> None:
         """Tests validation error for wrong field type."""
         test_data = {"name": "Alice", "age": "thirty"}  # age should be int
         request = MockRequest(body_content=json.dumps(test_data).encode())
@@ -225,7 +235,7 @@ class TestJsonRequestHandler:
         assert "validation_errors" in error.details
 
     @pytest.mark.asyncio
-    async def test_parse_validation_error_invalid_email(self, complex_handler):
+    async def test_parse_validation_error_invalid_email(self, complex_handler: JsonRequestHandler) -> None:
         """Tests validation error for invalid email format."""
         test_data = {
             "id": 123,
@@ -242,7 +252,7 @@ class TestJsonRequestHandler:
         assert "validation_errors" in error.details
 
     @pytest.mark.asyncio
-    async def test_parse_extra_fields_allowed(self, simple_handler):
+    async def test_parse_extra_fields_allowed(self, simple_handler: JsonRequestHandler) -> None:
         """Tests that extra fields are ignored by default."""
         test_data = {
             "name": "Alice",
@@ -260,7 +270,7 @@ class TestJsonRequestHandler:
         assert not hasattr(result, "extra_field")
 
     @pytest.mark.asyncio
-    async def test_validate_method(self, simple_handler):
+    async def test_validate_method(self, simple_handler: JsonRequestHandler) -> None:
         """Tests the validate method."""
         # Create a valid model instance
         model = SimpleModel(name="Alice", age=30)
@@ -269,12 +279,12 @@ class TestJsonRequestHandler:
         result = await simple_handler.validate(model)
         assert result is True
 
-    def test_get_content_type(self, simple_handler):
+    def test_get_content_type(self, simple_handler: JsonRequestHandler) -> None:
         """Tests get_content_type method."""
         assert simple_handler.get_content_type() == "application/json"
 
     @pytest.mark.asyncio
-    async def test_parse_with_different_json_content_types(self, simple_handler):
+    async def test_parse_with_different_json_content_types(self, simple_handler: JsonRequestHandler) -> None:
         """Tests parsing with different JSON content type variations."""
         test_data = {"name": "Alice", "age": 30}
 
@@ -295,7 +305,7 @@ class TestJsonRequestHandler:
             assert result.age == 30
 
     @pytest.mark.asyncio
-    async def test_parse_unicode_content(self, simple_handler):
+    async def test_parse_unicode_content(self, simple_handler: JsonRequestHandler) -> None:
         """Tests parsing JSON with unicode characters."""
         test_data = {"name": "José María", "age": 25}
         request = MockRequest(body_content=json.dumps(test_data, ensure_ascii=False).encode("utf-8"))
@@ -307,7 +317,7 @@ class TestJsonRequestHandler:
         assert result.age == 25
 
     @pytest.mark.asyncio
-    async def test_parse_nested_objects(self, complex_handler):
+    async def test_parse_nested_objects(self, complex_handler: JsonRequestHandler) -> None:
         """Tests parsing JSON with nested objects."""
         test_data = {
             "id": 123,
@@ -320,11 +330,12 @@ class TestJsonRequestHandler:
         result = await complex_handler.parse(request)
 
         assert isinstance(result, ComplexModel)
-        assert result.metadata["nested"]["value"] == 42
-        assert result.metadata["array"] == [1, 2, 3]
+        metadata = cast(dict[str, Any], result.metadata)
+        assert metadata["nested"]["value"] == 42
+        assert metadata["array"] == [1, 2, 3]
 
     @pytest.mark.asyncio
-    async def test_parse_large_json(self, simple_handler):
+    async def test_parse_large_json(self, simple_handler: JsonRequestHandler) -> None:
         """Tests parsing large JSON payload."""
         # Create a large JSON object
         large_data = {
@@ -341,7 +352,7 @@ class TestJsonRequestHandler:
         assert result.age == 30
 
     @pytest.mark.asyncio
-    async def test_parse_error_exception_details(self, simple_handler):
+    async def test_parse_error_exception_details(self, simple_handler: JsonRequestHandler) -> None:
         """Tests that RequestValidationError contains proper details."""
         test_data = {"name": 123, "age": "invalid"}  # Both fields wrong type
         request = MockRequest(body_content=json.dumps(test_data).encode())
@@ -357,7 +368,7 @@ class TestJsonRequestHandler:
         assert len(error.details["validation_errors"]) > 0
 
     @pytest.mark.asyncio
-    async def test_multiple_handlers_independence(self):
+    async def test_multiple_handlers_independence(self) -> None:
         """Tests that multiple handler instances work independently."""
         handler1 = JsonRequestHandler(SimpleModel)
         handler2 = JsonRequestHandler(ComplexModel)
@@ -382,7 +393,7 @@ class TestJsonRequestHandler:
         assert result2.email == "bob@example.com"
 
     @pytest.mark.asyncio
-    async def test_handler_with_generic_exception(self, simple_handler):
+    async def test_handler_with_generic_exception(self, simple_handler: JsonRequestHandler) -> None:
         """Tests handler behavior with unexpected exceptions."""
         # Create a mock request that will cause an unexpected error
         mock_request = Mock()

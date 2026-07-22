@@ -14,12 +14,12 @@
 # limitations under the License.
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any
 
 
 def validate_and_cast_config_params(
-    params: Dict[str, Any], param_types: Dict[str, type], logger: Optional[logging.Logger]
-) -> Dict[str, Any]:
+    params: dict[str, Any], param_types: dict[str, type], logger: logging.Logger | None
+) -> dict[str, Any]:
     """
     Validate and cast configuration parameters to their expected types.
 
@@ -73,11 +73,19 @@ def validate_and_cast_config_params(
 
             if logger:
                 logger.debug(
-                    f"Cast parameter '{param_name}' from {type(value).__name__} to {expected_type.__name__}: {value} -> {validated_params[param_name]}"
+                    "Cast parameter '%s' from %s to %s: %s -> %s",
+                    param_name,
+                    type(value).__name__,
+                    expected_type.__name__,
+                    value,
+                    validated_params[param_name],
                 )
 
         except (ValueError, TypeError) as e:
-            error_msg = f"Cannot cast parameter '{param_name}' with value '{value}' (type: {type(value).__name__}) to {expected_type.__name__}: {e}"
+            error_msg = (
+                f"Cannot cast parameter '{param_name}' with value '{value}' "
+                f"(type: {type(value).__name__}) to {expected_type.__name__}: {e}"
+            )
             if logger:
                 logger.error(error_msg)
             raise TypeError(error_msg)

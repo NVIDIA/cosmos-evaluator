@@ -19,11 +19,7 @@ load("@rules_python//python:py_library.bzl", "py_library")
 py_library(
     name = "json_request_handler",
     srcs = ["json_request_handler.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//services/framework/request_handlers/tests:__pkg__",
-        "//services/obstacle_correspondence:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = [
         requirement("fastapi"),
         requirement("pydantic"),

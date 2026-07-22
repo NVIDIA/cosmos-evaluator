@@ -15,9 +15,10 @@
 
 """Collection of utility functions specific to SegFormer model."""
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any
 
 import cv2
 import numpy as np
@@ -27,7 +28,7 @@ import torchvision.transforms as T
 from torchvision.utils import draw_segmentation_masks
 
 from checks.utils.cv2_video_dataset import VideoDataset
-from checks.utils.onnx import get_inference_session
+from checks.utils.onnx import configure_onnx_logging, get_inference_session
 from utils.bazel import get_runfiles_path
 
 
@@ -46,12 +47,12 @@ class CropTransform:
         return T.functional.crop(img, self.top, self.left, self.height, self.width)
 
 
-def get_model_input_shape() -> Tuple[int]:
+def get_model_input_shape() -> tuple[int, int, int, int]:
     """Return input shape required by the model."""
     return (1, 3, 1024, 1820)
 
 
-def setup_model(model_device: str = "cuda", verbose: bool = False) -> Tuple:
+def setup_model(model_device: str = "cuda", verbose: bool = False) -> tuple:
     """Method to setup runtime session and io binding for inference.
 
     Args:
@@ -59,22 +60,20 @@ def setup_model(model_device: str = "cuda", verbose: bool = False) -> Tuple:
         verbose: Enable verbose logging if True
     """
     # Configure ONNX logging
-    from checks.utils.onnx import configure_onnx_logging
-
     configure_onnx_logging(verbose)
 
     # setup model
-    model_path = get_runfiles_path("checks/utils/citysemsegformer.onnx")
+    model_path = get_runfiles_path("checks/utils/models/segformer/cityformer_final_1024_dynamic_input_v11_sim.onnx")
     if model_path is None or not os.path.exists(model_path):
         # Get the directory where this module is located
-        current_dir = Path(__file__).parent
-        model_filename = "citysemsegformer.onnx"
-        model_path = current_dir / model_filename
+        current_dir = Path(__file__).parent / "models" / "segformer"
+        model_filename = "cityformer_final_1024_dynamic_input_v11_sim.onnx"
+        fallback_path = current_dir / model_filename
 
-        if not model_path.exists():
-            raise FileNotFoundError(f"ONNX model file not found at: {model_path}")
+        if not fallback_path.exists():
+            raise FileNotFoundError(f"ONNX model file not found at: {fallback_path}")
 
-        model_path = str(model_path)
+        model_path = str(fallback_path)
 
     # IMPORTANT: pass model_device explicitly; otherwise it defaults to CPU
     sess = get_inference_session(model_path, model_device=model_device, verbose=verbose)
@@ -98,7 +97,7 @@ def setup_model(model_device: str = "cuda", verbose: bool = False) -> Tuple:
     return sess, io_binding
 
 
-def create_cityscapes_label_colormap() -> Tuple[Dict[int, Tuple[int, int, int]], Dict[str, int]]:
+def create_cityscapes_label_colormap() -> tuple[dict[int, tuple[int, int, int]], dict[str, int]]:
     """Creates a label colormap used in CITYSCAPES segmentation benchmark.
 
         https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tao/models/citysemsegformer
@@ -155,7 +154,7 @@ def create_cityscapes_label_colormap() -> Tuple[Dict[int, Tuple[int, int, int]],
     return colormap, class_label_to_idx
 
 
-def get_normalization_constants():
+def get_normalization_constants() -> tuple[list[float], list[float]]:
     """Per channel constants used to normalize image input."""
     mean = [123.675, 116.28, 103.53]
     std = [58.395, 57.12, 57.375]
@@ -172,7 +171,7 @@ def get_transforms_fn() -> T.Compose:
     )
 
 
-def get_dataloader(video_path: str, start_frame: int = 0) -> DataLoader:
+def get_dataloader(video_path: str, start_frame: int = 0) -> tuple[DataLoader[Any], VideoDataset]:
     """Dataloader that produces a minibatch for inference."""
     transforms_fn = get_transforms_fn()
 
@@ -182,11 +181,11 @@ def get_dataloader(video_path: str, start_frame: int = 0) -> DataLoader:
     return dataloader, video_dataset
 
 
-def get_masks(mask_prediction: np.ndarray, image_shape: Tuple[int], save_path=None) -> torch.Tensor:
+def get_masks(mask_prediction: np.ndarray, image_shape: tuple[int, ...], save_path: str | None = None) -> torch.Tensor:
     """Produce a segmentation mask tensor with colors."""
     color_map, _ = create_cityscapes_label_colormap()
     num_classes = len(color_map)
-    colors = [color_map[c] for c in range(num_classes)]
+    colors: list[str | tuple[int, int, int]] = [color_map[c] for c in range(num_classes)]
 
     mask_np = np.squeeze(mask_prediction)
     mask_tensor = torch.from_numpy(mask_np)
@@ -208,16 +207,16 @@ def get_masks(mask_prediction: np.ndarray, image_shape: Tuple[int], save_path=No
 def reached_end_of_segment(current_frame: int, end_frame: int) -> bool:
     "Indicates whether the end of segment has been reached."
     assert current_frame >= 0
-    assert end_frame >= -1, "Invalid end of segment ({}) specified.".format(end_frame)
+    assert end_frame >= -1, f"Invalid end of segment ({end_frame}) specified."
     return False if end_frame == -1 else current_frame > end_frame
 
 
-def get_decoded_predictions(contours: List[Tuple[float]], confidences: List[float] = None):
+def get_decoded_predictions(contours: list[np.ndarray], confidences: list[float] | None = None) -> dict[str, list[Any]]:
     """Convert cv2 contours to mapnet like data structure."""
     # build prediction structure same as mapnet expect populated only for roadboundary
     # put class labels as 0
     num_predictions = len(contours)
-    decoded_predictions = {}
+    decoded_predictions: dict[str, list[Any]] = {}
     decoded_predictions["classes"] = [0 for _ in range(num_predictions)]
     # polyline coordinates are (x, y)
     decoded_predictions["polyline_vertices"] = [transform_to_8MP(c).squeeze() for c in contours]
@@ -229,7 +228,7 @@ def get_decoded_predictions(contours: List[Tuple[float]], confidences: List[floa
     return decoded_predictions
 
 
-def resample_contours(contours: List[Tuple[float]], num_points: int = 50):
+def resample_contours(contours: list[np.ndarray], num_points: int = 50) -> list[np.ndarray]:
     """Return `num_points` (not necessarily equidistant) along a contour.
 
     Shorter segments are more closely spaced since they are expected to represent curves.
@@ -241,7 +240,7 @@ def resample_contours(contours: List[Tuple[float]], num_points: int = 50):
     return resampled
 
 
-def bbox_iou(boxA, boxB):
+def bbox_iou(boxA: Sequence[int] | None, boxB: Sequence[int] | None) -> float:
     """Computes intersection over union between 2 bboxes in TLBR format."""
     if boxA is None or boxB is None:
         return 0.0
@@ -258,23 +257,24 @@ def bbox_iou(boxA, boxB):
     return intersection_area / union_area if union_area > 0 else 0.0
 
 
-def xywh_to_tlbr(bbox):
-    """Convert bbox coordinates from (x, y, width, height) to (top left x, top left y, bottom right x, bottom right y)."""
+def xywh_to_tlbr(bbox: Sequence[int] | None) -> tuple[int, int, int, int]:
+    """Convert bbox coordinates from (x, y, width, height) to
+    (top left x, top left y, bottom right x, bottom right y)."""
     assert bbox is not None and len(bbox) == 4
     return (bbox[0], bbox[1], bbox[0] + bbox[2], bbox[1] + bbox[3])
 
 
-def get_bbox(contour: List[Tuple[float]]) -> Tuple[float]:
+def get_bbox(contour: np.ndarray) -> tuple[int, int, int, int]:
     """Return TLBR coordinates of bbox bounding a contour."""
     bbox = cv2.boundingRect(contour)
     return xywh_to_tlbr(bbox)
 
 
 def get_closest_contour(
-    ref_contour: List[Tuple[float]],
-    contours: List[List[Tuple[float]]],
+    ref_contour: np.ndarray,
+    contours: list[np.ndarray],
     iou_threshold: float,
-) -> Tuple[List[Tuple[float]], float]:
+) -> tuple[np.ndarray | None, float]:
     """Get contour that is most similar in shape to given contour.
 
     Contour proximity is also taken into consideration by resttricting search within bounded area.
@@ -300,7 +300,7 @@ def estimate_confidence(score: float) -> float:
     return 1.0 - 1.0 / (1.0 + np.exp(5.0 - score))
 
 
-def get_contour_points(im_rgb: np.ndarray, min_length: int = 25, decimate: bool = False) -> Tuple[List]:
+def get_contour_points(im_rgb: np.ndarray, min_length: int = 25, decimate: bool = False) -> list[np.ndarray]:
     """Extract a sample of contour points."""
     im = cv2.cvtColor(im_rgb, cv2.COLOR_RGB2GRAY)
     _, im = cv2.threshold(im, 1, 255, cv2.THRESH_BINARY, im)

@@ -13,18 +13,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_library.bzl", "py_library")
 
 py_library(
     name = "bazel",
     srcs = ["bazel.py"],
-    tags = ["no-mypy"],
-    visibility = [
-        "//checks:__subpackages__",
-        "//services:__subpackages__",
-        "//utils/tests:__pkg__",
-    ],
+    visibility = ["//visibility:public"],
     deps = ["@rules_python//python/runfiles"],
+)
+
+py_library(
+    name = "environment",
+    srcs = ["environment.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "s3",
+    srcs = ["s3.py"],
+    visibility = ["//visibility:public"],
+    deps = [requirement("boto3")],
 )
 
 # Generate image labels file with dynamic values
@@ -40,7 +49,5 @@ genrule(
     """,
     stamp = True,
     tags = ["manual"],
-    visibility = [
-        "//services:__subpackages__",
-    ],
+    visibility = ["//visibility:public"],
 )

@@ -13,15 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Optional
+from typing import Any
 
 
 class StorageError(Exception):
     """Base exception for storage operations."""
 
-    def __init__(
-        self, message: str, key: Optional[str] = None, operation: Optional[str] = None, details: Optional[Any] = None
-    ):
+    def __init__(self, message: str, key: str | None = None, operation: str | None = None, details: Any | None = None):
         super().__init__(message)
         self.message = message
         self.key = key
@@ -35,11 +33,11 @@ class S3StorageError(StorageError):
     def __init__(
         self,
         message: str,
-        key: Optional[str] = None,
-        operation: Optional[str] = None,
-        bucket: Optional[str] = None,
-        aws_error_code: Optional[str] = None,
-        details: Optional[Any] = None,
+        key: str | None = None,
+        operation: str | None = None,
+        bucket: str | None = None,
+        aws_error_code: str | None = None,
+        details: Any | None = None,
     ):
         super().__init__(message, key, operation, details)
         self.bucket = bucket
@@ -49,28 +47,18 @@ class S3StorageError(StorageError):
 class StorageConnectionError(StorageError):
     """Exception for storage connection failures."""
 
-    pass
-
 
 class StorageAuthenticationError(StorageError):
     """Exception for storage authentication failures."""
-
-    pass
 
 
 class StorageNotFoundError(StorageError):
     """Exception for storage item not found."""
 
-    pass
-
 
 class StoragePermissionError(StorageError):
     """Exception for storage permission errors."""
 
-    pass
-
 
 class StorageQuotaExceededError(StorageError):
     """Exception for storage quota exceeded."""
-
-    pass

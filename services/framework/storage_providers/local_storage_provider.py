@@ -17,15 +17,16 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 import json
 import logging
-import os
 from pathlib import Path
 import shutil
 from types import TracebackType
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, Self
 
 from services.framework.protocols.storage_provider import StorageUrls
+from services.framework.storage_providers.utils.local import symlink_local_url
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,8 @@ logger = logging.getLogger(__name__)
 class LocalStorageProvider:
     """Local filesystem storage provider.
 
-    Implements the StorageProvider protocol using the local filesystem.
-    All keys are resolved relative to ``base_path``.
+    Implements the StorageProvider protocol using the local filesystem. All keys are resolved relative to
+    ``base_path``.
     """
 
     def __init__(self, base_path: str) -> None:
@@ -43,7 +44,29 @@ class LocalStorageProvider:
     def _full_path(self, key: str) -> Path:
         return self._base_path / key
 
-    async def store(self, data: Any, key: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    def make_key_prefix(self, *parts: str | None) -> str:
+        """Joins parts as filesystem path segments using pathlib semantics.
+
+        The first non-empty part is taken as-is so an absolute path (``/tmp/output``) anchors at the filesystem root,
+        while a relative path resolves against the CWD when used as a key. Subsequent parts have their leading slashes
+        stripped to prevent accidental re-anchoring via pathlib's "absolute RHS wins" rule. The result always ends with
+        ``/`` so callers can concatenate filenames.
+        """
+        non_empty = [p for p in parts if p]
+        if not non_empty:
+            return ""
+
+        head, *tail = non_empty
+        joined = Path(head)
+        for segment in tail:
+            cleaned = segment.strip("/")
+            if cleaned:
+                joined = joined / cleaned
+
+        out = str(joined)
+        return out if out.endswith("/") else out + "/"
+
+    async def store(self, data: Any, key: str, metadata: dict[str, Any] | None = None) -> str:
         dest = self._full_path(key)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -96,7 +119,7 @@ class LocalStorageProvider:
         file_path: Path,
         key: str,
         content_type: str | None = None,
-        metadata: Dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> StorageUrls:
         dest = self._full_path(key)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -108,15 +131,14 @@ class LocalStorageProvider:
         return str(self._full_path(key))
 
     async def download_from_url(self, url: str, destination: Path) -> Path:
-        src = Path(url)
-        if not src.exists():
-            raise FileNotFoundError(f"Local file not found: {url}")
+        return symlink_local_url(url, destination)
+
+    async def download_file(self, key: str, destination: Path) -> Path:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink(src.resolve(), destination)
-        logger.info("Symlinked %s -> %s", url, destination)
+        shutil.copyfile(self._full_path(key), destination)
         return destination
 
-    async def __aenter__(self) -> LocalStorageProvider:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(
