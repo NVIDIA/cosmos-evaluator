@@ -172,8 +172,13 @@ async def _process_request(
         video_path = temp_dir / "generated_video.mp4"
         await input_storage_provider.download_from_url(api_request.augmented_video_url, video_path)
 
-        world_video_path = temp_dir / "world_video.mp4"
-        await input_storage_provider.download_from_url(api_request.world_model_video_url, world_video_path)
+        world_video_path: str | None = None
+        if api_request.world_model_video_url:
+            world_video_download_path = temp_dir / "world_video.mp4"
+            await input_storage_provider.download_from_url(
+                api_request.world_model_video_url, world_video_download_path
+            )
+            world_video_path = str(world_video_download_path)
 
         # Create the internal request object
         internal_request = ObjectsRequest(
@@ -181,7 +186,7 @@ async def _process_request(
             clip_id=clip_id,
             camera_name=api_request.camera_name,
             video_path=str(video_path),
-            world_video_path=str(world_video_path),
+            world_video_path=world_video_path,
             config=api_request.config,
             model_device=settings.model_device,
             verbose=api_request.verbose,

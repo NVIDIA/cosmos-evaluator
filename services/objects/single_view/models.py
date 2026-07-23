@@ -60,7 +60,9 @@ class ObjectsRequest(ObjectsRequestBase):
     clip_id: str = Field(..., description="Clip ID to process")
     input_data_path: str = Field(..., description="Path to input data directory")
     video_path: str = Field(..., description="Path to video file")
-    world_video_path: str = Field(..., description="Path to world video file (required for static processing)")
+    world_video_path: str | None = Field(
+        default=None, description="Path to world video file (required for static processing; omit for dynamic-only)"
+    )
 
     # Device is local-only: it is set by the local CLI/processor callers and, on the REST path, populated
     # from Settings.model_device by the transport layer. It is intentionally absent from
@@ -75,7 +77,9 @@ class ObjectsCloudRequest(ObjectsRequestBase):
     # Required fields
     rds_hq_url: str = Field(..., description="Presigned URL of RDS HQ zip file")
     augmented_video_url: str = Field(..., description="URL or path to the augmented video MP4 file")
-    world_model_video_url: str = Field(..., description="URL or path to the world model video MP4 file")
+    world_model_video_url: str | None = Field(
+        default=None, description="URL or path to the world model video MP4 file (required for static processing)"
+    )
 
 
 class ObjectsResult(BaseModel):
