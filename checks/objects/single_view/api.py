@@ -120,8 +120,10 @@ def run_object_processors(
             perturbation_spec=perturbation_spec,
         )
 
-        # Delete the dynamic processor to release ONNX session and GPU memory
-        # This is critical before running CWIP to avoid GPU OOM
+        # Delete the dynamic processor to release its per-request GPU tensors/IOBinding. The underlying
+        # ONNX session is cached at the process level (checks.utils.segformer) and is intentionally NOT
+        # released here so later calls skip reloading it. Still critical before running CWIP to avoid
+        # GPU OOM from per-request buffers.
         del dynamic_processor
 
     # Clear GPU memory between processors to reduce fragmentation and prevent OOM errors

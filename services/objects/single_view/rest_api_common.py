@@ -146,9 +146,24 @@ async def _process_request(
             logger.error("Input storage provider not initialized")
             raise ValueError("Input storage provider not initialized")
 
-        # Download RDS HQ zip file
+        # Download the RDS HQ zip, augmented video, and (optionally) world video concurrently -- they
+        # are independent inputs fetched from the same storage provider, so there is no reason to pay
+        # their download latency sequentially.
         rds_hq_zip_path = temp_dir / "rds_hq.zip"
-        await input_storage_provider.download_from_url(api_request.rds_hq_url, rds_hq_zip_path)
+        video_path = temp_dir / "generated_video.mp4"
+        world_video_download_path = temp_dir / "world_video.mp4"
+
+        downloads = [
+            input_storage_provider.download_from_url(api_request.rds_hq_url, rds_hq_zip_path),
+            input_storage_provider.download_from_url(api_request.augmented_video_url, video_path),
+        ]
+        if api_request.world_model_video_url:
+            downloads.append(
+                input_storage_provider.download_from_url(api_request.world_model_video_url, world_video_download_path)
+            )
+        await asyncio.gather(*downloads)
+
+        world_video_path: str | None = str(world_video_download_path) if api_request.world_model_video_url else None
 
         # Extract RDS HQ zip file
         rds_hq_extracted_path = temp_dir / "rds_hq_extracted"
@@ -167,18 +182,6 @@ async def _process_request(
 
         # Extract clip ID from the tar files
         clip_id = utils.extract_clip_id(rds_hq_extracted_path)
-
-        # Download video file
-        video_path = temp_dir / "generated_video.mp4"
-        await input_storage_provider.download_from_url(api_request.augmented_video_url, video_path)
-
-        world_video_path: str | None = None
-        if api_request.world_model_video_url:
-            world_video_download_path = temp_dir / "world_video.mp4"
-            await input_storage_provider.download_from_url(
-                api_request.world_model_video_url, world_video_download_path
-            )
-            world_video_path = str(world_video_download_path)
 
         # Create the internal request object
         internal_request = ObjectsRequest(
@@ -423,24 +426,37 @@ async def _build_response_data(request: ObjectsCloudRequest, result: ObjectsResu
         ),
     }
 
-    results_json_storage_urls: dict[str, StorageUrls] = {}
-    viz_video_storage_urls: dict[str, StorageUrls] = {}
+    async def _upload_if_present(
+        local_path: Path, storage_key: str, content_type: str, description: str
+    ) -> StorageUrls | None:
+        """Upload one output file, or return None (with a warning) if it wasn't produced."""
+        if not local_path.exists():
+            logger.warning("%s not found at: %s\nSkipping upload.", description, local_path)
+            return None
+        assert output_storage_provider is not None
+        return await output_storage_provider.store_file(local_path, storage_key, content_type)
 
-    for output_key, (local_path, storage_key) in results_json_outputs.items():
-        if local_path.exists():
-            results_json_storage_urls[output_key] = await output_storage_provider.store_file(
-                local_path, storage_key, "application/json"
-            )
-        else:
-            logger.warning("Results JSON not found at: %s\nSkipping upload.", local_path)
-
-    for output_key, (local_path, storage_key) in viz_video_outputs.items():
-        if local_path.exists():
-            viz_video_storage_urls[output_key] = await output_storage_provider.store_file(
-                local_path, storage_key, "video/mp4"
-            )
-        else:
-            logger.warning("Visualization video not found at: %s\nSkipping upload.", local_path)
+    # All (up to 4) output files are independent uploads to the same storage provider -- fire them
+    # concurrently instead of paying their upload latency one at a time.
+    results_json_keys = list(results_json_outputs.keys())
+    viz_video_keys = list(viz_video_outputs.keys())
+    upload_results = await asyncio.gather(
+        *(
+            _upload_if_present(local_path, storage_key, "application/json", "Results JSON")
+            for local_path, storage_key in results_json_outputs.values()
+        ),
+        *(
+            _upload_if_present(local_path, storage_key, "video/mp4", "Visualization video")
+            for local_path, storage_key in viz_video_outputs.values()
+        ),
+    )
+    num_json = len(results_json_keys)
+    results_json_storage_urls: dict[str, StorageUrls] = {
+        key: urls for key, urls in zip(results_json_keys, upload_results[:num_json]) if urls is not None
+    }
+    viz_video_storage_urls: dict[str, StorageUrls] = {
+        key: urls for key, urls in zip(viz_video_keys, upload_results[num_json:]) if urls is not None
+    }
 
     cloud_result = ObjectsCloudResult(
         **result.model_dump(),

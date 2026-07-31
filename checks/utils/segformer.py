@@ -18,10 +18,12 @@
 from collections.abc import Sequence
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 import torch
 from torch.utils.data import DataLoader
 import torchvision.transforms as T
@@ -30,6 +32,16 @@ from torchvision.utils import draw_segmentation_masks
 from checks.utils.cv2_video_dataset import VideoDataset
 from checks.utils.onnx import configure_onnx_logging, get_inference_session
 from utils.bazel import get_runfiles_path
+
+# Process-level cache for the ONNX inference session, keyed by device. Building a fresh CUDA-backed
+# session for this ~330MB SegFormer graph (ORT_ENABLE_ALL graph optimization plus CUDA arena setup) is
+# the dominant fixed cost of a single /process call. Worker pods already stay warm across many requests
+# (see the job runner's max_idle_time), so caching the session here turns "one model load per request"
+# into "one model load per pod lifetime". A fresh IOBinding is still created per call by `setup_model`
+# below -- IOBindings are not safe to share across concurrent requests, but ORT sessions support
+# concurrent `run_with_iobinding()` calls as long as each caller supplies its own binding.
+_session_cache: dict[str, ort.InferenceSession] = {}
+_session_cache_lock = threading.Lock()
 
 
 class CropTransform:
@@ -52,33 +64,50 @@ def get_model_input_shape() -> tuple[int, int, int, int]:
     return (1, 3, 1024, 1820)
 
 
+def _resolve_model_path() -> str:
+    """Locate the SegFormer ONNX model file, falling back to the source tree outside Bazel runfiles."""
+    model_path = get_runfiles_path("checks/utils/models/segformer/cityformer_final_1024_dynamic_input_v11_sim.onnx")
+    if model_path is not None and os.path.exists(model_path):
+        return model_path
+
+    # Get the directory where this module is located
+    current_dir = Path(__file__).parent / "models" / "segformer"
+    fallback_path = current_dir / "cityformer_final_1024_dynamic_input_v11_sim.onnx"
+    if not fallback_path.exists():
+        raise FileNotFoundError(f"ONNX model file not found at: {fallback_path}")
+    return str(fallback_path)
+
+
+def _get_or_create_session(model_device: str, verbose: bool) -> ort.InferenceSession:
+    """Return the process-level cached inference session for `model_device`, building it on first use."""
+    cached = _session_cache.get(model_device)
+    if cached is not None:
+        return cached
+    with _session_cache_lock:
+        # Re-check now that we hold the lock -- another thread may have built it while we waited.
+        cached = _session_cache.get(model_device)
+        if cached is not None:
+            return cached
+        configure_onnx_logging(verbose)
+        sess = get_inference_session(_resolve_model_path(), model_device=model_device, verbose=verbose)
+        _session_cache[model_device] = sess
+        return sess
+
+
 def setup_model(model_device: str = "cuda", verbose: bool = False) -> tuple:
     """Method to setup runtime session and io binding for inference.
+
+    The inference session itself is a process-level cache (see `_get_or_create_session`); only the
+    IOBinding and warm-up run below happen on every call.
 
     Args:
         model_device: Device to run the model on ("cuda" or "cpu")
         verbose: Enable verbose logging if True
     """
-    # Configure ONNX logging
-    configure_onnx_logging(verbose)
+    sess = _get_or_create_session(model_device, verbose)
 
-    # setup model
-    model_path = get_runfiles_path("checks/utils/models/segformer/cityformer_final_1024_dynamic_input_v11_sim.onnx")
-    if model_path is None or not os.path.exists(model_path):
-        # Get the directory where this module is located
-        current_dir = Path(__file__).parent / "models" / "segformer"
-        model_filename = "cityformer_final_1024_dynamic_input_v11_sim.onnx"
-        fallback_path = current_dir / model_filename
-
-        if not fallback_path.exists():
-            raise FileNotFoundError(f"ONNX model file not found at: {fallback_path}")
-
-        model_path = str(fallback_path)
-
-    # IMPORTANT: pass model_device explicitly; otherwise it defaults to CPU
-    sess = get_inference_session(model_path, model_device=model_device, verbose=verbose)
-
-    # setup io
+    # setup io -- a fresh binding per call, since IOBindings are not safe to share across concurrent
+    # requests even though the underlying session is cached and shared.
     io_binding = sess.io_binding()
 
     # warm up run
