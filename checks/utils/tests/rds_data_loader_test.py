@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 from numpy.testing import assert_array_almost_equal
 
-from checks.utils.rds_data_loader import RdsDataLoader
+from checks.utils.rds_data_loader import RdsDataLoader, _is_within_distance
 
 
 class TestRdsDataLoader(unittest.TestCase):
@@ -880,6 +880,38 @@ class TestRdsDataLoader(unittest.TestCase):
         # Test missing frame
         result = loader.get_object_data_for_frame(999, include_static=False)
         self.assertEqual(len(result), 0)
+
+    def test_get_object_data_for_frame_drops_far_static_objects_by_distance(self) -> None:
+        """Static objects farther than static_distance_threshold_m from camera_position are dropped."""
+        near_geometry = Mock(vertices_world=np.array([[10.0, 0.0, 0.0]]))
+        far_geometry = Mock(vertices_world=np.array([[1000.0, 0.0, 0.0]]))
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.all_dynamic_objects = {0: {}}
+        loader.all_static_objects = {
+            "near": {"geometry_per_frame": {0: near_geometry}},
+            "far": {"geometry_per_frame": {0: far_geometry}},
+        }
+
+        result = loader.get_object_data_for_frame(
+            0,
+            include_static=True,
+            camera_position=np.array([0.0, 0.0, 0.0]),
+            static_distance_threshold_m=100.0,
+        )
+
+        self.assertIn("near", result)
+        self.assertNotIn("far", result)
+
+    def test_get_object_data_for_frame_keeps_all_static_objects_without_distance_args(self) -> None:
+        """Omitting camera_position/static_distance_threshold_m disables the distance filter."""
+        far_geometry = Mock(vertices_world=np.array([[1000.0, 0.0, 0.0]]))
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.all_dynamic_objects = {0: {}}
+        loader.all_static_objects = {"far": {"geometry_per_frame": {0: far_geometry}}}
+
+        result = loader.get_object_data_for_frame(0, include_static=True)
+
+        self.assertIn("far", result)
 
     def test_get_fps_object(self) -> None:
         """Test get_fps for object data type."""

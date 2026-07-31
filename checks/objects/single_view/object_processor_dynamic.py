@@ -35,6 +35,13 @@ from checks.utils.perturbation_schema import PerturbationSpec
 from checks.utils.rds_data_loader import RdsDataLoader
 from checks.utils.scene_rasterizer import SceneRasterizer
 
+# Margin added on top of the configured importance-filter distance_threshold_m when pruning static
+# objects before SceneRasterizer construction. The importance filter scores objects using their
+# exact per-frame position; this filter uses a cheap vertex/corner-based distance approximation
+# (see rds_data_loader._is_within_distance), so the margin absorbs that approximation plus the
+# extra context SceneRasterizer's occlusion compositing may need beyond pure scoring distance.
+STATIC_OBJECT_RELEVANCE_MARGIN_M = 50.0
+
 
 class ObjectProcessorDynamic(ObjectProcessorBase):
     """Implements dynamic (SegFormer-based) frame processing and scoring."""
@@ -274,10 +281,34 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
         self.profiler.end()
 
         # Create SceneRasterizer for this frame - computes visibility masks in constructor
-        # This computes occlusion-aware visibility masks that are shared across all components
+        # This computes occlusion-aware visibility masks that are shared across all components.
+        # Static objects farther than the importance filter's own distance_threshold_m (plus a
+        # margin, see STATIC_OBJECT_RELEVANCE_MARGIN_M) from this frame's camera position are
+        # dropped before rasterization -- they would never pass that filter later anyway, and
+        # SceneRasterizer otherwise re-projects every merged object regardless of relevance.
         self.profiler.start("scene_rasterization")
+        importance_cfg = self.oc_config.get("importance_filter", {})
+        static_distance_threshold_m = (
+            importance_cfg.get("distance_threshold_m", 100.0) + STATIC_OBJECT_RELEVANCE_MARGIN_M
+        )
+        rasterizer_objects = data_loader.get_object_data_for_frame(
+            frame_idx,
+            include_static=True,
+            camera_position=camera_pose[:3, 3],
+            static_distance_threshold_m=static_distance_threshold_m,
+        )
+        # PERF DIAGNOSTIC (temporary): confirm the static-object count actually dropped after
+        # the distance filter above. Remove once the fix is confirmed on a real clip.
+        num_dynamic_this_frame = len(data_loader.all_dynamic_objects.get(frame_idx, {}))
+        self.logger.info(
+            "PERF_DIAG frame %s: scene_rasterizer objects=%d (dynamic=%d, static=%d)",
+            frame_idx,
+            len(rasterizer_objects),
+            num_dynamic_this_frame,
+            len(rasterizer_objects) - num_dynamic_this_frame,
+        )
         scene_rasterizer = SceneRasterizer(
-            data_loader.get_object_data_for_frame(frame_idx, include_static=True),
+            rasterizer_objects,
             camera_pose,
             camera_model,
             data_loader.CAMERA_RESCALED_RESOLUTION_WIDTH,

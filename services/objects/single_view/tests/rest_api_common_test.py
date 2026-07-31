@@ -18,7 +18,6 @@
 import asyncio
 import json
 from pathlib import Path
-import re
 import shutil
 import tempfile
 import unittest
@@ -1513,8 +1512,13 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         )
 
     @patch("services.objects.single_view.rest_api_common.output_storage_provider")
-    async def test_default_prefix_has_no_caller_segment(self, mock_provider: MagicMock) -> None:
-        """When output_storage_prefix is None, the prefix is 'objects_single_view/<camera>/'."""
+    async def test_default_prefix_uploads_flat_clip_filenames(self, mock_provider: MagicMock) -> None:
+        """When output_storage_prefix is None, keys are flat '<clip_id>.<...>' with no subfolder.
+
+        camera_name is deliberately not part of the key -- see _build_response_data's docstring:
+        the caller (Applied's WFM obstacle-check runner) always passes a prefix already scoped to
+        one camera, so adding another camera segment here would be redundant.
+        """
         _mock_output_provider(mock_provider)
 
         await rest_api._build_response_data(
@@ -1526,13 +1530,14 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(storage_keys, "Expected at least one upload")
         for key in storage_keys:
             self.assertTrue(
-                key.startswith("objects_single_view/camera_front_wide_120fov/"),
-                f"Key {key!r} does not start with expected prefix",
+                key.startswith(f"{self.clip_id}."),
+                f"Key {key!r} does not start with the flat clip-id filename",
             )
+            self.assertNotIn("/", key, f"Key {key!r} should have no subfolder when prefix is empty")
 
     @patch("services.objects.single_view.rest_api_common.output_storage_provider")
-    async def test_empty_prefix_has_no_caller_segment(self, mock_provider: MagicMock) -> None:
-        """When output_storage_prefix is the empty string, no caller segment is added."""
+    async def test_empty_prefix_uploads_flat_clip_filenames(self, mock_provider: MagicMock) -> None:
+        """When output_storage_prefix is the empty string, keys are flat clip-id filenames too."""
         _mock_output_provider(mock_provider)
 
         await rest_api._build_response_data(
@@ -1544,13 +1549,16 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(storage_keys, "Expected at least one upload")
         for key in storage_keys:
             self.assertTrue(
-                key.startswith("objects_single_view/camera_cross_left_120fov/"),
-                f"Key {key!r} does not start with expected prefix",
+                key.startswith(f"{self.clip_id}."),
+                f"Key {key!r} does not start with the flat clip-id filename",
             )
 
     @patch("services.objects.single_view.rest_api_common.output_storage_provider")
     async def test_explicit_prefix_is_preserved_as_outer_segment(self, mock_provider: MagicMock) -> None:
-        """A caller-supplied prefix is normalised and used as the leading segment."""
+        """A caller-supplied prefix is normalised and used as the leading segment, with no
+
+        additional segment appended by _build_response_data itself.
+        """
         _mock_output_provider(mock_provider)
 
         await rest_api._build_response_data(
@@ -1565,75 +1573,74 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(storage_keys, "Expected at least one upload")
         for key in storage_keys:
             self.assertTrue(
-                key.startswith("my-team/run-42/objects_single_view/camera_rear_left_70fov/"),
+                key.startswith(f"my-team/run-42/{self.clip_id}."),
                 f"Key {key!r} does not start with expected prefix",
             )
 
     @patch("services.objects.single_view.rest_api_common.output_storage_provider")
-    async def test_all_four_files_share_one_uuid(self, mock_provider: MagicMock) -> None:
-        """All four uploaded files in one invocation share the same uuid (per-invocation contract)."""
+    async def test_storage_keys_are_stable_across_reruns(self, mock_provider: MagicMock) -> None:
+        """Re-invoking for the same clip/camera reuses the same 4 keys (no per-invocation uuid).
+
+        This is deliberate: it means a re-run overwrites the previous run's files instead of
+        accumulating an ever-growing set of differently-named outputs with no reliable way for a
+        downstream consumer to tell which one is current.
+        """
         _mock_output_provider(mock_provider)
 
         await rest_api._build_response_data(self._make_request(), self._make_result())
+        await rest_api._build_response_data(self._make_request(), self._make_result())
 
-        storage_keys = [call.args[1] for call in mock_provider.store_file.await_args_list]
-        self.assertEqual(len(storage_keys), 4, f"Expected 4 uploads, got: {storage_keys}")
+        all_keys = [c.args[1] for c in mock_provider.store_file.await_args_list]
+        self.assertEqual(len(all_keys), 8, f"Expected 4 uploads per call, got: {all_keys}")
+        first_call_keys, second_call_keys = all_keys[0:4], all_keys[4:8]
+        self.assertEqual(set(first_call_keys), set(second_call_keys))
 
-        uuids = set()
-        for key in storage_keys:
-            match = re.search(r"\.([0-9a-f]{32})\.[^.]+$", key)
-            self.assertIsNotNone(match, f"Could not extract uuid from key: {key}")
-            uuids.add(match.group(1))  # type: ignore[union-attr]
-        self.assertEqual(len(uuids), 1, f"Expected one shared uuid for all 4 files, got {uuids}")
-
-        # Sanity-check the 4 expected file_stem values made it through unchanged.
-        # Strip the prefix to get just the filename, then drop the trailing `.<uuid>.<ext>`.
-        filenames = [key.rsplit("/", 1)[-1] for key in storage_keys]
-        stems = {name.rsplit(".", 2)[0] for name in filenames}
+        # Sanity-check the 4 expected filenames made it through unchanged.
+        stems = {key.rsplit("/", 1)[-1] for key in first_call_keys}
         self.assertEqual(
             stems,
             {
-                f"{self.clip_id}.dynamic.objects.results",
-                f"{self.clip_id}.static.objects.results",
-                f"{self.clip_id}.dynamic.objects",
-                f"{self.clip_id}.static.objects",
+                f"{self.clip_id}.dynamic.objects.results.json",
+                f"{self.clip_id}.static.objects.results.json",
+                f"{self.clip_id}.dynamic.objects.mp4",
+                f"{self.clip_id}.static.objects.mp4",
             },
         )
 
     @patch("services.objects.single_view.rest_api_common.output_storage_provider")
-    async def test_different_cameras_get_distinct_storage_keys(self, mock_provider: MagicMock) -> None:
-        """Two invocations for the same clip but different cameras must not collide on S3.
+    async def test_different_cameras_get_distinct_storage_keys_via_caller_prefix(
+        self, mock_provider: MagicMock
+    ) -> None:
+        """Two invocations for different cameras don't collide -- as long as the caller passes a
 
-        Regression test for the bug where all per-camera uploads landed at the
-        same key (objects/<clip_id>/<clip_id>.dynamic.objects.mp4) and overwrote
-        each other.
+        per-camera output_storage_prefix (as Applied's WFM obstacle-check runner always does).
+        _build_response_data no longer adds its own camera segment (see class docstring), so this
+        is now the caller's responsibility rather than a guarantee this function provides.
         """
         _mock_output_provider(mock_provider)
 
         await rest_api._build_response_data(
-            self._make_request(camera_name="camera_front_wide_120fov"), self._make_result()
+            self._make_request(
+                camera_name="camera_front_wide_120fov", output_storage_prefix="job/front_wide/"
+            ),
+            self._make_result(),
         )
         await rest_api._build_response_data(
-            self._make_request(camera_name="camera_cross_left_120fov"), self._make_result()
+            self._make_request(
+                camera_name="camera_cross_left_120fov", output_storage_prefix="job/cross_left/"
+            ),
+            self._make_result(),
         )
 
         all_keys = [c.args[1] for c in mock_provider.store_file.await_args_list]
-        # Each invocation uploads 4 files; first 4 keys belong to call 1, next 4 to call 2.
         first_call_keys = all_keys[0:4]
         second_call_keys = all_keys[4:8]
 
         for key in first_call_keys:
-            self.assertTrue(
-                key.startswith("objects_single_view/camera_front_wide_120fov/"),
-                f"Front-camera key {key!r} does not start with expected prefix",
-            )
+            self.assertTrue(key.startswith("job/front_wide/"), f"Key {key!r} missing caller prefix")
         for key in second_call_keys:
-            self.assertTrue(
-                key.startswith("objects_single_view/camera_cross_left_120fov/"),
-                f"Cross-left key {key!r} does not start with expected prefix",
-            )
-
-        self.assertNotEqual(set(first_call_keys), set(second_call_keys))
+            self.assertTrue(key.startswith("job/cross_left/"), f"Key {key!r} missing caller prefix")
+        self.assertEqual(set(first_call_keys) & set(second_call_keys), set())
 
     @patch("services.objects.single_view.rest_api_common.output_storage_provider")
     async def test_local_absolute_prefix_yields_absolute_keys(self, mock_provider: MagicMock) -> None:
@@ -1649,7 +1656,7 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(storage_keys, "Expected at least one upload")
         for key in storage_keys:
             self.assertTrue(
-                key.startswith("/tmp/x/objects_single_view/camera_front_wide_120fov/"),
+                key.startswith(f"/tmp/x/{self.clip_id}."),
                 f"Key {key!r} should start with absolute /tmp/x/...",
             )
 
@@ -1667,7 +1674,7 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(storage_keys, "Expected at least one upload")
         for key in storage_keys:
             self.assertTrue(
-                key.startswith("my/dir/objects_single_view/camera_front_wide_120fov/"),
+                key.startswith(f"my/dir/{self.clip_id}."),
                 f"Key {key!r} should start with relative my/dir/...",
             )
             self.assertFalse(key.startswith("/"), f"Key {key!r} unexpectedly absolute")
@@ -1687,7 +1694,7 @@ class TestBuildResponseDataStorageLayout(unittest.IsolatedAsyncioTestCase):
         for key in storage_keys:
             self.assertFalse(key.startswith("/"), f"S3 key {key!r} must not start with /")
             self.assertTrue(
-                key.startswith("tmp/x/objects_single_view/camera_front_wide_120fov/"),
+                key.startswith(f"tmp/x/{self.clip_id}."),
                 f"S3 key {key!r} should start with stripped tmp/x/...",
             )
 

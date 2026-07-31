@@ -104,6 +104,13 @@ class RdsDataLoader:
         self._cached_per_frame_labels: dict[str, dict[int, list[dict[str, Any]]]] = {}
         self.all_dynamic_objects, self.object_count = self._get_dynamic_object_data_all_frames()
         self.all_static_objects = self._get_static_objects()
+        # PERF DIAGNOSTIC (temporary): confirm whether the clip-wide static-object set is large enough
+        # to dominate per-frame SceneRasterizer cost. Remove once the hypothesis is confirmed/refuted.
+        logger.info(
+            "PERF_DIAG clip-wide object counts: static=%d dynamic_frames=%d",
+            len(self.all_static_objects),
+            len(self.all_dynamic_objects),
+        )
         self.CAMERA_RESCALED_RESOLUTION_WIDTH = 1280
         self.CAMERA_RESCALED_RESOLUTION_HEIGHT = 720
 
@@ -640,7 +647,13 @@ class RdsDataLoader:
         all_traffic_light_states = top_level.get("traffic_light_states", {}) if isinstance(top_level, dict) else {}
         return all_traffic_light_states
 
-    def get_object_data_for_frame(self, frame_id: int, include_static: bool = False) -> dict:
+    def get_object_data_for_frame(
+        self,
+        frame_id: int,
+        include_static: bool = False,
+        camera_position: np.ndarray | None = None,
+        static_distance_threshold_m: float | None = None,
+    ) -> dict:
         """Get raw object annotations for a frame.
 
         Args:
@@ -650,16 +663,29 @@ class RdsDataLoader:
                 ``attributes_per_frame`` indexed dicts are stripped out and replaced with single ``geometry`` and
                 (optionally) ``attributes`` fields selected for ``frame_id``. Static objects whose
                 ``geometry_per_frame`` does not include ``frame_id`` are omitted entirely.
+            camera_position: World-space (x, y, z) camera/ego position for this frame. When given together with
+                ``static_distance_threshold_m``, static objects farther than the threshold from this position are
+                dropped from the merge -- SceneRasterizer re-projects every merged object on every frame regardless
+                of relevance, so a clip-wide static-object set (thousands of lane lines/road boundaries) is mostly
+                irrelevant to any single frame's occlusion computation. Dynamic objects are unaffected -- they are
+                already filtered downstream by the overlap-check importance filter and are a much smaller set.
+            static_distance_threshold_m: Distance threshold in meters, paired with ``camera_position`` (see above).
 
         Returns:
             A dictionary containing the per-frame object annotations.
         """
         all_objects = copy.deepcopy(self.all_dynamic_objects.get(frame_id, {}))
         if include_static:
+            apply_distance_filter = camera_position is not None and static_distance_threshold_m is not None
             for tid, static_obj in self.all_static_objects.items():
                 per_frame_view = self._static_object_view_for_frame(static_obj, frame_id)
-                if per_frame_view is not None:
-                    all_objects[tid] = per_frame_view
+                if per_frame_view is None:
+                    continue
+                if apply_distance_filter and not _is_within_distance(
+                    per_frame_view.get("geometry"), camera_position, static_distance_threshold_m
+                ):
+                    continue
+                all_objects[tid] = per_frame_view
         return all_objects
 
     @staticmethod
@@ -1114,6 +1140,29 @@ class RdsDataLoader:
             n_adds,
         )
         return track_id_mapping
+
+
+# ---------------------------------------------------------------------------
+# Private helpers for get_object_data_for_frame
+# ---------------------------------------------------------------------------
+
+
+def _is_within_distance(geometry: Any, point: np.ndarray, threshold_m: float) -> bool:
+    """Return True if `geometry` is within `threshold_m` of `point` (world coordinates).
+
+    Duck-types on the vertex-storage attribute used by every known RDSGeometry subclass
+    (Cuboid.corners; Polyline/Surface.vertices_world) rather than requiring an interface change.
+    A geometry of unrecognized shape, or a missing/None geometry, can't be measured -- treat it
+    as relevant (return True) rather than silently dropping something we can't evaluate.
+    """
+    points = getattr(geometry, "vertices_world", None)
+    if points is None:
+        points = getattr(geometry, "corners", None)
+    if points is None:
+        return True
+    diffs = np.asarray(points, dtype=np.float64) - np.asarray(point, dtype=np.float64)
+    min_dist = float(np.min(np.linalg.norm(diffs, axis=1)))
+    return min_dist <= threshold_m
 
 
 # ---------------------------------------------------------------------------

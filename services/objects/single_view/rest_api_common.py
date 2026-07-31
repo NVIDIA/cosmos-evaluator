@@ -31,7 +31,6 @@ import shutil
 import tempfile
 import time
 from typing import Any
-import uuid
 import zipfile
 
 from fastapi import FastAPI
@@ -381,13 +380,21 @@ async def _build_response_data(request: ObjectsCloudRequest, result: ObjectsResu
 
     The storage layout is::
 
-        [<output_storage_prefix>/]objects_single_view/<camera_name>/<file_stem>.<uuid>.<ext>
+        [<output_storage_prefix>/]<clip_id>.<dynamic|static>.objects[.results].<ext>
 
-    A single uuid4 is minted per invocation so all four uploaded files (dynamic + static results JSON + dynamic +
-    static MP4) share the same id, making it easy to correlate them when browsing the bucket. The ``camera_name``
-    segment guarantees per-camera uniqueness within a single orchestration request; the ``uuid`` segment guarantees
-    uniqueness across re-runs. Cross-request grouping (e.g. by analysis id) is the caller's responsibility via
-    ``output_storage_prefix``.
+    Deliberately flat and stable (no per-camera subfolder, no per-invocation uuid) rather than upstream
+    cosmos-evaluator's ``objects_single_view/<camera_name>/<file_stem>.<uuid>.<ext>`` layout, so that:
+
+    - re-running the same clip/camera overwrites the previous run's files at the same key instead of
+      accumulating an ever-growing set of differently-hashed videos with no reliable way to tell which
+      one is current (the consumer here has no last-modified metadata to sort by);
+    - the key is predictable without listing the bucket.
+
+    This assumes the caller always passes a ``output_storage_prefix`` already scoped to a single camera
+    (true for this deployment's only caller) and never runs another checker type (hallucination,
+    attribute_verification) against that same prefix -- upstream's ``camera_name`` segment exists
+    specifically to avoid that collision. Two genuinely concurrent runs for the same clip+camera will
+    race and last-write-wins, which is acceptable for a debug/viz artifact.
 
     The provider's ``make_key_prefix`` owns the per-backend slash semantics: in cloud mode ``output_storage_prefix``
     is treated as a key prefix and leading slashes are stripped; in local mode it may be an absolute filesystem path
@@ -396,33 +403,28 @@ async def _build_response_data(request: ObjectsCloudRequest, result: ObjectsResu
     if not output_storage_provider:
         raise ValueError("Output storage provider not initialized")
 
-    uid = uuid.uuid4().hex
-    prefix = output_storage_provider.make_key_prefix(
-        request.output_storage_prefix,
-        "objects_single_view",
-        request.camera_name,
-    )
+    prefix = output_storage_provider.make_key_prefix(request.output_storage_prefix)
     output_dir_path = Path(result.output_dir)
 
     results_json_outputs: dict[str, tuple[Path, str]] = {
         "objects.dynamic": (
             output_dir_path / f"{result.clip_id}.dynamic.objects.results.json",
-            f"{prefix}{utils.add_uuid_to_filename(f'{result.clip_id}.dynamic.objects.results.json', uid)}",
+            f"{prefix}{result.clip_id}.dynamic.objects.results.json",
         ),
         "objects.static": (
             output_dir_path / f"{result.clip_id}.static.objects.results.json",
-            f"{prefix}{utils.add_uuid_to_filename(f'{result.clip_id}.static.objects.results.json', uid)}",
+            f"{prefix}{result.clip_id}.static.objects.results.json",
         ),
     }
 
     viz_video_outputs: dict[str, tuple[Path, str]] = {
         "objects.dynamic": (
             output_dir_path / f"{result.clip_id}.dynamic.objects.mp4",
-            f"{prefix}{utils.add_uuid_to_filename(f'{result.clip_id}.dynamic.objects.mp4', uid)}",
+            f"{prefix}{result.clip_id}.dynamic.objects.mp4",
         ),
         "objects.static": (
             output_dir_path / f"{result.clip_id}.static.objects.mp4",
-            f"{prefix}{utils.add_uuid_to_filename(f'{result.clip_id}.static.objects.mp4', uid)}",
+            f"{prefix}{result.clip_id}.static.objects.mp4",
         ),
     }
 

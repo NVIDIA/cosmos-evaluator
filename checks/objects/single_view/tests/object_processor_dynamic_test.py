@@ -120,7 +120,7 @@ class TestObjectProcessorDynamic(unittest.TestCase):
 
         # Provide objects only for mapped indices 0 and 2; 1 has none (skip)
         # data_loader.get_object_data_for_frame(idx, include_static=False) is used for skipping
-        def get_object_data_side_effect(idx: int, include_static: bool = False) -> dict:
+        def get_object_data_side_effect(idx: int, include_static: bool = False, **_kwargs: object) -> dict:
             objects_by_frame: dict[int, dict] = {0: {"t": {}}, 2: {"t": {}}}
             return objects_by_frame.get(idx, {})
 
@@ -170,7 +170,9 @@ class TestObjectProcessorDynamic(unittest.TestCase):
         # Ensure processing returns a score for first frame only
         p.overlap_detector = MagicMock()
         p.overlap_detector.process_class.return_value = ({5: 0.8}, {}, {})
-        loader.get_object_data_for_frame.side_effect = lambda idx, include_static=False: {"t": {}} if idx == 0 else {}
+        loader.get_object_data_for_frame.side_effect = (
+            lambda idx, include_static=False, **_kwargs: {"t": {}} if idx == 0 else {}
+        )
 
         p.profiler = MagicMock()
         res = p.process_clip(
