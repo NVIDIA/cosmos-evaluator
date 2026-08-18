@@ -153,7 +153,7 @@ class TestRdsDataLoader(unittest.TestCase):
         result = RdsDataLoader.get_sample("test.tar")
 
         self.assertEqual(result, mock_sample)
-        mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False)
+        mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False, empty_check=True)
 
     @patch("checks.utils.rds_data_loader.WebDataset")
     def test_get_sample_with_path_object(self, mock_webdataset: MagicMock) -> None:
@@ -166,7 +166,29 @@ class TestRdsDataLoader(unittest.TestCase):
         result = RdsDataLoader.get_sample(Path("test.tar"))
 
         self.assertEqual(result, mock_sample)
-        mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False)
+        mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False, empty_check=True)
+
+    @patch("checks.utils.rds_data_loader.WebDataset")
+    def test_get_sample_empty_ok_returns_empty_dict_when_no_samples(self, mock_webdataset: MagicMock) -> None:
+        """Test get_sample with empty_ok=True returns {} instead of raising for a zero-member tar."""
+        mock_dataset = Mock()
+        mock_dataset.__iter__ = Mock(return_value=iter([]))
+        mock_webdataset.return_value.decode.return_value = mock_dataset
+
+        result = RdsDataLoader.get_sample("test.tar", empty_ok=True)
+
+        self.assertEqual(result, {})
+        mock_webdataset.assert_called_once_with("test.tar", shardshuffle=False, empty_check=False)
+
+    @patch("checks.utils.rds_data_loader.WebDataset")
+    def test_get_sample_without_empty_ok_raises_when_no_samples(self, mock_webdataset: MagicMock) -> None:
+        """Test get_sample without empty_ok re-raises StopIteration for a zero-member tar."""
+        mock_dataset = Mock()
+        mock_dataset.__iter__ = Mock(return_value=iter([]))
+        mock_webdataset.return_value.decode.return_value = mock_dataset
+
+        with self.assertRaises(StopIteration):
+            RdsDataLoader.get_sample("test.tar")
 
     @patch("checks.utils.rds_data_loader.WebDataset")
     def test_get_sample_closes_dataset(self, mock_webdataset: MagicMock) -> None:
@@ -411,6 +433,25 @@ class TestRdsDataLoader(unittest.TestCase):
             for obj_info in result[frame_idx].values():
                 self.assertIn("geometry", obj_info)
                 self.assertFalse(obj_info["is_static"])
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_get_dynamic_object_data_all_frames_empty_tar(self, mock_get_sample: MagicMock) -> None:
+        """Test get_dynamic_object_data_all_frames treats a zero-object clip as {} rather than raising."""
+        mock_get_sample.return_value = {}
+
+        tar_path = self.dataset_dir / "all_object_info" / f"{self.clip_id}.tar"
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+        loader.OBJECT_FOLDER = "all_object_info"
+
+        result, max_object_id = loader._get_dynamic_object_data_all_frames()
+
+        self.assertEqual(result, {})
+        self.assertEqual(max_object_id, 0)
+        mock_get_sample.assert_called_once_with(tar_path, empty_ok=True)
 
     @patch.object(RdsDataLoader, "get_sample")
     def test_get_dynamic_object_data_missing_fields(self, mock_get_sample: MagicMock) -> None:

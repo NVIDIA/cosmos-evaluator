@@ -172,9 +172,13 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
             camera_pose = camera_poses[mapped_idx]
             num_objects = len(data_loader.get_object_data_for_frame(mapped_idx, include_static=False))
             if num_objects == 0:
-                self.logger.debug("Skipping frame %s - no object data available", frame_idx)
+                # No ground-truth dynamic objects this frame -- there's nothing to run overlap scoring
+                # against, but segmentation, hallucination detection, and visualization below still need
+                # to run. A clip can legitimately have zero dynamic objects in every frame (e.g. an empty
+                # road), and hallucination detection -- which flags segmented objects unsupported by
+                # ground truth -- is exactly the check that matters most in that case.
+                self.logger.debug("Frame %s has no ground-truth object data", frame_idx)
                 skipped_frames += 1
-                continue
 
             self.profiler.start("frame_processing")
             self.logger.debug(

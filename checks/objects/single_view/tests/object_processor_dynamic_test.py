@@ -105,7 +105,12 @@ class TestObjectProcessorDynamic(unittest.TestCase):
             clip_id=self.clip_id, output_dir=self.temp_dir, config=self.config, model_device="cpu"
         )
         p.overlap_detector = MagicMock()
-        p.overlap_detector.process_class.return_value = ({2: 0.5}, {}, {})
+        # Mirror OverlapDetector's real behavior: nothing to score when frame_objects is empty.
+        p.overlap_detector.process_class.side_effect = (
+            lambda _class_name, _resized_masks, frame_objects, *_args, **_kwargs: (
+                ({2: 0.5}, {}, {}) if frame_objects else ({}, {}, {})
+            )
+        )
         p.seg_model = MagicMock()
         p.seg_model.process_frame.return_value = MagicMock()
         p.seg_model.resize_masks.return_value = MagicMock()
@@ -118,8 +123,8 @@ class TestObjectProcessorDynamic(unittest.TestCase):
         data_loader.CAMERA_RESCALED_RESOLUTION_WIDTH = 640
         data_loader.object_count = 10
 
-        # Provide objects only for mapped indices 0 and 2; 1 has none (skip)
-        # data_loader.get_object_data_for_frame(idx, include_static=False) is used for skipping
+        # Provide objects only for mapped indices 0 and 2; 1 has none (zero ground-truth objects)
+        # data_loader.get_object_data_for_frame(idx, include_static=False) drives scoring, not iteration.
         def get_object_data_side_effect(idx: int, include_static: bool = False, **_kwargs: object) -> dict:
             objects_by_frame: dict[int, dict] = {0: {"t": {}}, 2: {"t": {}}}
             return objects_by_frame.get(idx, {})
@@ -140,10 +145,14 @@ class TestObjectProcessorDynamic(unittest.TestCase):
             track_output_agg=track_output_agg,
         )
         self.assertEqual(skipped, 1)
-        self.assertIn(0, results["processed_frame_ids"])  # first frame processed
-        self.assertIn(2, results["processed_frame_ids"])  # third frame processed
+        self.assertIn(0, results["processed_frame_ids"])  # first frame scored
+        self.assertIn(2, results["processed_frame_ids"])  # third frame scored
+        self.assertNotIn(1, results["processed_frame_ids"])  # second frame had nothing to score
         self.assertFalse(np.isnan(score_matrix[0, 2]))
         self.assertTrue(np.isnan(score_matrix[1, 2]))
+        # Frame 1 (zero ground-truth objects) still runs segmentation/hallucination/visualization --
+        # only overlap scoring is skipped for it.
+        self.assertEqual(p.seg_model.process_frame.call_count, 3)
 
     @patch("checks.objects.single_view.object_processor_dynamic.SceneRasterizer")
     @patch("checks.objects.single_view.object_processor_base.RdsDataLoader")

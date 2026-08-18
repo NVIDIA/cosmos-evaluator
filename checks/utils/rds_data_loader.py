@@ -115,11 +115,15 @@ class RdsDataLoader:
         self.CAMERA_RESCALED_RESOLUTION_HEIGHT = 720
 
     @staticmethod
-    def get_sample(url: str | Path) -> dict[str, Any]:
+    def get_sample(url: str | Path, empty_ok: bool = False) -> dict[str, Any]:
         """Get a single WebDataset sample from a URL with basic auto-decoding.
 
         Args:
             url: Path or string URL to a WebDataset tar shard.
+            empty_ok: When True, a shard with zero samples (e.g. a clip with zero detected
+                dynamic objects, which the converter writes as a tar with no members) returns
+                ``{}`` instead of raising. Off by default since most callers expect a shard to
+                always carry at least the canonical entry.
 
         Returns:
             A mapping representing the sample's decoded items keyed by filename-like strings.
@@ -128,9 +132,13 @@ class RdsDataLoader:
             url = url.as_posix()
 
         # Use shardshuffle=False to suppress warning and since we only read single samples
-        dataset = WebDataset(url, shardshuffle=False).decode()
+        dataset = WebDataset(url, shardshuffle=False, empty_check=not empty_ok).decode()
         try:
             return next(iter(dataset))  # type: ignore[call-overload]
+        except StopIteration:
+            if empty_ok:
+                return {}
+            raise
         finally:
             if hasattr(dataset, "close"):
                 dataset.close()
@@ -253,7 +261,10 @@ class RdsDataLoader:
         """
         max_object_id = 0
         object_file = Path(self.dataset_dir) / self.OBJECT_FOLDER / f"{self.clip_id}.tar"
-        object_data_raw = self.get_sample(object_file)
+        # empty_ok=True: a clip with zero detected dynamic objects across every frame produces a
+        # tar with no members (see parquet_to_cosmos_webdataset.convert_obstacles); that's a valid
+        # "no dynamic objects" result, not a corrupt/unreadable shard.
+        object_data_raw = self.get_sample(object_file, empty_ok=True)
         object_data: dict[int, dict] = {}
         for tar_key, frame_objects in object_data_raw.items():
             if "all_object_info" not in tar_key:

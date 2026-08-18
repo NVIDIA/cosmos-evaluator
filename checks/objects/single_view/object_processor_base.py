@@ -351,7 +351,7 @@ class ObjectProcessorBase:
         self.logger.info("Frame processing complete:")
         self.logger.info("  - Total video frames: %s", total_video_frames)
         self.logger.info("  - Frames with object data: %s", processed_frames)
-        self.logger.info("  - Frames skipped (no objects): %s", skipped_frames)
+        self.logger.info("  - Frames with no ground-truth objects (scoring skipped): %s", skipped_frames)
         self.logger.info(
             "  - Processing rate: %s/%s (%.1f%%)",
             processed_frames,
