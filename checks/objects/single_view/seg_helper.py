@@ -54,6 +54,11 @@ class SegHelper:
         "bicycle": ["bicycle", "rider"],
     }
 
+    # Static background classes Cosmos renders freely from the prompt, with no ground-truth position to
+    # depth-test against. A cuboid region dominated by one of these is indistinguishable from a real
+    # occluder and should not be scored as a missing object (see OverlapDetector's occluder gate).
+    BACKGROUND_OCCLUDER_SEGFORMER_CLASSES: ClassVar[list[str]] = ["building", "wall", "vegetation", "fence", "pole"]
+
     # Cached colormap data (lazy initialization)
     _cached_colormap = None
     _cached_class_label_to_idx = None
@@ -155,14 +160,31 @@ class SegHelper:
         Returns:
             Binary mask for the specified class or class group
         """
+        segformer_classes = SegHelper.CLASS_TO_SEGFORMER_CLASSES.get(class_name, [])
+        return self._combine_segformer_class_masks(segmentation_masks, segformer_classes)
+
+    def get_background_occluder_mask(self, segmentation_masks: torch.Tensor) -> np.ndarray:
+        """
+        Extract binary mask for static background classes that can occlude a projected cuboid.
+
+        Args:
+            segmentation_masks: Segmentation result from process_frame
+
+        Returns:
+            Binary mask covering building/wall/vegetation/fence/pole pixels.
+        """
+        return self._combine_segformer_class_masks(segmentation_masks, SegHelper.BACKGROUND_OCCLUDER_SEGFORMER_CLASSES)
+
+    def _combine_segformer_class_masks(
+        self, segmentation_masks: torch.Tensor, segformer_classes: list[str]
+    ) -> np.ndarray:
+        """Combine binary masks for a list of exact SegFormer class labels into one boolean mask."""
         # Convert segmentation masks to numpy (H, W, C) for color comparisons
         seg_mask_np = segmentation_masks.permute(1, 2, 0).cpu().numpy()
 
         # Initialize combined mask
         combined_mask = np.zeros(seg_mask_np.shape[:2], dtype=bool)
 
-        # Add each SegFormer class corresponding to the high-level class
-        segformer_classes = SegHelper.CLASS_TO_SEGFORMER_CLASSES.get(class_name, [])
         for seg_class in segformer_classes:
             try:
                 target_color = np.array(self.get_class_color(seg_class), dtype=np.uint8)

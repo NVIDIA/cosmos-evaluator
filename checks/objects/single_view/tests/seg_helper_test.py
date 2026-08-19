@@ -231,6 +231,49 @@ class TestSegHelper(unittest.TestCase):
                 # Reset mock for next iteration
                 mock_get_color.reset_mock()
 
+    def test_get_background_occluder_mask_combines_expected_classes(self) -> None:
+        """Test that the background-occluder mask covers building/wall/vegetation/fence/pole pixels."""
+        seg_masks = torch.zeros(3, 100, 100)
+
+        def mock_get_color(class_name: str) -> tuple[int, int, int]:
+            colors = {
+                "building": (70, 70, 70),
+                "wall": (102, 102, 156),
+                "vegetation": (107, 142, 35),
+                "fence": (190, 153, 153),
+                "pole": (153, 153, 153),
+                "road": (128, 64, 128),
+            }
+            if class_name in colors:
+                return colors[class_name]
+            raise ValueError(f"Unknown class: {class_name}")
+
+        with patch.object(self.seg_helper, "get_class_color", side_effect=mock_get_color):
+            mask = self.seg_helper.get_background_occluder_mask(seg_masks)
+
+        # Non-occluder pixels stay False, occluder mask is boolean-shaped like the input.
+        self.assertEqual(mask.shape, (100, 100))
+        self.assertEqual(mask.dtype, bool)
+        self.assertFalse(np.any(mask))
+
+    def test_get_background_occluder_mask_flags_building_pixels(self) -> None:
+        """Test that pixels colored as a background-occluder class are marked True."""
+        seg_masks = torch.zeros(3, 100, 100)
+        seg_masks[0, 5:15, 5:15] = 70
+        seg_masks[1, 5:15, 5:15] = 70
+        seg_masks[2, 5:15, 5:15] = 70  # building color (70, 70, 70)
+
+        def mock_get_color(class_name: str) -> tuple[int, int, int]:
+            colors = {"building": (70, 70, 70)}
+            if class_name in colors:
+                return colors[class_name]
+            raise ValueError(f"Unknown class: {class_name}")
+
+        with patch.object(self.seg_helper, "get_class_color", side_effect=mock_get_color):
+            mask = self.seg_helper.get_background_occluder_mask(seg_masks)
+
+        self.assertTrue(np.any(mask[5:15, 5:15]))
+
     def test_setup_model_calls(self) -> None:
         """Test that setup_model is called with correct parameters."""
         with (

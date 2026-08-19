@@ -22,7 +22,10 @@ segmentation results in each frame.
 Responsibilities
 ----------------
 1) Importance filtering: decide if an object should be evaluated (distance, lanes, etc.).
-2) Occlusion detection: optionally skip objects considered occluded (currently not implemented)
+2) Occlusion detection: skip objects whose projected cuboid is dominated by a generated static-background
+   class (building/wall/vegetation/fence/pole) that Cosmos rendered freely from the prompt with no
+   ground-truth position of its own -- indistinguishable from real occlusion, so left NaN rather than
+   scored 0.0. (Occlusion by dynamic/tracked objects is not modeled.)
 3) Scoring: compute a per-object correspondence score via one of two methods:
    - "ratio"  : overlap_pixels / projected_cuboid_pixels (identical to legacy implementation).
    - "cluster": find all segmentation connected components intersecting the projected cuboid
@@ -59,6 +62,16 @@ class OverlapDetector:
         "motorcycle": 1.0,
         "vehicle": 0.5,
     }
+
+    # Fraction of a projected cuboid's pixels that must fall on static-background classes (building, wall,
+    # vegetation, fence, pole; see SegHelper.get_background_occluder_mask) for the cuboid to be treated as
+    # occluded rather than scored. Cosmos renders background freely from the prompt with no ground-truth
+    # position to depth-test against, so a generated building/tree/fence covering most of the cuboid region
+    # is indistinguishable from a real occluder; scoring it as a 0.0 "object missing" is a false negative.
+    # Hardcoded by design (no config knob) until a tuning need is evident, matching
+    # _DYNAMIC_MIN_IN_FRAME_FRACTION above. Only fires when seg_model exposes background-occluder masks
+    # (the SegFormer-based dynamic path); inert for the CWIP-based static path.
+    _BACKGROUND_OCCLUDER_DOMINANCE_THRESHOLD: ClassVar[float] = 0.5
 
     def __init__(
         self,
@@ -163,6 +176,12 @@ class OverlapDetector:
         # Extract binary segmentation mask for the high-level class from SegHelper.
         class_mask = self.seg_model.get_class_mask(resized_masks, class_name)
 
+        # Background-occluder mask (building/wall/vegetation/fence/pole), used below to distinguish a cuboid
+        # hidden behind a generated static object from a genuinely missing/failed-to-render object. Not every
+        # seg_model exposes this (the CWIP-based static path does not) -- absent it, the gate is inert.
+        get_occluder_mask = getattr(self.seg_model, "get_background_occluder_mask", None)
+        occluder_mask = get_occluder_mask(resized_masks) if callable(get_occluder_mask) else None
+
         # If scoring method is cluster, precompute connected components once on the full class mask to obtain
         # per-pixel labels and per-component stats (bbox, area, centroid). This is reused for every object of this
         # class in the current frame.
@@ -257,6 +276,27 @@ class OverlapDetector:
                     self._aggregate_output(track_output_agg, track_id, tracked_object, "edge_truncated")
                     continue
 
+            # Background-occlusion gate: if a static background class that Cosmos generated with no
+            # ground-truth position (building/wall/vegetation/fence/pole) covers most of the cuboid's
+            # projected region, the object is not scoreable as "missing" -- it's indistinguishable from
+            # occlusion by a real object. Leave the score NaN (matching the existing occluded-object
+            # outcome) rather than 0.0. Best-effort: any failure here falls through to normal scoring.
+            if occluder_mask is not None:
+                try:
+                    projected_mask = self._resolve_projected_mask(
+                        track_id, tracked_object, camera_pose, camera_model, image_width, image_height, scene_rasterizer
+                    )
+                    if projected_mask is not None and projected_mask.sum() > 0:
+                        proj_bool = projected_mask.astype(bool)
+                        denom = int(np.count_nonzero(proj_bool))
+                        occluder_overlap = int(np.count_nonzero(occluder_mask.astype(bool) & proj_bool))
+                        if denom > 0 and (occluder_overlap / denom) >= self._BACKGROUND_OCCLUDER_DOMINANCE_THRESHOLD:
+                            occlusion_filtered_count += 1
+                            self._aggregate_output(track_output_agg, track_id, tracked_object, "background_occluded")
+                            continue
+                except Exception as exc:  # noqa: BLE001 - best-effort gate; on failure, fall through to scoring
+                    self.logger.debug("Background-occluder gate failed for track %s: %s", track_id, exc)
+
             # Score
             # Score each object using the selected method. For cluster, pass the precomputed CC.
             score = self._score_object(
@@ -282,15 +322,10 @@ class OverlapDetector:
                 # Debug bbox
                 if self.debug_enabled and debug_info is not None:
                     try:
-                        # Get projected mask from SceneRasterizer if available
-                        track_id_str = str(track_id)
-                        if scene_rasterizer is not None and scene_rasterizer.has_object(track_id_str):
-                            projected_mask = scene_rasterizer.get_visibility_mask(track_id_str)
-                        else:
-                            geometry = tracked_object["geometry"]
-                            projected_mask, _ = geometry.get_projected_mask(
-                                camera_pose, camera_model, image_width, image_height
-                            )
+                        projected_mask = self._resolve_projected_mask(
+                            track_id, tracked_object, camera_pose, camera_model, image_width, image_height,
+                            scene_rasterizer,
+                        )
                         ys, xs = np.where(projected_mask)
                         if xs.size > 0 and ys.size > 0:
                             x_min = int(xs.min())
@@ -333,6 +368,24 @@ class OverlapDetector:
 
         return scores, filtered_objects, debug_info
 
+    @staticmethod
+    def _resolve_projected_mask(
+        track_id: Any,
+        tracked_object: dict[str, Any],
+        camera_pose: np.ndarray,
+        camera_model: Any,
+        image_width: int,
+        image_height: int,
+        scene_rasterizer: SceneRasterizer | None,
+    ) -> np.ndarray:
+        """Resolve a track's projected/visibility mask, preferring the SceneRasterizer cache."""
+        track_id_str = str(track_id)
+        if scene_rasterizer is not None and scene_rasterizer.has_object(track_id_str):
+            return scene_rasterizer.get_visibility_mask(track_id_str)
+        geometry = tracked_object["geometry"]
+        projected_mask, _ = geometry.get_projected_mask(camera_pose, camera_model, image_width, image_height)
+        return projected_mask
+
     def _score_object(
         self,
         track_id: Any,
@@ -366,13 +419,9 @@ class OverlapDetector:
             Score in [0,1] or None if not scorable (e.g., empty projection)
         """
         try:
-            # Get projected mask from SceneRasterizer if available, otherwise compute directly
-            track_id_str = str(track_id)
-            if scene_rasterizer is not None and scene_rasterizer.has_object(track_id_str):
-                projected_mask = scene_rasterizer.get_visibility_mask(track_id_str)
-            else:
-                geometry = tracked_object["geometry"]
-                projected_mask, _ = geometry.get_projected_mask(camera_pose, camera_model, image_width, image_height)
+            projected_mask = self._resolve_projected_mask(
+                track_id, tracked_object, camera_pose, camera_model, image_width, image_height, scene_rasterizer
+            )
             if projected_mask.sum() == 0:
                 return None
             method = scoring_method.lower() if isinstance(scoring_method, str) else "ratio"

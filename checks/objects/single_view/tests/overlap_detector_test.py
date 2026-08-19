@@ -497,5 +497,96 @@ class TestInFrameGate(unittest.TestCase):
         self.assertEqual(scores[11], 0.8)
 
 
+class TestBackgroundOccluderGate(unittest.TestCase):
+    """Background-occlusion gate: a cuboid dominated by a generated static-background class (building, wall,
+    vegetation, fence, pole) is left NaN and aggregated as ``background_occluded`` instead of being scored,
+    since Cosmos renders that background freely from the prompt with no ground truth to depth-test against."""
+
+    def setUp(self) -> None:
+        self.log = logging.getLogger("overlap_occluder")
+        self.log.addHandler(logging.NullHandler())
+
+    def _make_det(self, occluder_mask: np.ndarray | None) -> OverlapDetector:
+        spec = ["get_class_mask", "get_background_occluder_mask"] if occluder_mask is not None else ["get_class_mask"]
+        seg = MagicMock(spec=spec)
+        seg.get_class_mask.return_value = np.zeros((4, 4), dtype=bool)
+        if occluder_mask is not None:
+            seg.get_background_occluder_mask.return_value = occluder_mask
+        det = OverlapDetector({}, seg, self.log)
+        det.importance_filter = MagicMock()
+        det.importance_filter.config = {"distance_threshold_m": 100.0, "relevant_lanes": []}
+        det.importance_filter.get_importance_attributes.return_value = {
+            "lane": "n/a",
+            "is_oncoming": False,
+            "distance_m": 10.0,
+            "is_important": True,
+        }
+        return det
+
+    @patch("checks.objects.single_view.overlap_detector.OverlapDetector._score_object", return_value=0.9)
+    @patch("checks.objects.single_view.overlap_detector.RdsDataLoader.get_objects_by_class")
+    def test_dominant_occluder_skips_scoring(self, mock_gobc: MagicMock, mock_score: MagicMock) -> None:
+        geom = MagicMock()
+        geom.in_frame_fraction.return_value = 1.0
+        proj = np.zeros((4, 4), dtype=bool)
+        proj[1:3, 1:3] = True  # 4 projected pixels
+        geom.get_projected_mask.return_value = (proj, np.ones((4, 4), dtype=np.float32))
+        mock_gobc.return_value = {5: {"geometry": geom, "object_type": "Car"}}
+
+        occluder_mask = np.zeros((4, 4), dtype=bool)
+        occluder_mask[1:3, 1:3] = True  # fully covers the projected region
+        det = self._make_det(occluder_mask)
+
+        track_agg: dict = {}
+        scores, _filtered, _dbg = det.process_class(
+            "vehicle", MagicMock(), cast(dict[str, Any], {5: {}}), np.eye(4), MagicMock(), 4, 4, track_agg, 0
+        )
+
+        self.assertTrue(np.isnan(cast(dict[int, float], scores)[5]))
+        self.assertEqual(track_agg[5]["output_counts"].get("background_occluded"), 1)
+        mock_score.assert_not_called()
+
+    @patch("checks.objects.single_view.overlap_detector.OverlapDetector._score_object", return_value=0.9)
+    @patch("checks.objects.single_view.overlap_detector.RdsDataLoader.get_objects_by_class")
+    def test_partial_occluder_below_threshold_is_scored(self, mock_gobc: MagicMock, mock_score: MagicMock) -> None:
+        geom = MagicMock()
+        geom.in_frame_fraction.return_value = 1.0
+        proj = np.ones((4, 4), dtype=bool)  # 16 projected pixels
+        geom.get_projected_mask.return_value = (proj, np.ones((4, 4), dtype=np.float32))
+        mock_gobc.return_value = {6: {"geometry": geom, "object_type": "Car"}}
+
+        occluder_mask = np.zeros((4, 4), dtype=bool)
+        occluder_mask[0:1, 0:4] = True  # 4/16 = 0.25, below the 0.5 threshold
+        det = self._make_det(occluder_mask)
+
+        track_agg: dict = {}
+        scores, _filtered, _dbg = det.process_class(
+            "vehicle", MagicMock(), cast(dict[str, Any], {6: {}}), np.eye(4), MagicMock(), 4, 4, track_agg, 0
+        )
+
+        self.assertEqual(cast(dict[int, float], scores)[6], 0.9)
+        mock_score.assert_called_once()
+
+    @patch("checks.objects.single_view.overlap_detector.OverlapDetector._score_object", return_value=0.9)
+    @patch("checks.objects.single_view.overlap_detector.RdsDataLoader.get_objects_by_class")
+    def test_gate_inert_when_seg_model_lacks_occluder_mask(self, mock_gobc: MagicMock, mock_score: MagicMock) -> None:
+        """The CWIP-based static seg_model has no get_background_occluder_mask; the gate must not fire."""
+        geom = MagicMock()
+        geom.in_frame_fraction.return_value = 1.0
+        proj = np.ones((4, 4), dtype=bool)
+        geom.get_projected_mask.return_value = (proj, np.ones((4, 4), dtype=np.float32))
+        mock_gobc.return_value = {7: {"geometry": geom, "object_type": "Car"}}
+
+        det = self._make_det(occluder_mask=None)
+
+        track_agg: dict = {}
+        scores, _filtered, _dbg = det.process_class(
+            "vehicle", MagicMock(), cast(dict[str, Any], {7: {}}), np.eye(4), MagicMock(), 4, 4, track_agg, 0
+        )
+
+        self.assertEqual(cast(dict[int, float], scores)[7], 0.9)
+        mock_score.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
