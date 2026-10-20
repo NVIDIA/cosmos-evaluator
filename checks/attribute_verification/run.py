@@ -48,7 +48,12 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--clip-id", type=str, required=False, default=str(uuid.uuid4()), help="Clip ID for processing")
-    parser.add_argument("--augmented-video-path", type=str, required=True, help="Path to the augmented video file")
+    parser.add_argument(
+        "--augmented-video-path",
+        type=str,
+        required=True,
+        help="Path to the augmented image or video (legacy option name retained for compatibility)",
+    )
 
     # Optional arguments
     parser.add_argument(
@@ -181,6 +186,7 @@ def main() -> None:
         logger.info("Total checks: %s", result.summary.total_checks)
         logger.info("Passed checks: %s", result.summary.passed_checks)
         logger.info("Failed checks: %s", result.summary.failed_checks)
+        logger.info("Errored checks: %s", result.summary.errored_checks)
         logger.info("Checks:")
         for check in result.checks:
             logger.info("\t%s: %s", check.variable, check.passed)

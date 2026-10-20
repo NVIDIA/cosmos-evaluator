@@ -2,6 +2,7 @@ checks/sample_data/0d21d408-ceca-4af6-9c4b-4f6f78ee7459_1727936028200000_0.mp4 f
 checks/sample_data/0d21d408-ceca-4af6-9c4b-4f6f78ee7459_1727936028200000_rgb.mp4 filter=lfs diff=lfs merge=lfs -text
 checks/sample_data/augmented.mp4 filter=lfs diff=lfs merge=lfs -text
 checks/sample_data/camera_front_wide_120fov.mp4 filter=lfs diff=lfs merge=lfs -text
+checks/sample_data/camera_front_wide_120fov.h264.mp4 filter=lfs diff=lfs merge=lfs -text
 checks/sample_data/morning/01ce78ad-9e9a-4df9-95d1-1d50e41a04ce_764657799000_764677799000_0_Morning.30fps.mp4 filter=lfs diff=lfs merge=lfs -text
 checks/sample_data/morning/02167a69-5985-4a32-bcb1-fc8ca0b853b1_147433800000_147453800000_0_Morning.30fps.mp4 filter=lfs diff=lfs merge=lfs -text
 checks/sample_data/morning/rds_hq.zip filter=lfs diff=lfs merge=lfs -text
@@ -10,5 +11,5 @@ checks/sample_data/rds_hq_data.zip filter=lfs diff=lfs merge=lfs -text
 checks/sample_data/rds_hq_single_clip.zip filter=lfs diff=lfs merge=lfs -text
 checks/utils/models/cwip/checkpoints/model.safetensors filter=lfs diff=lfs merge=lfs -text
 checks/utils/models/segformer/cityformer_final_1024_dynamic_input_v11_sim.onnx filter=lfs diff=lfs merge=lfs -text
-third_party/ffmpeg/ffmpeg-8.1.2-lgpl-nvenc-openh264-linux-amd64.tar.gz filter=lfs diff=lfs merge=lfs -text
-third_party/opencv/opencv_python_headless-4.13.0.92+noffmpeg-cp313-cp313-manylinux_2_28_x86_64.whl filter=lfs diff=lfs merge=lfs -text
+third_party/ffmpeg/ffmpeg-9.0.1-lgpl-nvenc-svtav1-linux-amd64.tar.gz filter=lfs diff=lfs merge=lfs -text
+third_party/opencv/opencv_python_headless-4.13.0.92+noffmpeg.noipp-cp313-cp313-manylinux_2_28_x86_64.whl filter=lfs diff=lfs merge=lfs -text

@@ -16,9 +16,9 @@
 #
 # Cosmos Evaluator Database Configuration
 #
-# Local section for the developer-machine PostgreSQL container (cosmos-eval-local-db), auto-launched via
-# DAZEL_RUN_DEPS in cosmos_eval/.dazelrc. The credentials are supplied via the env vars named below, resolved from the
-# host env or ~/.cosmos_evaluator/.env (the same values that seed the container's POSTGRES_USER / POSTGRES_PASSWORD).
+# Local section for the developer-machine PostgreSQL container (cosmos-eval-local-db), auto-launched via DAZEL_RUN_DEPS
+# in .dazelrc. The credentials are supplied via the env vars named below, resolved from the host env or
+# ~/.cosmos_evaluator/.env (the same values that seed the container's POSTGRES_USER / POSTGRES_PASSWORD).
 local:
   host: localhost
   port: 5432

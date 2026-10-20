@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
 sh_binary(
@@ -21,8 +22,22 @@ sh_binary(
     tags = ["manual"],
 )
 
+py_library(
+    name = "bundled_ffmpeg_audit",
+    srcs = ["bundled_ffmpeg_audit.py"],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "ffmpeg_lgpl_tar",
-    srcs = ["ffmpeg-8.1.2-lgpl-nvenc-openh264-linux-amd64.tar.gz"],
+    srcs = ["ffmpeg-9.0.1-lgpl-nvenc-svtav1-linux-amd64.tar.gz"],
+    visibility = ["//visibility:public"],
+)
+
+# LGPL-2.1 written offer for FFmpeg corresponding source, shipped into each checker image's license layer alongside
+# THIRD-PARTY-NOTICES.txt so the offer travels with the binary distribution.
+filegroup(
+    name = "source_offer",
+    srcs = ["SOURCE_OFFER.txt"],
     visibility = ["//visibility:public"],
 )

@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
 py_library(
@@ -25,7 +24,7 @@ py_library(
         "//checks/utils/models/cwip/tools:__pkg__",
         "//checks/utils/models/cwip/tools/tests:__pkg__",
     ],
-    deps = [requirement("torch")],
+    deps = ["@pypi//torch"],
 )
 
 py_binary(
@@ -35,13 +34,22 @@ py_binary(
     visibility = [
         "//checks/objects:__pkg__",
         "//checks/objects/single_view:__pkg__",
+        "//checks/utils/models/cwip/tests:__pkg__",
+        "//checks/utils/models/cwip/tools/tests:__pkg__",
     ],
     deps = [
         ":batch_utils",
         "//checks/utils/models/cwip",
+        "//checks/utils/models/cwip/modules:class_mapping",
+        "//checks/utils/models/cwip/modules:parallelism",
+        "//checks/utils/models/cwip/modules:presence",
         "//checks/utils/models/cwip/visualization:image_video_utils",
+        "//checks/utils/models/cwip/visualization:presence_vis",
+        "//checks/utils/models/cwip/visualization:world_model_utils",
         "//utils:bazel",
-        requirement("torch"),
-        requirement("torchinfo"),
+        "@pypi//numpy",
+        "@pypi//torch",
+        "@pypi//torchinfo",
+        "@pypi//torchvision",
     ],
 )

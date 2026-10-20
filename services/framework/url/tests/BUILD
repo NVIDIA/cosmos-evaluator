@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
@@ -21,15 +20,12 @@ py_test(
     srcs = ["security_test.py"],
     deps = [
         "//services/framework/url:security",
-        requirement("pytest"),
+        "@pypi//pytest",
     ],
 )
 
 py_test(
     name = "expiry_test",
     srcs = ["expiry_test.py"],
-    deps = [
-        "//services/framework/url:expiry",
-        requirement("pytest"),
-    ],
+    deps = ["//services/framework/url:expiry"],
 )

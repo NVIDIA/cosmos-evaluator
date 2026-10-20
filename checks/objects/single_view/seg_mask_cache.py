@@ -17,8 +17,8 @@
 On-disk cache for SegFormer segmentation masks.
 
 Stores per-frame resized segmentation masks so that they can be reused across multiple runs that differ only in world
-model data (e.g. KPI perturbation runs). Each frame is saved as an individual .pt file so that frames can be loaded on
-demand without reading the entire cache into memory.
+model data. Each frame is saved as an individual .pt file so that frames can be loaded on-demand without reading the
+entire cache into memory.
 """
 
 import hashlib
@@ -70,7 +70,7 @@ class SegMaskCache:
         video_hash = hashlib.sha256(str(Path(video_path).resolve()).encode()).hexdigest()[:16]
         self._dir = Path(cache_dir) / video_hash
         self._dir.mkdir(parents=True, exist_ok=True)
-        logger.debug("SegMaskCache initialised at %s for video %r", self._dir, video_path)
+        logger.debug("SegMaskCache initialized at %s for video %r", self._dir, video_path)
 
     def _frame_path(self, frame_idx: int) -> Path:
         return self._dir / f"frame_{frame_idx}.pt"

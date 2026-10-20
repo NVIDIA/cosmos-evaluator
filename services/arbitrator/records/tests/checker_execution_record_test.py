@@ -15,15 +15,29 @@
 
 """Tests for the CheckerExecutionRecord dataclass."""
 
-from datetime import UTC, datetime
 import logging
 import unittest
 from unittest.mock import AsyncMock
 
+from database.api_client import CheckerExecutionWrite
 from services.arbitrator.records.checker_execution_record import CheckerExecutionRecord
 
 # Suppress logging during tests
 logging.getLogger("services.arbitrator.records.checker_execution_record").setLevel(logging.CRITICAL)
+
+_WRITTEN = CheckerExecutionWrite(written=True, existing_status=None)
+
+
+def _api_client(write: CheckerExecutionWrite = _WRITTEN) -> AsyncMock:
+    """A client double whose ``update_checker_execution`` answers with a real outcome object.
+
+    Worth a helper rather than a bare ``AsyncMock``: that returns a truthy stand-in for every attribute, so a record
+    branching on ``write.written`` takes the success path whatever the server would have answered. The branch then
+    has no test covering it while every test still passes.
+    """
+    client = AsyncMock()
+    client.update_checker_execution.return_value = write
+    return client
 
 
 class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
@@ -31,28 +45,24 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
     def test_checker_execution_record_initialization(self) -> None:
         """Test CheckerExecutionRecord initializes with correct default values."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
             checker_name="av.objects_single_view",
             request_json={"camera_name": "front"},
-            version="2.0.0",
-            commit_sha="def456",
         )
 
         self.assertEqual(record.api_client, mock_client)
         self.assertEqual(record.request_id, 42)
         self.assertEqual(record.checker_name, "av.objects_single_view")
         self.assertEqual(record.request_json, {"camera_name": "front"})
-        self.assertEqual(record.version, "2.0.0")
-        self.assertEqual(record.commit_sha, "def456")
         self.assertIsNone(record.execution_id)
         self.assertIsNone(record.camera_name)
 
     async def test_checker_execution_record_save_success(self) -> None:
-        """Test CheckerExecutionRecord.save calls create_checker_execution and sets execution_id."""
-        mock_client = AsyncMock()
+        """save() inserts the row and keeps its id, sending no version: the pod that claims the job stamps its own."""
+        mock_client = _api_client()
         mock_client.create_checker_execution.return_value = 456
 
         record = CheckerExecutionRecord(
@@ -60,25 +70,21 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
             request_id=42,
             checker_name="av.objects_single_view",
             request_json={"camera_name": "front"},
-            version="2.0.0",
-            commit_sha="def456",
         )
         result = await record.save()
 
         self.assertTrue(result)
         self.assertEqual(record.execution_id, 456)
-        mock_client.create_checker_execution.assert_called_once_with(
+        mock_client.create_checker_execution.assert_awaited_once_with(
             request_id=42,
             checker_name="av.objects_single_view",
             request_json={"camera_name": "front"},
-            version="2.0.0",
-            commit_sha="def456",
             camera_name=None,
         )
 
     async def test_checker_execution_record_save_returns_false_when_none(self) -> None:
         """Test CheckerExecutionRecord.save returns False when API returns None."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         mock_client.create_checker_execution.return_value = None
 
         record = CheckerExecutionRecord(
@@ -94,7 +100,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
     async def test_checker_execution_record_save_forwards_camera_name(self) -> None:
         """Per-camera fan-out: camera_name is passed through to the API client."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         mock_client.create_checker_execution.return_value = 789
 
         record = CheckerExecutionRecord(
@@ -102,8 +108,6 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
             request_id=42,
             checker_name="av.egomotion",
             request_json={"video_url": "s3://v.mp4"},
-            version="3.0.0",
-            commit_sha="abc789",
             camera_name="camera_front_wide_120fov",
         )
         result = await record.save()
@@ -111,18 +115,16 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.assertEqual(record.camera_name, "camera_front_wide_120fov")
         self.assertEqual(record.execution_id, 789)
-        mock_client.create_checker_execution.assert_called_once_with(
+        mock_client.create_checker_execution.assert_awaited_once_with(
             request_id=42,
             checker_name="av.egomotion",
             request_json={"video_url": "s3://v.mp4"},
-            version="3.0.0",
-            commit_sha="abc789",
             camera_name="camera_front_wide_120fov",
         )
 
     async def test_checker_execution_record_save_api_error(self) -> None:
         """Test CheckerExecutionRecord.save handles API errors gracefully."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         mock_client.create_checker_execution.side_effect = Exception("API error")
 
         record = CheckerExecutionRecord(
@@ -136,9 +138,28 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result)
         self.assertIsNone(record.execution_id)
 
-    async def test_checker_execution_record_dispatched(self) -> None:
-        """Test CheckerExecutionRecord.dispatched updates status to 'dispatched'."""
-        mock_client = AsyncMock()
+    async def test_checker_execution_record_enqueue_writes_the_payload_the_pod_will_run(self) -> None:
+        """The row's payload replaces the admission-time one, since the pod runs whatever the row holds."""
+        mock_client = _api_client()
+        record = CheckerExecutionRecord(
+            api_client=mock_client,
+            request_id=42,
+            checker_name="av.objects_single_view",
+            request_json={"placeholder": True},
+        )
+        record.execution_id = 456
+
+        result = await record.enqueue({"video_path": "s3://bucket/clip.mp4"})
+
+        self.assertTrue(result)
+        mock_client.update_checker_execution.assert_awaited_once_with(
+            execution_id=456, status="queued", request_json={"video_path": "s3://bucket/clip.mp4"}
+        )
+
+    async def test_checker_execution_record_enqueue_reports_a_failed_write(self) -> None:
+        """The caller has to know: a job whose payload never landed cannot be run by the pod that claims it."""
+        mock_client = _api_client()
+        mock_client.update_checker_execution.side_effect = RuntimeError("database unreachable")
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -147,28 +168,39 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
         )
         record.execution_id = 456
 
-        await record.dispatched()
+        self.assertFalse(await record.enqueue({"clip_id": "abc"}))
 
-        mock_client.update_checker_execution.assert_called_once_with(execution_id=456, status="dispatched")
-
-    async def test_checker_execution_record_queued(self) -> None:
-        """``record.queued()`` flips status back to 'queued' on a 503 rebound."""
-        mock_client = AsyncMock()
+    async def test_checker_execution_record_enqueue_without_a_row_reports_failure(self) -> None:
+        """There is nothing for a pod to claim, so the caller must fail the job rather than wait for one."""
         record = CheckerExecutionRecord(
-            api_client=mock_client,
+            api_client=AsyncMock(),
             request_id=42,
             checker_name="av.objects_single_view",
             request_json={"test": "data"},
         )
+
+        self.assertFalse(await record.enqueue({"clip_id": "abc"}))
+
+    async def test_checker_execution_record_enqueue_on_a_finished_row_is_not_a_failure(self) -> None:
+        """An already-finished job needs no payload, which is the opposite of a job nobody can run.
+
+        Happens when a replica adopts a request and re-offers a job that a pod claimed and finished in the meantime.
+        Reporting it as a failed write would have the caller fail a job that had in fact succeeded.
+        """
+        mock_client = _api_client(CheckerExecutionWrite(written=False, existing_status="success"))
+        record = CheckerExecutionRecord(
+            api_client=mock_client,
+            request_id=42,
+            checker_name="av.objects_single_view",
+            request_json={"placeholder": True},
+        )
         record.execution_id = 456
 
-        await record.queued()
-
-        mock_client.update_checker_execution.assert_called_once_with(execution_id=456, status="queued")
+        self.assertIs(await record.enqueue({"clip_id": "abc"}), True)
 
     async def test_checker_execution_record_skipped(self) -> None:
         """``record.skipped()`` finalizes the row with status 'skipped'."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -185,7 +217,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
     async def test_checker_execution_record_complete(self) -> None:
         """Test CheckerExecutionRecord.complete updates with response and duration_ms."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -200,7 +232,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
             output_metadata={"frames_processed": 100},
         )
 
-        mock_client.update_checker_execution.assert_called_once_with(
+        mock_client.update_checker_execution.assert_awaited_once_with(
             execution_id=456,
             status="success",
             response_json={"success": True, "data": {"score": 0.95}},
@@ -211,7 +243,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
     async def test_checker_execution_record_complete_without_metadata(self) -> None:
         """Test CheckerExecutionRecord.complete works without output_metadata."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -229,7 +261,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
     async def test_checker_execution_record_fail(self) -> None:
         """Test CheckerExecutionRecord.fail updates with error message."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -251,7 +283,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
     async def test_checker_execution_record_timeout(self) -> None:
         """Test CheckerExecutionRecord.timeout updates with timeout status."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -262,7 +294,7 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
 
         await record.timeout(error_message="Request timeout after 600s")
 
-        mock_client.update_checker_execution.assert_called_once_with(
+        mock_client.update_checker_execution.assert_awaited_once_with(
             execution_id=456,
             status="timeout",
             response_json={},
@@ -271,39 +303,13 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
             output_metadata=None,
         )
 
-    async def test_checker_execution_record_accepted_writes_start_time_and_in_progress(self) -> None:
-        """``record.accepted()`` flips status to 'in_progress' AND refines start_time.
+    async def test_checker_execution_record_final_write_refused_on_a_finished_row(self) -> None:
+        """The pod's own account of a job wins over the arbitrator's outside verdict.
 
-        Under the waiting-room design the row's status moves through
-        ``queued -> dispatched -> in_progress -> success/fail/timeout``; the streaming
-        ``accepted`` event is what flips the row to ``in_progress`` (sync rows skip
-        ``in_progress`` entirely and go straight from ``dispatched`` to terminal).
+        Reported as not written so the caller does not record the row as carrying the status it asked for, since it
+        carries the pod's instead.
         """
-        mock_client = AsyncMock()
-        record = CheckerExecutionRecord(
-            api_client=mock_client,
-            request_id=42,
-            checker_name="av.egomotion",
-            request_json={"camera_name": "front"},
-        )
-        record.execution_id = 456
-
-        await record.accepted()
-
-        mock_client.update_checker_execution.assert_called_once()
-        kwargs = mock_client.update_checker_execution.call_args.kwargs
-        self.assertEqual(kwargs["execution_id"], 456)
-        self.assertIsInstance(kwargs["start_time"], datetime)
-        self.assertEqual(kwargs["status"], "in_progress")
-        # No terminal payload — accepted is a partial update on status + start_time only.
-        self.assertNotIn("duration_ms", kwargs)
-        self.assertNotIn("response_json", kwargs)
-        self.assertNotIn("error_message", kwargs)
-        self.assertNotIn("output_metadata", kwargs)
-
-    async def test_checker_execution_record_accepted_uses_provided_timestamp(self) -> None:
-        """An explicit ``timestamp=`` overrides the default ``datetime.now``."""
-        mock_client = AsyncMock()
+        mock_client = _api_client(CheckerExecutionWrite(written=False, existing_status="fail"))
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -312,46 +318,11 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
         )
         record.execution_id = 456
 
-        fixed = datetime(2026, 5, 7, 12, 0, 0, tzinfo=UTC)
-        await record.accepted(timestamp=fixed)
-
-        kwargs = mock_client.update_checker_execution.call_args.kwargs
-        self.assertEqual(kwargs["start_time"], fixed)
-
-    async def test_checker_execution_record_accepted_no_op_without_execution_id(self) -> None:
-        """If ``save()`` failed and ``execution_id`` is None, ``accepted()`` is a no-op."""
-        mock_client = AsyncMock()
-        record = CheckerExecutionRecord(
-            api_client=mock_client,
-            request_id=42,
-            checker_name="av.egomotion",
-            request_json={},
-        )
-        # execution_id intentionally left as None.
-
-        await record.accepted()
-        mock_client.update_checker_execution.assert_not_called()
-
-    async def test_checker_execution_record_accepted_swallows_api_errors(self) -> None:
-        """A DB-side failure on ``record.accepted()`` is logged but never raised."""
-        mock_client = AsyncMock()
-        mock_client.update_checker_execution.side_effect = Exception("DB unreachable")
-
-        record = CheckerExecutionRecord(
-            api_client=mock_client,
-            request_id=42,
-            checker_name="av.egomotion",
-            request_json={},
-        )
-        record.execution_id = 456
-
-        # Must not raise — the streaming dispatcher cannot be aborted by a transient DB blip.
-        await record.accepted()
-        mock_client.update_checker_execution.assert_called_once()
+        self.assertIs(await record.timeout(error_message="Checker exceeded its 5400s budget"), False)
 
     async def test_checker_execution_record_update_no_execution_id(self) -> None:
         """Test CheckerExecutionRecord update methods do nothing when execution_id is None."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         record = CheckerExecutionRecord(
             api_client=mock_client,
             request_id=42,
@@ -359,16 +330,27 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
             request_json={"test": "data"},
         )
 
-        await record.dispatched()
         await record.complete({"result": "ok"}, duration_ms=100)
         await record.fail({"error": "test"}, duration_ms=50)
         await record.timeout("timeout error")
 
-        mock_client.update_checker_execution.assert_not_called()
+        mock_client.update_checker_execution.assert_not_awaited()
+
+    async def test_checker_execution_record_complete_reports_a_landed_write(self) -> None:
+        """The caller records the row as terminal only on the strength of this, so it must reflect the real answer."""
+        record = CheckerExecutionRecord(
+            api_client=_api_client(),
+            request_id=42,
+            checker_name="av.objects_single_view",
+            request_json={"test": "data"},
+        )
+        record.execution_id = 456
+
+        self.assertIs(await record.complete({"result": "ok"}, duration_ms=100), True)
 
     async def test_checker_execution_record_update_api_error(self) -> None:
         """Test CheckerExecutionRecord update methods handle API errors gracefully."""
-        mock_client = AsyncMock()
+        mock_client = _api_client()
         mock_client.update_checker_execution.side_effect = Exception("API error")
 
         record = CheckerExecutionRecord(
@@ -380,10 +362,42 @@ class TestCheckerExecutionRecord(unittest.IsolatedAsyncioTestCase):
         record.execution_id = 456
 
         # Should not raise
-        await record.dispatched()
         await record.complete({"result": "ok"}, duration_ms=100)
         await record.fail({"error": "test"}, duration_ms=50)
         await record.timeout("timeout error")
+
+
+class TestAttach(unittest.IsolatedAsyncioTestCase):
+    """Binding a record to a row that already exists."""
+
+    async def test_an_attached_record_writes_to_the_existing_row(self) -> None:
+        client = _api_client()
+        record = CheckerExecutionRecord.attach(
+            api_client=client,
+            request_id=42,
+            execution_id=456,
+            checker_name="av.egomotion",
+            camera_name="camera_front_wide_120fov",
+        )
+
+        await record.enqueue({"clip_id": "abc"})
+
+        self.assertEqual(record.execution_id, 456)
+        client.create_checker_execution.assert_not_awaited()
+        self.assertEqual(client.update_checker_execution.call_args[1]["execution_id"], 456)
+
+    async def test_the_row_s_own_identity_is_preserved(self) -> None:
+        """A rebuilt record has to keep pointing at the same checker and camera, or its later writes go elsewhere."""
+        record = CheckerExecutionRecord.attach(
+            api_client=AsyncMock(),
+            request_id=42,
+            execution_id=456,
+            checker_name="av.egomotion",
+            camera_name="camera_front_wide_120fov",
+        )
+
+        self.assertEqual(record.checker_name, "av.egomotion")
+        self.assertEqual(record.camera_name, "camera_front_wide_120fov")
 
 
 if __name__ == "__main__":

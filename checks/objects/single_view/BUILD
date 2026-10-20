@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
 py_library(
@@ -22,6 +21,8 @@ py_library(
     visibility = ["//checks/objects/single_view/tests:__pkg__"],
     deps = [
         "//checks/utils:coord_transforms",
+        "//checks/utils:ego_importance",
+        "@pypi//numpy",
     ],
 )
 
@@ -30,18 +31,23 @@ py_library(
     srcs = ["hallucination_detector.py"],
     visibility = ["//checks/objects/single_view/tests:__pkg__"],
     deps = [
+        "//checks/utils:ground_plane",
         "//checks/utils:object_class_names",
         "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@opencv_python_headless",
+        "@pypi//numpy",
     ],
 )
 
 py_library(
     name = "hallucination_tracking",
     srcs = ["hallucination_tracking.py"],
-    visibility = ["//checks/objects/single_view/tests:__pkg__"],
+    visibility = ["//visibility:public"],
     deps = [
-        "//checks/utils:coord_transforms",
+        "//checks/utils:polyline_grouping",
+        "@pypi//numpy",
     ],
 )
 
@@ -53,6 +59,9 @@ py_library(
         ":importance_filter",
         "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@opencv_python_headless",
+        "@pypi//numpy",
     ],
 )
 
@@ -63,7 +72,9 @@ py_library(
     deps = [
         "//checks/utils/models/cwip",
         "//checks/utils/models/cwip/modules:class_mapping",
-        requirement("torch"),
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -76,8 +87,9 @@ py_library(
         "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
         "//checks/utils/models/cwip/modules:class_mapping",
-        requirement("numpy"),
-        requirement("torch"),
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -87,8 +99,9 @@ py_library(
     visibility = ["//checks/objects/single_view/tests:__pkg__"],
     deps = [
         "//checks/utils:segformer",
-        requirement("numpy"),
-        requirement("torch"),
+        "@pypi//numpy",
+        "@pypi//onnxruntime_gpu",
+        "@pypi//torch",
     ],
 )
 
@@ -97,7 +110,7 @@ py_library(
     srcs = ["seg_mask_cache.py"],
     visibility = ["//checks/objects/single_view/tests:__pkg__"],
     deps = [
-        requirement("torch"),
+        "@pypi//torch",
     ],
 )
 
@@ -106,7 +119,7 @@ py_library(
     srcs = ["cwip_inference_cache.py"],
     visibility = ["//checks/objects/single_view/tests:__pkg__"],
     deps = [
-        requirement("torch"),
+        "@pypi//torch",
     ],
 )
 
@@ -120,15 +133,15 @@ py_library(
         ":visualization_helper",
         "//checks/objects:results",
         "//checks/utils:config_manager",
-        "//checks/utils:coord_transforms",
-        "//checks/utils:cuboid",
+        "//checks/utils:frame_rates",
         "//checks/utils:object_class_names",
         "//checks/utils:onnx",
-        "//checks/utils:perturbation_schema",
         "//checks/utils:profiler",
         "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
         "//checks/utils:segformer",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
     ],
 )
 
@@ -143,8 +156,14 @@ py_library(
         ":overlap_detector",
         ":seg_helper",
         ":seg_mask_cache",
-        "//checks/utils:perturbation_schema",
+        "//checks/utils:coord_transforms",
+        "//checks/utils:frame_rates",
+        "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
+        "//utils:cancellation",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
+        "@pypi//onnxruntime_gpu",
     ],
 )
 
@@ -164,13 +183,24 @@ py_library(
         ":object_processor_base",
         ":overlap_detector",
         ":traffic_light_state_checker",
-        "//checks/utils:perturbation_schema",
+        "//checks/utils:frame_rates",
+        "//checks/utils:lane_style",
+        "//checks/utils:object_class_names",
+        "//checks/utils:onnx",
+        "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
         "//checks/utils:video",
-        "//checks/utils/models/cwip",
         "//checks/utils/models/cwip/modules:class_mapping",
+        "//checks/utils/models/cwip/modules:presence",
         "//checks/utils/models/cwip/tools:batch_utils",
+        "//checks/utils/models/cwip/visualization:image_video_utils",
+        "//checks/utils/models/cwip/visualization:metrics_utils",
+        "//checks/utils/models/cwip/visualization:world_model_utils",
         "//utils:bazel",
+        "//utils:cancellation",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -182,7 +212,8 @@ py_library(
         ":object_processor_base",
         ":object_processor_dynamic",
         ":object_processor_static",
-        "//checks/utils:perturbation_schema",
+        "//checks/utils:config_manager",
+        "//checks/utils:onnx",
     ],
 )
 
@@ -195,7 +226,6 @@ py_binary(
         ":api",
         "//checks/utils:cli_common",
         "//checks/utils:config_manager",
-        "//checks/utils:perturbation_schema",
     ],
 )
 
@@ -208,8 +238,9 @@ py_library(
         "//checks/utils:rds_data_loader",
         "//checks/utils:scene_rasterizer",
         "//checks/utils:video",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
         "@opencv_python_headless",
-        requirement("numpy"),
-        requirement("torch"),
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )

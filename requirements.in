@@ -5,29 +5,34 @@
 # forefront of new features and bug fixes.
 #
 # Add new direct (not transitive!) dependencies below (pin versions as needed).
-# Run the command `dazel run //:requirements.update` to update the requirements.txt file.
-# Run the command `dazel test //:requirements.test` to test the requirements.txt file is up-to-date.
+#
+# Run `dazel run //:requirements.update` to update requirements.txt without upgrading versions that meet requirements.
+#
+# Run `dazel run //:requirements.update -- --upgrade` to upgrade to the latest allowed versions.
+#
+# Run `dazel test //:requirements.test` to test the requirements.txt file is up-to-date.
 aioboto3
 aiofiles
 aiohttp
 asyncpg
 attrs>=25.3.0
+azure-core
+azure-storage-blob
 boto3
 botocore
 certifi
 cloudpickle
+docker
 einops
 fastapi
+filelock
 fvcore
-httpx[http2]
+httpx
 huggingface_hub
-hydra-core
 lcov_cobertura
 matplotlib
-minio
-moderngl
-mpire
 multi-storage-client[boto3]
+multidict
 mypy
 numba>=0.57.0
 numpy
@@ -39,25 +44,22 @@ onnxruntime-gpu<1.27.0
 openai>=1.40.0
 pydantic
 pydantic-settings
-pymap3d
-pyproj
 pytest
 pytest-asyncio
 python-dotenv
-python-pycg
 pyyaml
-ray
+safetensors
 scipy
 shapely
-termcolor
+starlette
 testcontainers
 timm>=1.0.15
-torch==2.9.0+cu128
-torchcodec==0.9+cu128
+torch==2.10.0+cu128
 torchinfo>=1.8.0
-torchvision
+torchvision==0.25.0+cu128
 tqdm
 transformers
 trimesh
 uvicorn
 webdataset
+yarl

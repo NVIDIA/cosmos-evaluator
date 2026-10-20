@@ -16,9 +16,9 @@
 import json
 import os
 import tempfile
+import tracemalloc
 from typing import cast
 import unittest
-import unittest.mock
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -41,6 +41,7 @@ from checks.utils.models.cwip.visualization.basic_vis_utils import (
     save_similarity_matrix_with_frame_indices,
     tile_and_save_media,
 )
+from checks.utils.video import SVTAV1_FFMPEG_ARGS
 
 
 class TestTilingOutputMode(unittest.TestCase):
@@ -80,6 +81,50 @@ class TestNormalizeVideoFrames(unittest.TestCase):
 
         self.assertGreaterEqual(normalized.min(), 0.0)
         self.assertLessEqual(normalized.max(), 1.0)
+
+    def test_float32_input_stays_float32_in_every_branch(self) -> None:
+        """Each full-size intermediate is float32, never float64."""
+        rng = np.random.default_rng(0)
+        cases = {
+            "unit": rng.random((4, 8, 8, 3), dtype=np.float32),
+            "signed": rng.random((4, 8, 8, 3), dtype=np.float32) * 2 - 1,
+            "arbitrary": rng.random((4, 8, 8, 3), dtype=np.float32) * 100 - 50,
+            "constant": np.full((4, 8, 8, 3), 7.0, dtype=np.float32),
+        }
+        for name, frames in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_normalize_video_frames(frames).dtype, np.float32)
+
+    def test_peak_allocation_reflects_float32_intermediates(self) -> None:
+        """The [-1, 1] branch peaks at about 3x a float32 input in float32 and about 5x in float64.
+
+        The peak is the scaled array, its clipped copy, and the final cast, all alive at once.
+        """
+        frames = np.random.default_rng(0).random((32, 256, 256, 3), dtype=np.float32) * 2 - 1
+
+        tracemalloc.start()
+        try:
+            _normalize_video_frames(frames)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        self.assertLess(peak, 4.0 * frames.nbytes)
+
+    def test_already_normalized_input_is_returned_unchanged(self) -> None:
+        frames = np.random.default_rng(0).random((4, 8, 8, 3), dtype=np.float32)
+
+        np.testing.assert_array_equal(_normalize_video_frames(frames), frames)
+
+    def test_result_never_aliases_the_input(self) -> None:
+        """The input may share storage with a caller-owned tensor, and callers write into the result."""
+        frames = np.random.default_rng(0).random((4, 8, 8, 3), dtype=np.float32)
+        original = frames.copy()
+
+        normalized = _normalize_video_frames(frames)
+        normalized[:] = 0.0
+
+        np.testing.assert_array_equal(frames, original)
 
 
 class TestExtractFramesFromDataBatch(unittest.TestCase):
@@ -1403,10 +1448,11 @@ class TestSaveSimilarityMatrixNoneScore(unittest.TestCase):
 class TestTileAndSaveMediaVideoMode(unittest.TestCase):
     """Test tile_and_save_media in VIDEO mode with CPU fallback encoding."""
 
-    @unittest.mock.patch(
-        "checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=False
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(SVTAV1_FFMPEG_ARGS),
     )
-    def test_video_mode_cpu_fallback(self, _mock_nvenc: MagicMock) -> None:
+    def test_video_mode_cpu_fallback(self, _mock_encode_args: MagicMock) -> None:
         """Test VIDEO mode encodes with CPU fallback when NVENC is unavailable."""
         num_frames = 2
         H, W = 128, 128

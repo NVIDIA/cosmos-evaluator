@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_library.bzl", "py_library")
 
 py_library(
@@ -26,7 +25,7 @@ py_library(
     name = "config",
     srcs = ["config.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("pydantic")],
+    deps = ["@pypi//pydantic"],
 )
 
 py_library(
@@ -41,11 +40,12 @@ py_library(
         "//services/framework/storage_providers/utils:local",
         "//services/framework/storage_providers/utils:s3",
         "//services/framework/url:security",
-        requirement("aioboto3"),
-        requirement("aiohttp"),
-        requirement("boto3"),
-        requirement("botocore"),
-        requirement("certifi"),
+        "//utils:storage_url",
+        "@pypi//aioboto3",
+        "@pypi//aiofiles",
+        "@pypi//aiohttp",
+        "@pypi//botocore",
+        "@pypi//certifi",
     ],
 )
 
@@ -56,7 +56,6 @@ py_library(
     deps = [
         "//services/framework/protocols:storage_provider",
         "//services/framework/storage_providers/utils:local",
-        requirement("aiohttp"),
     ],
 )
 
@@ -65,11 +64,29 @@ py_library(
     srcs = ["factory.py"],
     visibility = ["//visibility:public"],
     deps = [
+        ":azure_blob_storage_provider",
         ":config",
         ":local_storage_provider",
         ":s3_storage_provider",
         "//services:settings_base",
         "//services/framework/protocols:storage_provider",
         "//utils:s3",
+        "//utils:storage_url",
+    ],
+)
+
+py_library(
+    name = "azure_blob_storage_provider",
+    srcs = ["azure_blob_storage_provider.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":config",
+        ":exceptions",
+        "//services/framework/protocols:storage_provider",
+        "//services/framework/storage_providers/utils:azure",
+        "//services/framework/storage_providers/utils:local",
+        "//services/framework/url:security",
+        "@pypi//azure_core",
+        "@pypi//azure_storage_blob",
     ],
 )

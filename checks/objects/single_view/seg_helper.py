@@ -27,6 +27,7 @@ import logging
 from typing import Any, ClassVar
 
 import numpy as np
+import onnxruntime as ort
 import torch
 
 from checks.utils.segformer import (
@@ -36,6 +37,9 @@ from checks.utils.segformer import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Run-configuration key that makes ONNX Runtime return an arena's unused regions to the driver at the end of the run.
+_ARENA_SHRINKAGE_CONFIG_KEY = "memory.enable_memory_arena_shrinkage"
 
 
 class SegHelper:
@@ -58,12 +62,16 @@ class SegHelper:
     _cached_colormap = None
     _cached_class_label_to_idx = None
 
-    def __init__(self, model_device: str = "cuda"):
+    def __init__(self, model_device: str = "cuda", session: ort.InferenceSession | None = None):
         """
         Initialize the segmentation processor.
 
         Args:
             model_device: Device to run the model on ("cuda" or "cpu")
+            session: An inference session built elsewhere (see :func:`checks.utils.segformer.load_segformer_session`).
+                When provided, this helper creates only its own ``IOBinding`` and initializes no CUDA context, which
+                is what lets several concurrent jobs in one process share a single execution provider. When ``None``,
+                the helper builds and owns a session, which is right for a one-clip-per-process caller such as the CLI.
         """
         self.model_device = model_device
         self.ort_session: Any = None
@@ -72,14 +80,23 @@ class SegHelper:
         self.output_name = None
         self.colormap: dict[int, tuple[int, int, int]] | None = None
         self.class_label_to_idx: dict[str, int] | None = None
+        self._last_input_shape: tuple[int, ...] | None = None
+        self._last_input_dtype: np.dtype[Any] | None = None
 
         # Initialize the model
-        self._setup_model()
+        self._setup_model(session)
 
-    def _setup_model(self) -> None:
+    def _setup_model(self, session: ort.InferenceSession | None = None) -> None:
         """Set up the segmentation model and related components."""
-        # Setup ONNX model with reduced logging
-        self.ort_session, self.io_binding = setup_model(model_device=self.model_device, verbose=False)
+        if session is None:
+            # Setup ONNX model with reduced logging
+            self.ort_session, self.io_binding = setup_model(model_device=self.model_device, verbose=False)
+        else:
+            # A binding of our own is required rather than merely cheaper: ``process_frame`` rebinds and reads it, so
+            # two jobs sharing one binding would overwrite each other's inputs and silently return the wrong masks.
+            # Creating one allocates no device memory and initializes no CUDA context -- the session already did both.
+            self.ort_session = session
+            self.io_binding = session.io_binding()
         self.input_name = self.ort_session.get_inputs()[0].name
         self.output_name = self.ort_session.get_outputs()[0].name
 
@@ -125,6 +142,8 @@ class SegHelper:
         """
         # Convert frame to numpy for ONNX inference
         image_np_array = frame.cpu().numpy()
+        self._last_input_shape = image_np_array.shape
+        self._last_input_dtype = image_np_array.dtype
 
         # Clear previous bindings to release GPU memory from prior inference
         self.io_binding.clear_binding_inputs()
@@ -143,6 +162,42 @@ class SegHelper:
 
         # Get segmentation masks
         return get_masks(output[0], frame.shape[1:])
+
+    def release_arena_memory(self) -> None:
+        """Return the CUDA arena regions that no inference is using to the driver.
+
+        The arena of the CUDA execution provider grows but does not shrink of its own accord: a region freed by a
+        finished inference stays reserved for the life of the process and is reused only by a request that fits within
+        it. When concurrent jobs share a session their requests interleave, the free space fragments across regions, and
+        the arena eventually reaches ``gpu_mem_limit`` with no region large enough for the next request. ONNX Runtime
+        releases unused regions only at the end of a run that requests it, so this runs one inference on a zero-valued
+        input of the most recent input's shape and dtype with that request attached. Regions holding memory of another
+        job's in-flight inference are retained.
+
+        Intended to be called once per job, after its last inference. This helper's bindings are cleared first so that
+        the last output does not pin its region. Nothing runs if the session has no CUDA execution provider or if no
+        inference has run since the previous release. A failure is logged rather than raised: it leaves the arena as it
+        was, and it must not replace the outcome of the job that called it.
+        """
+        self.io_binding.clear_binding_inputs()
+        self.io_binding.clear_binding_outputs()
+
+        input_shape = self._last_input_shape
+        self._last_input_shape = None
+        if input_shape is None:
+            return
+
+        cuda_options = self.ort_session.get_provider_options().get("CUDAExecutionProvider")
+        if cuda_options is None:
+            return
+
+        run_options = ort.RunOptions()
+        run_options.add_run_config_entry(_ARENA_SHRINKAGE_CONFIG_KEY, f"gpu:{cuda_options['device_id']}")
+        zero_input = np.zeros(input_shape, dtype=self._last_input_dtype)
+        try:
+            self.ort_session.run([self.output_name], {self.input_name: zero_input}, run_options)
+        except Exception:
+            logger.warning("Failed to release unused SegFormer arena memory", exc_info=True)
 
     def get_class_mask(self, segmentation_masks: torch.Tensor, class_name: str) -> np.ndarray:
         """

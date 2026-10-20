@@ -27,6 +27,7 @@ import onnxruntime as ort
 
 import checks.utils.onnx
 from checks.utils.onnx import clear_gpu_memory, configure_onnx_logging, get_inference_session
+from utils.gpu import GpuUnavailableError
 
 
 class TestConfigureOnnxLogging(unittest.TestCase):
@@ -127,6 +128,14 @@ class TestClearGpuMemory(unittest.TestCase):
 class TestGetInferenceSession(unittest.TestCase):
     """Test cases for get_inference_session function."""
 
+    # Abridged from the failure that prompted this behaviour, kept verbatim in the parts that matter: the classifier
+    # matches on text, so a fabricated message would prove nothing about the real one.
+    CUBLAS_FAILURE_MESSAGE = (
+        "[ONNXRuntimeError] : 1 : FAIL : Exception during initialization: "
+        "/onnxruntime_src/onnxruntime/core/providers/cuda/cuda_call.cc:122 CUBLAS failure 14: an internal operation "
+        "failed ; GPU=0 ; expr=cublasCreate(&cublas_handle_);"
+    )
+
     def setUp(self) -> None:
         """Set up test fixtures."""
         self.temp_dir = tempfile.mkdtemp()
@@ -168,7 +177,7 @@ class TestGetInferenceSession(unittest.TestCase):
                 "CUDAExecutionProvider",
                 {
                     "arena_extend_strategy": "kSameAsRequested",
-                    "gpu_mem_limit": 16 * 1024 * 1024 * 1024,  # 16GB
+                    "gpu_mem_limit": 32 * 1024 * 1024 * 1024,  # 32GB
                     "cudnn_conv_algo_search": "HEURISTIC",
                     "cudnn_conv1d_pad_to_nc1d": True,
                     "do_copy_in_default_stream": True,
@@ -222,15 +231,32 @@ class TestGetInferenceSession(unittest.TestCase):
         self.assertEqual(sess_options.log_severity_level, 0)  # Verbose
 
     @patch("onnxruntime.InferenceSession")
-    def test_get_inference_session_fallback_to_cpu(self, mock_inference_session: MagicMock) -> None:
-        """Test fallback to CPU when CUDA session creation fails."""
+    def test_cuda_init_failure_raises_rather_than_falling_back(self, mock_inference_session: MagicMock) -> None:
+        """A CUDA provider that will not initialize must fail loudly, because the silent fallback hid a broken pod.
+
+        The fallback used to be unconditional, so a replica whose ``cublasCreate`` failed once returned a working
+        CPU session, reported itself healthy, and went on claiming GPU jobs it could only serve at a small fraction
+        of the expected rate. Asserting the call count as well as the exception, since the point is that no CPU
+        session is built at all.
+        """
+        mock_inference_session.side_effect = Exception(self.CUBLAS_FAILURE_MESSAGE)
+
+        with self.assertRaises(GpuUnavailableError) as context:
+            get_inference_session(self.model_path, verbose=False)
+
+        self.assertIn(self.model_path, str(context.exception))
+        self.assertEqual(mock_inference_session.call_count, 1)
+
+    @patch("onnxruntime.InferenceSession")
+    def test_cuda_init_failure_falls_back_when_explicitly_allowed(self, mock_inference_session: MagicMock) -> None:
+        """Test fallback to CPU when CUDA session creation fails and the caller opted in."""
         # First call raises exception, second call succeeds
         mock_session = MagicMock()
         mock_session.get_providers.return_value = ["CPUExecutionProvider"]
 
-        mock_inference_session.side_effect = [Exception("CUDA failed"), mock_session]
+        mock_inference_session.side_effect = [Exception(self.CUBLAS_FAILURE_MESSAGE), mock_session]
 
-        result = get_inference_session(self.model_path, verbose=False)
+        result = get_inference_session(self.model_path, verbose=False, allow_cpu_fallback=True)
 
         # Should return the CPU session
         self.assertEqual(result, mock_session)
@@ -242,6 +268,33 @@ class TestGetInferenceSession(unittest.TestCase):
         second_call_args = mock_inference_session.call_args_list[1]
         providers = second_call_args[1]["providers"]
         self.assertEqual(providers, ["CPUExecutionProvider"])
+
+    @patch("onnxruntime.InferenceSession")
+    def test_non_cuda_failure_is_not_blamed_on_the_gpu(self, mock_inference_session: MagicMock) -> None:
+        """Asking for CUDA must not turn every failure into a GPU verdict.
+
+        A missing model file or an unsupported opset fails in exactly the same place as a CUDA initialization
+        failure. Translating those would let a packaging mistake trip the GPU health latch and cost a replica, so
+        only recognizably-CUDA failures are translated and the rest propagate untouched.
+        """
+        mock_inference_session.side_effect = Exception("Load model failed: invalid protobuf")
+
+        with self.assertRaises(Exception) as context:
+            get_inference_session(self.model_path, verbose=False)
+
+        self.assertNotIsInstance(context.exception, GpuUnavailableError)
+        self.assertEqual(mock_inference_session.call_count, 1)
+
+    @patch("onnxruntime.InferenceSession")
+    def test_cpu_device_failure_propagates_unchanged(self, mock_inference_session: MagicMock) -> None:
+        """With CPU requested there is no GPU to blame and no fallback to make, so the original error survives."""
+        mock_inference_session.side_effect = Exception(self.CUBLAS_FAILURE_MESSAGE)
+
+        with self.assertRaises(Exception) as context:
+            get_inference_session(self.model_path, model_device="cpu", verbose=False)
+
+        self.assertNotIsInstance(context.exception, GpuUnavailableError)
+        self.assertEqual(mock_inference_session.call_count, 1)
 
     @patch("onnxruntime.InferenceSession")
     @patch("onnxruntime.SessionOptions")
@@ -328,8 +381,12 @@ class TestGetInferenceSession(unittest.TestCase):
         # Negative smoke test: a bad path must raise rather than silently succeed. The concrete type is
         # onnxruntime.capi.onnxruntime_pybind11_state.NoSuchFile, which lives in a private pybind module not
         # worth coupling the test to, so we assert on the broad base here.
-        with self.assertRaises(Exception):  # noqa: B017
+        with self.assertRaises(Exception) as context:
             get_inference_session(nonexistent_path)
+
+        # Unmocked companion to test_non_cuda_failure_is_not_blamed_on_the_gpu: the message is whatever the real
+        # runtime produces, so this pins the classifier against actual ONNX Runtime output rather than a fixture.
+        self.assertNotIsInstance(context.exception, GpuUnavailableError)
 
 
 if __name__ == "__main__":

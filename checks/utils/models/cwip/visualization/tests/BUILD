@@ -13,17 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
     name = "basic_vis_utils_test",
     srcs = ["basic_vis_utils_test.py"],
     deps = [
+        "//checks/utils:video",
         "//checks/utils/models/cwip/visualization:basic_vis_utils",
-        requirement("numpy"),
-        requirement("torch"),
-        requirement("pytest"),
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -33,7 +32,7 @@ py_test(
     tags = ["gpu"],
     deps = [
         "//checks/utils/models/cwip/visualization:basic_vis_utils",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -41,14 +40,10 @@ py_test(
     name = "image_video_utils_test",
     srcs = ["image_video_utils_test.py"],
     deps = [
+        "//checks/utils:video",
         "//checks/utils/models/cwip/visualization:image_video_utils",
-        requirement("numpy"),
-        requirement("torch"),
-        requirement("pytest"),
-        "@opencv_python_headless",
-        requirement("torchcodec"),
-        requirement("torchvision"),
-        requirement("tqdm"),
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -57,8 +52,9 @@ py_test(
     srcs = ["image_video_utils_gpu_test.py"],
     tags = ["gpu"],
     deps = [
+        "//checks/utils:video",
         "//checks/utils/models/cwip/visualization:image_video_utils",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -66,11 +62,10 @@ py_test(
     name = "feature_vis_utils_test",
     srcs = ["feature_vis_utils_test.py"],
     deps = [
+        "//checks/utils/models/cwip/visualization:basic_vis_utils",
         "//checks/utils/models/cwip/visualization:feature_vis_utils",
-        requirement("numpy"),
-        requirement("torch"),
-        requirement("pytest"),
-        "@opencv_python_headless",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -80,9 +75,8 @@ py_test(
     deps = [
         "//checks/utils/models/cwip/modules:class_mapping",
         "//checks/utils/models/cwip/visualization:patch_vis_utils",
-        requirement("numpy"),
-        requirement("torch"),
-        requirement("pytest"),
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -92,10 +86,7 @@ py_test(
     deps = [
         "//checks/utils/models/cwip/modules:class_mapping",
         "//checks/utils/models/cwip/visualization:metrics_utils",
-        "//checks/utils/models/cwip/visualization:patch_vis_utils",
-        requirement("numpy"),
-        requirement("torch"),
-        requirement("pytest"),
+        "@pypi//torch",
     ],
 )
 
@@ -104,17 +95,23 @@ py_test(
     srcs = ["feature_similarity_utils_test.py"],
     deps = [
         "//checks/utils/models/cwip/visualization:feature_similarity_utils",
-        requirement("torch"),
+        "@pypi//torch",
     ],
 )
 
 py_test(
     name = "world_model_utils_test",
     srcs = ["world_model_utils_test.py"],
+    deps = ["//checks/utils/models/cwip/visualization:world_model_utils"],
+)
+
+py_test(
+    name = "presence_vis_test",
+    srcs = ["presence_vis_test.py"],
     deps = [
-        "//checks/utils/models/cwip/visualization:world_model_utils",
-        requirement("numpy"),
-        requirement("torch"),
-        requirement("pytest"),
+        "//checks/utils/models/cwip/modules:presence",
+        "//checks/utils/models/cwip/visualization:presence_vis",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )

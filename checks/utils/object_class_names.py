@@ -13,7 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Canonical object class names shared by object checks and decision-tree logic."""
+"""Canonical object class names, and matching helpers, shared by the object checks and the object-level metrics
+library in :mod:`kpi.automotive`.
+
+The matching helpers exist because the same object travels under several spellings: the RDS annotation calls it
+``"TrafficLight"``, the checker config calls it ``"traffic_light"``, and a hallucination track's ``class`` field
+carries whichever label the detector emitted. :func:`object_class_matches` collapses all of them onto one
+comparison so callers never spell out an alias list.
+"""
+
+from typing import Any
 
 OBJECT_CLASS_TO_RDS_TYPES: dict[str, tuple[str, ...]] = {
     "vehicle": ("Automobile", "Car", "Truck", "Vehicle", "Bus", "Train"),
@@ -32,3 +41,25 @@ OBJECT_CLASS_TO_RDS_TYPES: dict[str, tuple[str, ...]] = {
 def class_name_to_rds_label(class_name: str) -> str:
     """Convert a snake_case check class name to its canonical PascalCase RDS label."""
     return "".join(word.capitalize() for word in class_name.split("_"))
+
+
+def normalize_object_class_name(class_name: Any) -> str:
+    """Normalize snake_case, kebab-case, and PascalCase object class names for matching."""
+    return "".join(ch for ch in str(class_name or "").lower() if ch.isalnum())
+
+
+def object_class_aliases(class_name: str) -> frozenset[str]:
+    """Return known class-name aliases for a high-level check class."""
+    aliases = {class_name, class_name_to_rds_label(class_name)}
+    aliases.update(OBJECT_CLASS_TO_RDS_TYPES.get(class_name, ()))
+    return frozenset(aliases)
+
+
+def object_class_matches(class_name: Any, expected_class_name: str) -> bool:
+    """Return whether ``class_name`` matches ``expected_class_name`` across AG/RDS naming styles."""
+    normalized_class = normalize_object_class_name(class_name)
+    if not normalized_class:
+        return False
+    return normalized_class in {
+        normalize_object_class_name(alias) for alias in object_class_aliases(expected_class_name)
+    }

@@ -453,7 +453,7 @@ class DockerInstance:
         """Run a subprocess while forwarding SIGINT/SIGTERM to the in-container bazel server.
 
         Without this the bazel server keeps running in the persistent dazel container after the local client dies
-        (orphaned actions, leaked GPU memory, CI cancels that take >30s to actually stop work). On cancel we issue a
+        (orphaned actions, leaked GPU memory, cancels that take >30s to actually stop work). On cancel we issue a
         `bazel shutdown` against the container so the in-flight action gets cleanly cancelled, then let the local
         subprocess exit naturally.
 
@@ -598,6 +598,37 @@ class DockerInstance:
                 [self.docker_command, "inspect", "--format={{.NetworkSettings.Networks}}", self.instance_name]
             )
             is_running = self.network in result.stdout.strip()
+
+        # Treat a container created without `--gpus` as stale when this invocation asks for one. Devices can only be
+        # attached at `docker run` time and none of the checks above look at them, so a container left behind by a
+        # `DAZEL_GPUS="" dazel ...` invocation would otherwise be handed to one that needs a GPU, where every CUDA call
+        # inside fails with cudaErrorNoDevice.
+        #
+        # This keys on what the creating invocation asked for rather than probing real GPU access, which diverges by
+        # host: where the nvidia runtime is the daemon default, the CUDA image's NVIDIA_VISIBLE_DEVICES grants the GPU
+        # with no DeviceRequests at all, so a probe would accept there what it rejects under a runc default. Such hosts
+        # pay one recreation and then settle, and no per-invocation `docker exec` is needed.
+        #
+        # The converse is deliberately allowed: a container holding GPUs serves a GPU-less command fine, and tearing it
+        # down would make alternating GPU and GPU-less invocations recreate it every time. Devices that were requested
+        # but have stopped working - usually a host driver upgrade leaving NVML broken inside long-lived containers -
+        # are caught by _nvidia_container_runtime_check in tools/env_setup.sh.
+        if is_running and self.gpus:
+            result = self._run_capture(
+                [self.docker_command, "inspect", "--format={{json .HostConfig.DeviceRequests}}", self.instance_name]
+            )
+            try:
+                device_requests = json.loads(result.stdout.strip()) or []
+            except json.JSONDecodeError:
+                # Same reasoning as the Binds fallback above: unparseable output means we can't confirm the container is
+                # usable, so classify it as stale and recreate rather than crash.
+                logger.warning(
+                    "docker inspect returned non-JSON DeviceRequests for %s: %r; treating as stale",
+                    self.instance_name,
+                    result.stdout,
+                )
+                device_requests = []
+            is_running = bool(device_requests)
         return is_running
 
     def _run_silent_command(self, command: str, ignore_output: bool = False) -> int:
@@ -715,9 +746,9 @@ class DockerInstance:
     def _start_run_deps(self) -> int:
         """Start each `RunDep` sidecar that isn't already running, then wait for its ready probe.
 
-        Idempotent: a dep whose container is already running and reports the expected image is left alone. Composes only
-        the network with the parent container (no workspace bind, no bazel cache, no `-w`); each dep can carry its own
-        dep-specific env+volumes.
+        Idempotent: a dep whose container is already running and reports the expected image is left alone; one running a
+        different image is recreated from the configured image. Composes only the network with the parent container (no
+        workspace bind, no bazel cache, no `-w`); each dep can carry its own dep-specific env+volumes.
         """
         for dep in self.run_deps:
             if not self._dep_is_running(dep):
@@ -744,11 +775,38 @@ class DockerInstance:
         return self._run_argv(argv)
 
     def _dep_is_running(self, dep: RunDep) -> bool:
-        """Idempotency check - is `dep.name` listed in `docker ps`?"""
+        """Idempotency check - is `dep.name` running, started from `dep.image`?
+
+        Both have to match. A container carrying the name but a different image warns and returns False, leaving the
+        caller to recreate it. `docker ps` reports an image ID in place of a tag once that tag no longer resolves to
+        the running image, which compares unequal for the same effect.
+        """
         result = self._run_capture(
-            [self.docker_command, "ps", "--no-trunc", "--filter", f"name=^{dep.name}$", "--format", "{{.Names}}"]
+            [
+                self.docker_command,
+                "ps",
+                "--no-trunc",
+                "--filter",
+                f"name=^{dep.name}$",
+                "--format",
+                "{{.Names}}\t{{.Image}}",
+            ]
         )
-        return dep.name in result.stdout.splitlines()
+        for line in result.stdout.splitlines():
+            name, _, image = line.partition("\t")
+            if name != dep.name:
+                continue
+            if image == dep.image:
+                return True
+            logger.warning(
+                "Run dependency '%s' is running image '%s' but '%s' is expected; recreating it "
+                "(volume data is preserved).",
+                dep.name,
+                image,
+                dep.image,
+            )
+            return False
+        return False
 
     def _wait_for_ready_probe(self, dep: RunDep) -> int:
         """Block until `dep.ready_probe.cmd` succeeds, the container dies, or we time out.
@@ -1086,12 +1144,44 @@ def _update_requirements_txt(di: DockerInstance) -> int:
 
     logger.info("requirements.txt is out of sync, updating...")
 
-    rc = di.send_command(["run", "//:requirements.update", "--", "--upgrade"])
+    rc = di.send_command(["run", "//:requirements.update"])
     if rc:
         logger.error("ERROR: Failed to update requirements.txt with exit code %d", rc)
         return rc
 
     logger.info("requirements.txt updated successfully!")
+    return 0
+
+
+def _update_gazelle_manifest(di: DockerInstance) -> int:
+    """Update the Gazelle pip manifest (gazelle_python.yaml) if it's out of sync with requirements.txt.
+
+    Uses the :gazelle_python_manifest.test target to check whether the manifest needs regenerating. Must run
+    after _update_requirements_txt: the manifest's integrity hash is derived from requirements.txt, so the
+    requirements file must be in its final state first.
+
+    Args:
+        di: DockerInstance object
+
+    Returns:
+        Exit code (0 on success or if no update needed)
+    """
+    # Test if the manifest is in sync - suppress output since we expect it may fail
+    logger.info("Checking if gazelle python manifest is in sync...")
+    test_result = di.send_command(["test", "//:gazelle_python_manifest.test", "--test_output=errors"])
+
+    if test_result == 0:
+        # Already in sync, nothing to do
+        return 0
+
+    logger.info("gazelle python manifest is out of sync, updating...")
+
+    rc = di.send_command(["run", "//:gazelle_python_manifest.update"])
+    if rc:
+        logger.error("ERROR: Failed to update gazelle python manifest with exit code %d", rc)
+        return rc
+
+    logger.info("gazelle python manifest updated successfully!")
     return 0
 
 
@@ -1134,7 +1224,7 @@ def _run_linter(di: DockerInstance, args: list[str], fix_mode: bool = False) -> 
     # has already printed a colored summary block explaining what remains, and the caller (dazel lint / dazel fix)
     # prints its own status message right after. Logging an additional `ERROR: Linter failed` line here would (a)
     # mislead the user into thinking the linter itself crashed and (b) make the combined summary scroll past the
-    # final visible line. We still propagate the non-zero rc to the caller so CI fails appropriately. Genuine
+    # final visible line. We still propagate the non-zero rc to the caller so the invoking build fails. Genuine
     # linter failures (Bazel build errors, missing tools, etc.) come back with a different exit code and do still
     # get the explicit ERROR log.
     if rc and rc != 1:
@@ -1172,9 +1262,9 @@ def main() -> int:
         if rc == 0:
             logger.info("Lint command completed successfully!")
         elif rc == 1:
-            # Mirror the fix path's "with remaining violations" wording so CI logs are consistent and so the
-            # combined summary block above isn't followed by a silent non-zero exit. rc is still propagated so
-            # CI fails as expected.
+            # Mirror the fix path's "with remaining violations" wording so the logs are consistent and so the
+            # combined summary block above isn't followed by a silent non-zero exit. rc is still propagated so the
+            # invoking build fails as expected.
             logger.error("Lint command completed with violations. Please fix them and re-run.")
         return rc
 
@@ -1182,6 +1272,11 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "fix":
         # Update requirements.txt if out of sync with requirements.in
         rc = _update_requirements_txt(di)
+        if rc:
+            return rc
+
+        # Refresh the Gazelle pip manifest after requirements.txt (its integrity hash derives from requirements.txt)
+        rc = _update_gazelle_manifest(di)
         if rc:
             return rc
 

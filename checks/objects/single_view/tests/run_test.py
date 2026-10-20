@@ -15,13 +15,14 @@
 
 """Unit tests for run.py CLI script."""
 
+import json
 import logging
 import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 import zipfile
 
 from checks.objects.single_view.run import main, parse_args, validate_args
@@ -117,6 +118,59 @@ class TestObjectsRun(unittest.TestCase):
                 except (RuntimeError, ValueError, ImportError) as e:
                     self.fail(f"main() raised an exception: {e}")
 
+    def test_objects_run_direct_camera_only(self) -> None:
+        """Run the static checker end-to-end in camera-only mode: omitting --world_video_path selects it.
+
+        Exercises the full camera-only path (CWIP camera-only inference, type-head presence mask, static scoring) and
+        asserts it produces a static ``results.json`` with a populated score matrix.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            rds_extracted_dir = os.path.join(temp_dir, "rds_hq")
+            os.makedirs(rds_extracted_dir, exist_ok=True)
+            with zipfile.ZipFile(self.rds_zip_path, "r") as zf:
+                safe_members = [name for name in zf.namelist() if not name.startswith("/") and ".." not in name]
+                zf.extractall(rds_extracted_dir, members=safe_members)
+
+            output_dir = os.path.join(temp_dir, "output")
+            os.makedirs(output_dir)
+
+            test_args = [
+                "run.py",
+                "--input_data",
+                rds_extracted_dir,
+                "--clip_id",
+                "ba3d3d1c-2eaf-4e0d-8b6e-f3f5b0c4cf80_26015042000",
+                "--camera_name",
+                "camera_front_wide_120fov",
+                "--video_path",
+                self.video_path,
+                # Deliberately no --world_video_path: this selects camera-only static.
+                "--output_dir",
+                output_dir,
+                "--verbose",
+                "INFO",
+                "--trial",
+                "5",
+                "--model_device",
+                "cuda",
+            ]
+
+            with patch.object(sys, "argv", test_args):
+                try:
+                    main()
+                except SystemExit as e:
+                    if e.code != 0:
+                        self.fail(f"main() exited with non-zero code: {e.code}")
+                except (RuntimeError, ValueError, ImportError) as e:
+                    self.fail(f"main() raised an exception: {e}")
+
+            static_results = list(Path(output_dir).rglob("*static*results*.json"))
+            self.assertGreater(len(static_results), 0, f"No static results.json generated in {output_dir}")
+            with open(static_results[0]) as f:
+                static_data = json.load(f)
+            # Camera-only static processing must have actually scored frames, not fallen through the empty-matrix path.
+            self.assertGreater(static_data.get("processed_frames", 0), 0, "Camera-only static run scored no frames")
+
     def test_argument_parsing(self) -> None:
         """Test that CLI arguments are parsed correctly."""
 
@@ -152,11 +206,10 @@ class TestObjectsRun(unittest.TestCase):
             self.assertEqual(args.output_dir, "/path/to/output")
             self.assertEqual(args.verbose, "DEBUG")
             self.assertEqual(args.trial, 10)
-            self.assertIsNone(args.perturbation_spec)
 
-    def test_perturbation_spec_parsed(self) -> None:
-        """Test that --perturbation_spec is parsed correctly."""
-        test_args = [
+    def test_validate_args_rejects_missing_world_video(self) -> None:
+        """Test that validate_args returns False when the world video file does not exist."""
+        base_args = [
             "run.py",
             "--input_data",
             "/data",
@@ -168,69 +221,12 @@ class TestObjectsRun(unittest.TestCase):
             "/vid.mp4",
             "--output_dir",
             "/out",
-            "--perturbation_spec",
-            "/path/to/spec.yaml",
         ]
-        with patch.object(sys, "argv", test_args):
-            args = parse_args()
-            self.assertEqual(args.perturbation_spec, "/path/to/spec.yaml")
-
-    def test_validate_args_rejects_missing_perturbation_spec(self) -> None:
-        """Test that validate_args returns False when perturbation spec file does not exist."""
-        test_args = [
-            "run.py",
-            "--input_data",
-            "/data",
-            "--clip_id",
-            "clip1",
-            "--camera_name",
-            "cam",
-            "--video_path",
-            "/vid.mp4",
-            "--output_dir",
-            "/out",
-            "--perturbation_spec",
-            "/nonexistent/spec.yaml",
-        ]
-        with patch.object(sys, "argv", test_args):
-            args = parse_args()
-            self.assertFalse(validate_args(args))
-
-    def test_main_exits_on_clip_id_mismatch(self) -> None:
-        """Test that main() exits with code 1 when perturbation spec clip_id does not match --clip_id."""
-        with tempfile.NamedTemporaryFile(suffix=".yaml", delete=False) as f:
-            spec_path = f.name
-
-        try:
-            mock_spec = MagicMock()
-            mock_spec.clip_id = "different_clip"
-
-            test_args = [
-                "run.py",
-                "--input_data",
-                "/data",
-                "--clip_id",
-                "clip1",
-                "--camera_name",
-                "cam",
-                "--video_path",
-                "/vid.mp4",
-                "--output_dir",
-                "/out",
-                "--perturbation_spec",
-                spec_path,
-            ]
-            with (
-                patch.object(sys, "argv", test_args),
-                patch("checks.objects.single_view.run.validate_paths", return_value=True),
-                patch("checks.objects.single_view.run.load_config", return_value={"av.objects_single_view": {}}),
-                patch("checks.objects.single_view.run.load_perturbation_file", return_value=mock_spec),
-            ):
-                with self.assertRaises(SystemExit) as cm:
-                    main()
-                self.assertEqual(cm.exception.code, 1)
-        finally:
-            os.unlink(spec_path)
+        with patch.object(sys, "argv", [*base_args, "--world_video_path", "/nonexistent/world.mp4"]):
+            self.assertFalse(validate_args(parse_args()))
+        # Omitting the world video is valid — the static check then runs camera-only.
+        with patch.object(sys, "argv", base_args):
+            self.assertTrue(validate_args(parse_args()))
 
 
 if __name__ == "__main__":

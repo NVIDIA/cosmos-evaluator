@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//services:local_ports.bzl", "LOCAL_PORTS")
@@ -23,10 +22,9 @@ py_test(
     name = "settings_test",
     srcs = ["settings_test.py"],
     deps = [
-        "//services:settings_base",
         "//services/database:settings",
         "//utils:environment",
-        requirement("pydantic"),
+        "@pypi//pydantic",
     ],
 )
 
@@ -35,7 +33,7 @@ py_test(
     srcs = ["auth_test.py"],
     deps = [
         "//services/database:auth",
-        requirement("fastapi"),
+        "@pypi//fastapi",
     ],
 )
 
@@ -45,7 +43,22 @@ py_test(
     deps = [
         "//services/database:service",
         "//services/database:settings",
-        requirement("asyncpg"),
+        "//services/database/queries:orchestration",
+    ],
+)
+
+py_test(
+    name = "response_contract_test",
+    srcs = ["response_contract_test.py"],
+    deps = [
+        "//database:api_models",
+        "//services/database:rest_api_common",
+        "//services/database:settings",
+        "//services/database/queries:orchestration",
+        "//services/framework/response_formatters:json_response_formatter",
+        "@pypi//fastapi",
+        "@pypi//httpx",  # keep: runtime backend for starlette/fastapi TestClient, not a static import
+        "@pypi//pydantic",
     ],
 )
 
@@ -53,13 +66,15 @@ py_test(
     name = "rest_api_test",
     srcs = ["rest_api_test.py"],
     deps = [
-        "//services:settings_base",
         "//services:utils",
         "//services/database:app",
         "//services/database:rest_api",
+        "//services/database:rest_api_common",
+        "//services/database:service",
         "//services/database:settings",
-        requirement("fastapi"),
-        requirement("httpx"),
+        "//services/database/queries:orchestration",
+        "@pypi//fastapi",
+        "@pypi//httpx",  # keep: runtime backend for starlette/fastapi TestClient, not a static import
     ],
 )
 
@@ -83,7 +98,7 @@ py_test(
         "no-coverage",
     ],
     deps = [
-        "//utils:bazel",
-        requirement("testcontainers"),
+        "//utils:container_images",
+        "@pypi//testcontainers",
     ],
 )

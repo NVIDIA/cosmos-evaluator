@@ -19,8 +19,11 @@ Module for the hallucination checker.
 This module handles the detection of hallucinations in the augmented video.
 """
 
+from itertools import zip_longest
 import logging
 import os
+import threading
+from time import perf_counter
 from typing import Any
 
 from pydantic import BaseModel
@@ -31,6 +34,7 @@ from checks.utils.frame_processing import compute_dynamic_mask, ensure_same_size
 from checks.utils.multistorage import download_if_remote
 from checks.utils.types import DynParams
 from checks.utils.video import VideoDecodeError, iter_video_frames
+from utils.cancellation import ProcessingCancelled, check_cancelled
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,16 @@ class HallucinationResult(BaseModel):
     total_frames: int
     total_hallucinated_dynamic_pixels: int
     total_augmented_dynamic_pixels: int
+    duration_seconds: float
+
+    @property
+    def output_dir(self) -> str | None:
+        """Always ``None``: this check reports pixel counts and writes no artifacts for a transport to upload.
+
+        A property rather than a field so the answer stays out of the serialized result, which is recorded on the job
+        row and read by callers who have no interest in the transport's cleanup contract.
+        """
+        return None
 
 
 class HallucinationProcessor:
@@ -108,13 +122,21 @@ class HallucinationProcessor:
         self.logger.addHandler(console_handler)
         self.logger.info("Logging level set to: %s", verbose)
 
-    def process(self, clip_id: str, original_video_path: str, augmented_video_path: str) -> HallucinationResult:
+    def process(
+        self,
+        clip_id: str,
+        original_video_path: str,
+        augmented_video_path: str,
+        cancel_event: threading.Event | None = None,
+    ) -> HallucinationResult:
         """
         Check for hallucinated motion in augmented video.
 
         Args:
             original_video_path: Path to original video
             augmented_video_path: Path to augmented video
+            cancel_event: Optional cooperative-cancellation event polled once per frame pair; when set, the loop
+                raises ``ProcessingCancelled``. ``None`` disables cancellation (local CLI).
 
         Returns:
             HallucinationResult: Result of the hallucination check
@@ -124,10 +146,12 @@ class HallucinationProcessor:
             - total_frames: Number of frames processed
             - total_hallucinated_pixels: Total hallucinated pixels
             - total_augmented_dynamic_pixels: Total dynamic pixels in augmented video
+            - duration_seconds: Elapsed processing time, including input download and decoding
         """
         self.logger.info("Starting hallucination check...")
         self.logger.debug("Original video: %s", original_video_path)
         self.logger.debug("Augmented video: %s", augmented_video_path)
+        start_time = perf_counter()
 
         params = DynParams(
             grad_thresh=self.grad_thresh,
@@ -150,7 +174,7 @@ class HallucinationProcessor:
                 temp_files.append(aug_path)
 
             # Decode videos via the vendored LGPL ffmpeg binary (cv2.VideoCapture replacement, so cv2 ships no bundled
-            # ffmpeg). The generators advance in lockstep and stop at the shorter stream; closing them kills ffmpeg.
+            # ffmpeg). The generators advance in lockstep over their shared frames; closing them kills ffmpeg.
             orig_frames = iter_video_frames(orig_path)
             aug_frames = iter_video_frames(aug_path)
 
@@ -191,11 +215,38 @@ class HallucinationProcessor:
                 total_aug = 0
                 frame_count = 1
 
-                while True:
-                    fo = next(orig_frames, None)
-                    fa = next(aug_frames, None)
+                for fo, fa in zip_longest(orig_frames, aug_frames):
+                    # Once per frame pair, which is the only loop long enough to matter: a full clip is thousands of
+                    # iterations of mask computation, and an abandoned job that runs it out holds a slot the whole time.
+                    check_cancelled(cancel_event)
 
                     if fo is None or fa is None:
+                        # Count the first surplus frame already pulled by zip_longest plus the remaining tail. The
+                        # unmatched frames are deliberately not compared, but the mismatch should be visible to users.
+                        extra_o = 0 if fo is None else 1
+                        while True:
+                            check_cancelled(cancel_event)
+                            try:
+                                next(orig_frames)
+                            except StopIteration:
+                                break
+                            extra_o += 1
+
+                        extra_a = 0 if fa is None else 1
+                        while True:
+                            check_cancelled(cancel_event)
+                            try:
+                                next(aug_frames)
+                            except StopIteration:
+                                break
+                            extra_a += 1
+                        self.logger.warning(
+                            "Hallucination check: input/output frame counts differ "
+                            "(compared %s aligned frames; %s extra input + %s extra output frame(s) ignored).",
+                            frame_count,
+                            extra_o,
+                            extra_a,
+                        )
                         break
 
                     fa = ensure_same_size(fa, (h, w))
@@ -240,7 +291,14 @@ class HallucinationProcessor:
                 total_frames=frame_count,
                 total_hallucinated_dynamic_pixels=total_h,
                 total_augmented_dynamic_pixels=total_aug,
+                duration_seconds=perf_counter() - start_time,
             )
+
+        except ProcessingCancelled:
+            # An expected outcome, not a fault: the job was abandoned or the pod is shutting down. Logged without a
+            # traceback so it does not read as a failure of the check.
+            self.logger.info("Hallucination check cancelled before completion")
+            raise
 
         except Exception:
             self.logger.exception("Error during hallucination check")

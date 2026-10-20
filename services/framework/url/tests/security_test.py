@@ -20,6 +20,7 @@ by patching ``socket.getaddrinfo`` so the tests stay hermetic.
 """
 
 import socket as _socket
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -170,4 +171,4 @@ class TestCheckUrlSecurity:
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))

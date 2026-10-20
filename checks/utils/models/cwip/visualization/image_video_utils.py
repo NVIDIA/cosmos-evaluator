@@ -19,7 +19,6 @@ import logging
 import os
 import random
 import subprocess
-import threading
 import time
 from typing import IO, Any, TypedDict, cast
 
@@ -27,15 +26,17 @@ import cv2
 import numpy as np
 import torch
 import torch.distributed as dist
-from torchcodec.decoders import VideoDecoder
 from torchvision.transforms import v2
 from tqdm import tqdm
 
-# Cached NVDEC (GPU) decode status for torchcodec: None = not tested, True = NVDEC works,
-# False = NVDEC unusable so use CPU decoding for the rest of the process. Guarded by ``_nvdec_lock`` because the
-# check-then-act probe/latch runs from concurrent service threads (decode work is dispatched via run_in_executor).
-_nvdec_usable: bool | None = None
-_nvdec_lock = threading.Lock()
+from checks.utils.video import (
+    SVTAV1_FFMPEG_ARGS,
+    SequentialFrameReader,
+    VideoDecodeError,
+    get_video_encode_args,
+    get_video_fps,
+    get_video_frame_count,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,22 +57,28 @@ class WorldCameraVideoPairResult(TypedDict):
     :func:`_preprocess_camera_only_with_black_world`.
 
     Fields:
-        world_video: World stream frames, shape ``(N, C, H, W)``, dtype float in ``[0, 1]`` before transforms.
+        world_video: World stream frames, shape ``(N, C, H, W)``, dtype float in ``[0, 1]`` before transforms. ``None``
+            on the camera-only fallback when ``materialize_black_world=False`` — a caller that forwards
+            ``world_image=None`` has no use for a full-resolution black tensor, so it is not allocated.
         camera_video: Camera stream frames, same shape convention as ``world_video``.
         world_fps: Reported frames per second of the world video.
         camera_fps: Reported frames per second of the camera video.
         num_frames: Number of frames after sampling (``N``).
         camera_frame_indices: Decoder indices used for the camera stream.
         world_frame_indices: Decoder indices used for the world stream.
+        logical_frame_indices: Index on the shared timeline for each sampled frame. ``camera_frame_indices`` and
+            ``world_frame_indices`` are this projected onto each stream's own rate, so a caller that needs to map
+            an output frame back to clip time reads this rather than re-deriving it from the two rates.
     """
 
-    world_video: torch.Tensor
+    world_video: torch.Tensor | None
     camera_video: torch.Tensor
     world_fps: float
     camera_fps: float
     num_frames: int
     camera_frame_indices: list[int]
     world_frame_indices: list[int]
+    logical_frame_indices: list[int]
 
 
 def _normalize_sample_method(
@@ -93,59 +100,25 @@ def _normalize_sample_method(
     return WorldCameraVideoPairSampleMethod(sample_method)
 
 
-def _open_torchcodec_decoder(path: str) -> VideoDecoder:
-    """Open a torchcodec :class:`~torchcodec.decoders.VideoDecoder`, preferring NVDEC then falling back to CPU.
-
-    Uses GPU (NVDEC) decoding when a CUDA device is available and NVDEC has not already been marked unusable for
-    this process. On the first GPU open it sanity-decodes frame ``0`` to validate the pipeline; if that (or the
-    open itself) raises, the process-global ``_nvdec_usable`` flag latches to ``False`` and decoding falls back to
-    ``device="cpu"`` for this and all subsequent opens.
+def _probe_video_metadata(path: str) -> tuple[float, int]:
+    """Probe a video's frame rate and frame count with the vendored ffprobe.
 
     Args:
         path: Filesystem path to the video file.
 
     Returns:
-        A :class:`~torchcodec.decoders.VideoDecoder` bound to the GPU (NVDEC) or CPU backend.
+        Tuple ``(fps, total_frame_count)``.
+
+    Raises:
+        VideoDecodeError: If the file is missing, or either value cannot be determined.
     """
-    global _nvdec_usable
-    # Hold the lock across the decision, one-time probe, and latch so reads/writes of ``_nvdec_usable`` stay
-    # consistent across threads. This serializes only decoder *construction* (and the first-open probe); the heavy
-    # multi-frame decode happens in callers via ``get_frames_at``, outside this lock.
-    with _nvdec_lock:
-        use_cuda = torch.cuda.is_available() and _nvdec_usable is not False
-        device = "cuda" if use_cuda else "cpu"
-        try:
-            decoder = VideoDecoder(path, num_ffmpeg_threads=0, device=device)
-            if device == "cuda" and _nvdec_usable is None:
-                # Sanity-decode a frame to confirm NVDEC actually works (e.g. catches AV_PIX_FMT_CUDA mismatches).
-                decoder.get_frames_at([0])
-                _nvdec_usable = True
-            return decoder
-        except (NotImplementedError, RuntimeError) as e:
-            if device != "cuda":
-                raise
-            _nvdec_usable = False
-            logger.warning(
-                "NVDEC decode failed (%s); falling back to CPU torchcodec for all subsequent decoding in this process.",
-                e,
-            )
-            return VideoDecoder(path, num_ffmpeg_threads=0, device="cpu")
-
-
-def _open_video_reader(path: str) -> tuple[VideoDecoder, float, int]:
-    """Open a single video with torchcodec (NVDEC when available, CPU fallback otherwise).
-
-    Args:
-        path: Filesystem path to the video file.
-
-    Returns:
-        Tuple ``(decoder, fps, total_frame_count)`` where ``decoder`` is a
-        :class:`~torchcodec.decoders.VideoDecoder`, ``fps`` is average FPS, and ``total_frame_count`` is the
-        number of frames.
-    """
-    decoder = _open_torchcodec_decoder(path)
-    # torchcodec types ``metadata.average_fps``/``num_frames`` as Optional; the decoder validates them.
-    return decoder, cast(float, decoder.metadata.average_fps), cast(int, decoder.metadata.num_frames)
+    fps = get_video_fps(path)
+    if fps is None:
+        raise VideoDecodeError(f"Could not determine FPS for video: {path}")
+    total_frames = get_video_frame_count(path)
+    if total_frames is None:
+        raise VideoDecodeError(f"Could not determine frame count for video: {path}")
+    return fps, total_frames
 
 
 def _sample_frame_indices_single_stream(
@@ -178,67 +151,80 @@ def _sample_frame_indices_single_stream(
     Raises:
         ValueError: If the sampling method is invalid and ``invalid_fallback_uniform`` is ``False``.
     """
-    if invalid_fallback_uniform:
-        try:
-            sm = _normalize_sample_method(sample_method)
-        except ValueError:
-            sm = WorldCameraVideoPairSampleMethod.UNIFORM
-    else:
+    try:
         sm = _normalize_sample_method(sample_method)
+    except ValueError:
+        if not invalid_fallback_uniform:
+            raise
+        sm = WorldCameraVideoPairSampleMethod.UNIFORM
     if num_frames == -1:
-        n = effective_total_frames
-        return n, list(range(n)), sm
+        return effective_total_frames, list(range(effective_total_frames)), sm
     n = min(num_frames, effective_total_frames)
     rng = random.Random(seed) if seed is not None else random
     if sm == WorldCameraVideoPairSampleMethod.MIXED:
         other_methods = [m for m in WorldCameraVideoPairSampleMethod if m != WorldCameraVideoPairSampleMethod.MIXED]
         sm = rng.choice(other_methods)
-    if sm == WorldCameraVideoPairSampleMethod.UNIFORM:
-        frame_indices = [int(i * (effective_total_frames / n)) for i in range(n)]
-    elif sm == WorldCameraVideoPairSampleMethod.RANDOM:
-        frame_indices = rng.sample(range(effective_total_frames), n)
-    elif sm == WorldCameraVideoPairSampleMethod.FIRST:
-        frame_indices = list(range(n))
-    elif sm == WorldCameraVideoPairSampleMethod.LAST:
-        frame_indices = list(range(effective_total_frames - n, effective_total_frames))
-    elif sm == WorldCameraVideoPairSampleMethod.MIDDLE:
-        frame_indices = list(
-            range(
-                (effective_total_frames - n) // 2,
-                (effective_total_frames - n) // 2 + n,
-            )
-        )
-    elif invalid_fallback_uniform:
-        frame_indices = [int(i * (effective_total_frames / n)) for i in range(n)]
-        sm = WorldCameraVideoPairSampleMethod.UNIFORM
-    else:
-        raise ValueError(f"Invalid sample method: {sm}")
+    match sm:
+        case WorldCameraVideoPairSampleMethod.UNIFORM:
+            frame_indices = [int(i * (effective_total_frames / n)) for i in range(n)]
+        case WorldCameraVideoPairSampleMethod.RANDOM:
+            frame_indices = rng.sample(range(effective_total_frames), n)
+        case WorldCameraVideoPairSampleMethod.FIRST:
+            frame_indices = list(range(n))
+        case WorldCameraVideoPairSampleMethod.LAST:
+            frame_indices = list(range(effective_total_frames - n, effective_total_frames))
+        case WorldCameraVideoPairSampleMethod.MIDDLE:
+            start = (effective_total_frames - n) // 2
+            frame_indices = list(range(start, start + n))
+        case _:
+            raise ValueError(f"Unhandled sample method: {sm}")
     return n, frame_indices, sm
 
 
-def _decode_video_frames_to_tensor(decoder: VideoDecoder, frame_indices: list[int]) -> torch.Tensor:
-    """Decode the given frame indices to a float tensor.
+def _decode_video_frames_to_tensor(video_path: str, frame_indices: Sequence[int]) -> torch.Tensor:
+    """Decode the given frame indices of a video to a float tensor.
+
+    Backed by :class:`~checks.utils.video.SequentialFrameReader`, so an in-order walk (the production case, where
+    ``num_frames=-1`` asks for every frame) costs exactly one ffmpeg child. Only indices that move backwards --
+    reachable via ``sample_method="random"`` -- restart the decoder.
+
+    The reader yields BGR ``uint8`` HWC frames, matching cv2; this function converts to the RGB CHW float contract
+    the CWIP model expects.
 
     Args:
-        decoder: ``torchcodec.decoders.VideoDecoder`` instance.
-        frame_indices: Zero-based frame indices to decode, in order.
+        video_path: Filesystem path to the video file.
+        frame_indices: Zero-based frame indices to decode.
 
     Returns:
         Tensor of shape ``(N, C, H, W)`` with values in ``[0, 1]`` (uint8 source scaled by ``1/255``).
+
+    Raises:
+        VideoDecodeError: If ``frame_indices`` is empty or any requested frame cannot be read.
     """
-    return decoder.get_frames_at(frame_indices).data.float() / 255.0
+    if not frame_indices:
+        raise VideoDecodeError(f"No frames requested from {video_path}")
+
+    frames: list[np.ndarray] = []
+    with SequentialFrameReader(video_path) as reader:
+        for idx in frame_indices:
+            frame = reader.read(idx)
+            if frame is None:
+                raise VideoDecodeError(f"Could not read frame {idx} from {video_path}")
+            frames.append(frame)
+
+    # (N, H, W, 3) BGR -> (N, 3, H, W) RGB. ascontiguousarray materializes the reversed/transposed view, which
+    # torch.from_numpy requires (it rejects negative strides).
+    bgr_nhwc = np.stack(frames)
+    rgb_nchw = np.ascontiguousarray(bgr_nhwc[..., ::-1].transpose(0, 3, 1, 2))
+    return torch.from_numpy(rgb_nchw).float() / 255.0
 
 
-def _open_world_camera_decoders(
+def _probe_world_camera_metadata(
     world_video_path: str,
     camera_video_path: str,
     verbose: bool,
-) -> tuple[VideoDecoder, VideoDecoder, float, float, int, int]:
-    """Open both videos with torchcodec (NVDEC when available, CPU fallback otherwise).
-
-    The shared :func:`_open_torchcodec_decoder` helper prefers GPU (NVDEC) decoding, sanity-decodes frame ``0`` on
-    the first GPU open to validate the pipeline, and latches to CPU decoding for the rest of the process if NVDEC
-    fails.
+) -> tuple[float, float, int, int]:
+    """Probe frame rate and frame count for both streams.
 
     Args:
         world_video_path: Path to the world (e.g. multiview) video.
@@ -246,15 +232,17 @@ def _open_world_camera_decoders(
         verbose: If ``True``, log basic stream statistics (module logger).
 
     Returns:
-        Tuple ``(world_decoder, camera_decoder, world_fps, camera_fps, world_total_frames, camera_total_frames)``.
+        Tuple ``(world_fps, camera_fps, world_total_frames, camera_total_frames)``.
+
+    Raises:
+        VideoDecodeError: If either stream's metadata cannot be determined.
     """
-    world_decoder, world_fps, world_total_frames = _open_video_reader(world_video_path)
-    camera_decoder, camera_fps, camera_total_frames = _open_video_reader(camera_video_path)
+    world_fps, world_total_frames = _probe_video_metadata(world_video_path)
+    camera_fps, camera_total_frames = _probe_video_metadata(camera_video_path)
     if verbose:
-        logger.info("Using torchcodec VideoDecoder")
         logger.info("World video: %s frames at %.2f FPS", world_total_frames, world_fps)
         logger.info("Camera video: %s frames at %.2f FPS", camera_total_frames, camera_fps)
-    return world_decoder, camera_decoder, world_fps, camera_fps, world_total_frames, camera_total_frames
+    return world_fps, camera_fps, world_total_frames, camera_total_frames
 
 
 def to_uint8(x: np.ndarray) -> np.ndarray:
@@ -273,10 +261,74 @@ def to_uint8(x: np.ndarray) -> np.ndarray:
     # Store the original max value to avoid double-checking
     # Use 1.5 instead of 1.0 in case of pixel values are slightly greater than 1.0
     original_max = x.max()
-    x = np.clip(x, 0, 1) if original_max <= 1.5 else np.clip(x, 0, 255)
-    result = (x * 255).astype(np.uint8) if original_max <= 1.5 else x.astype(np.uint8)
+    normalized = original_max <= 1.5
+
+    # Converted chunk-wise into a preallocated result: the whole-array form ``(np.clip(x, 0, 1) * 255).astype`` holds
+    # two full-size float temporaries at once, 2.25x a float32 input before the cast completes.
+    high = 1.0 if normalized else 255.0
+    if x.ndim == 0:
+        scaled = np.clip(x, 0, high) * 255.0 if normalized else np.clip(x, 0, high)
+        return scaled.astype(np.uint8)
+
+    result = np.empty(x.shape, dtype=np.uint8)
+    # Only a float input can hold its clipped, rescaled values in its own dtype. Clipping a bool mask into a bool buffer
+    # raises, and a narrow integer overflows on ``* 255``, so every non-float input goes through a float32 scratch.
+    scratch_dtype = x.dtype if np.issubdtype(x.dtype, np.floating) else np.dtype(np.float32)
+    # The 8 MB budget is measured against the scratch, not the input, so a narrow input dtype cannot enlarge it.
+    row_bytes = max(int(np.prod(x.shape[1:], dtype=np.int64)) * scratch_dtype.itemsize, 1)
+    chunk_rows = max(1, int(8 * 1024 * 1024 // row_bytes))
+    scratch = np.empty((min(chunk_rows, x.shape[0]), *x.shape[1:]), dtype=scratch_dtype)
+
+    for start in range(0, x.shape[0], chunk_rows):
+        stop = min(start + chunk_rows, x.shape[0])
+        window = scratch[: stop - start]
+        np.clip(x[start:stop], 0, high, out=window)
+        if normalized:
+            np.multiply(window, 255.0, out=window)
+        # The values are already clipped into range, so the narrowing cast cannot wrap.
+        np.copyto(result[start:stop], window, casting="unsafe")
 
     return result
+
+
+def draw_topright_lines(
+    frame: np.ndarray,
+    lines: Sequence[str],
+    *,
+    font_scale: float = 0.6,
+    thickness: int = 2,
+    y_start: int = 25,
+    y_spacing: int = 25,
+    margin: int = 10,
+    text_color: tuple[int, int, int] = (255, 255, 255),
+    outline_color: tuple[int, int, int] = (0, 0, 0),
+) -> None:
+    """Draw right-aligned, outlined text lines in the top-right corner of a single ``uint8`` RGB frame, in place.
+
+    Each line is right-aligned ``margin`` px from the right edge and stacked vertically starting at baseline
+    ``y_start`` with ``y_spacing`` px between baselines. Text is drawn in ``text_color`` over a thicker
+    ``outline_color`` stroke (``thickness + 2``) so it stays legible over arbitrary imagery. Shared by the
+    visualization label/overlay helpers, which all drew this same stacked top-right text loop.
+
+    Args:
+        frame: ``(H, W, 3)`` ``uint8`` RGB frame, mutated in place.
+        lines: Text lines to draw, top to bottom.
+        font_scale: OpenCV ``FONT_HERSHEY_SIMPLEX`` scale.
+        thickness: Foreground stroke thickness (the outline uses ``thickness + 2``).
+        y_start: Baseline y of the first line.
+        y_spacing: Vertical spacing between consecutive baselines.
+        margin: Right-edge margin in pixels.
+        text_color: Foreground color (frames here are RGB).
+        outline_color: Outline color.
+    """
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    _h, w = frame.shape[:2]
+    for i, text in enumerate(lines):
+        (text_w, _text_h), _baseline = cv2.getTextSize(text, font, font_scale, thickness)
+        x = w - text_w - margin
+        y = y_start + i * y_spacing
+        cv2.putText(frame, text, (x, y), font, font_scale, outline_color, thickness + 2)
+        cv2.putText(frame, text, (x, y), font, font_scale, text_color, thickness)
 
 
 def tiled_frames_generator(
@@ -373,157 +425,9 @@ def tiled_frames_generator(
     logger.info("[FRAMES] Finished generating all %s frames", num_frames)
 
 
-# H.264 NVENC max resolution per dimension on most GPUs; HEVC NVENC supports up to 8192x8192
+# H.264 NVENC max resolution per dimension on most GPUs. Encoded output is capped to this unconditionally so the
+# result stays within the hardware encoder's reach at every tier.
 H264_NVENC_MAX_DIM = 4096
-
-# Cache NVENC availability check results per codec
-_NVENC_AVAILABLE_CACHE: dict[str, bool] = {}
-
-
-def _check_nvenc_available(codec: str = "h264_nvenc") -> bool:
-    """Check if an NVENC hardware encoder is available and usable via ffmpeg.
-
-    Results are cached per ``codec`` in :data:`_NVENC_AVAILABLE_CACHE`. Performs a short test encode, not only
-    ``ffmpeg -encoders`` listing (which can list encoders without a working GPU).
-
-    Args:
-        codec: NVENC codec to probe, e.g. ``h264_nvenc`` or ``hevc_nvenc``.
-
-    Returns:
-        ``True`` if the test encode succeeds, else ``False`` (also on timeout or unexpected errors).
-    """
-    if codec in _NVENC_AVAILABLE_CACHE:
-        return _NVENC_AVAILABLE_CACHE[codec]
-
-    try:
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=256x256:d=0.1",
-                "-vcodec",
-                codec,
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        _NVENC_AVAILABLE_CACHE[codec] = result.returncode == 0
-        if _NVENC_AVAILABLE_CACHE[codec]:
-            logger.info("NVIDIA %s hardware encoder detected and available", codec)
-        else:
-            if "No capable devices found" in result.stderr or "Cannot load" in result.stderr:
-                logger.warning("NVIDIA %s hardware encoder not available (no compatible GPU found)", codec)
-            else:
-                logger.warning("NVIDIA %s hardware encoder not available: %s", codec, result.stderr.strip())
-        return _NVENC_AVAILABLE_CACHE[codec]
-    except subprocess.TimeoutExpired:
-        logger.warning("%s availability check timed out", codec)
-        _NVENC_AVAILABLE_CACHE[codec] = False
-        return False
-    except Exception as e:  # noqa: BLE001 - codec probe is best-effort; treat any failure as unavailable
-        logger.warning("Failed to check %s availability: %s", codec, e)
-        _NVENC_AVAILABLE_CACHE[codec] = False
-        return False
-
-
-def _select_nvenc_codec(width: int, height: int) -> str:
-    """Select NVENC H.264 vs HEVC based on output resolution.
-
-    H.264 NVENC is limited to :data:`H264_NVENC_MAX_DIM` per dimension on most GPUs; HEVC NVENC supports larger
-    dimensions (see module constants).
-
-    Args:
-        width: Video width in pixels.
-        height: Video height in pixels.
-
-    Returns:
-        ``h264_nvenc`` or ``hevc_nvenc``.
-    """
-    if width > H264_NVENC_MAX_DIM or height > H264_NVENC_MAX_DIM:
-        return "hevc_nvenc"
-    return "h264_nvenc"
-
-
-CPU_FALLBACK_CODECS = [
-    ("libopenh264", ["-b:v", "2M"]),
-    ("mpeg4", ["-q:v", "5"]),
-]
-
-_CPU_CODEC_AVAILABLE_CACHE: dict[str, bool] = {}
-
-
-def _check_cpu_codec_available(codec: str) -> bool:
-    """Check if a CPU video encoder is available in the local ffmpeg build.
-
-    Results are cached per ``codec`` in :data:`_CPU_CODEC_AVAILABLE_CACHE`.
-
-    Args:
-        codec: ffmpeg video encoder name (e.g. ``libx264``, ``mpeg4``).
-
-    Returns:
-        ``True`` if a minimal test encode succeeds, else ``False``.
-    """
-    if codec in _CPU_CODEC_AVAILABLE_CACHE:
-        return _CPU_CODEC_AVAILABLE_CACHE[codec]
-
-    try:
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=64x64:d=0.04",
-                "-vcodec",
-                codec,
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        available = result.returncode == 0
-        _CPU_CODEC_AVAILABLE_CACHE[codec] = available
-        if available:
-            logger.info("[VIDEO] CPU encoder '%s' is available", codec)
-        else:
-            logger.warning("[VIDEO] CPU encoder '%s' not available: %s", codec, result.stderr.strip())
-        return available
-    except Exception as e:  # noqa: BLE001 - codec probe is best-effort; treat any failure as unavailable
-        logger.warning("[VIDEO] Failed to check '%s' availability: %s", codec, e)
-        _CPU_CODEC_AVAILABLE_CACHE[codec] = False
-        return False
-
-
-def _select_cpu_fallback() -> tuple[str, list[str]]:
-    """Select the best available CPU fallback encoder from :data:`CPU_FALLBACK_CODECS`.
-
-    Tries each ``(codec, extra_args)`` entry in order; returns the first that passes
-    :func:`_check_cpu_codec_available`. If none pass, returns the last entry (``mpeg4``) anyway.
-
-    Returns:
-        Tuple ``(codec_name, extra_ffmpeg_args)`` for use with :func:`_write_video_with_ffmpeg_internal`.
-    """
-    for codec, extra_args in CPU_FALLBACK_CODECS:
-        if _check_cpu_codec_available(codec):
-            return codec, extra_args
-    return CPU_FALLBACK_CODECS[-1]
 
 
 def write_video_with_ffmpeg(
@@ -535,8 +439,9 @@ def write_video_with_ffmpeg(
 ) -> None:
     """Write a sequence of RGB ``uint8`` frames to a video file via an ffmpeg subprocess.
 
-    Tries NVENC (:func:`_check_nvenc_available` + :func:`_select_nvenc_codec`) first, then CPU encoders from
-    :func:`_select_cpu_fallback` if NVENC fails or is unavailable.
+    Encoder selection comes from the shared ladder in ``checks/utils/video.py`` (:func:`get_video_encode_args`):
+    hardware H.264, then hardware AV1, then the royalty-free SVT-AV1 CPU encoder. A hardware tier that fails at
+    runtime also falls back to SVT-AV1, which always works.
 
     Args:
         tiled_frames: Iterable or list of frames, each ``numpy.ndarray`` of shape ``(H, W, 3)``, RGB, ``uint8``.
@@ -560,27 +465,53 @@ def write_video_with_ffmpeg(
         tiled_frames = list(tiled_frames)
 
     logger.info("[VIDEO] Have %s frames in memory; probing NVENC / CPU encoder...", len(tiled_frames))
-    nvenc_codec = _select_nvenc_codec(out_width, out_height)
 
-    if _check_nvenc_available(nvenc_codec):
+    # Cap the *encoded* resolution to the H.264 NVENC per-dimension limit so the output stays H.264. Larger frames
+    # would otherwise select HEVC, which ffmpeg tags ``hev1`` -- rejected by Apple players (QuickTime/Preview/Safari).
+    # ffmpeg downscales the raw frames during encode (see ``enc_width``/``enc_height`` in the internal writer); dims are
+    # rounded to even (yuv420p requirement). Codec selection is based on the encoded dims so it lands on H.264.
+    enc_width, enc_height = out_width, out_height
+    max_dim = max(out_width, out_height)
+    if max_dim > H264_NVENC_MAX_DIM:
+        scale = H264_NVENC_MAX_DIM / max_dim
+        enc_width = max(2, (int(out_width * scale) // 2) * 2)
+        enc_height = max(2, (int(out_height * scale) // 2) * 2)
+        logger.info(
+            "[VIDEO] %sx%s exceeds H.264 limit %s; encoding at %sx%s to keep output H.264/macOS-playable",
+            out_width,
+            out_height,
+            H264_NVENC_MAX_DIM,
+            enc_width,
+            enc_height,
+        )
+
+    encode_args = get_video_encode_args()
+
+    if encode_args != SVTAV1_FFMPEG_ARGS:
         try:
             _write_video_with_ffmpeg_internal(
-                tiled_frames, output_path, out_width, out_height, fps, nvenc_codec=nvenc_codec
+                tiled_frames,
+                output_path,
+                out_width,
+                out_height,
+                fps,
+                encode_args=encode_args,
+                enc_width=enc_width,
+                enc_height=enc_height,
             )
             return
         except RuntimeError:
-            logger.warning("[VIDEO] NVENC encoding failed, falling back to CPU encoder")
+            logger.warning("[VIDEO] Hardware encoding failed, falling back to SVT-AV1 CPU encoder")
 
-    cpu_codec, cpu_extra_args = _select_cpu_fallback()
     _write_video_with_ffmpeg_internal(
         tiled_frames,
         output_path,
         out_width,
         out_height,
         fps,
-        nvenc_codec=None,
-        cpu_codec=cpu_codec,
-        cpu_extra_args=cpu_extra_args,
+        encode_args=list(SVTAV1_FFMPEG_ARGS),
+        enc_width=enc_width,
+        enc_height=enc_height,
     )
 
 
@@ -590,44 +521,33 @@ def _write_video_with_ffmpeg_internal(
     out_width: int,
     out_height: int,
     fps: float,
-    nvenc_codec: str | None,
-    cpu_codec: str | None = None,
-    cpu_extra_args: list[str] | None = None,
+    encode_args: list[str],
+    enc_width: int | None = None,
+    enc_height: int | None = None,
 ) -> None:
     """Encode raw RGB frames with ffmpeg, reading RGB24 from stdin.
 
     Args:
         tiled_frames: Sequence of ``(H, W, 3)`` ``uint8`` RGB frames matching ``out_width`` and ``out_height``.
         output_path: Output video path (overwritten if present; ``-y`` is passed to ffmpeg).
-        out_width: Frame width in pixels.
-        out_height: Frame height in pixels.
+        out_width: Source frame width in pixels (the raw RGB read from stdin).
+        out_height: Source frame height in pixels.
         fps: Output frames per second.
-        nvenc_codec: NVENC encoder name (e.g. ``h264_nvenc``, ``hevc_nvenc``), or ``None`` to use CPU.
-        cpu_codec: CPU encoder name when ``nvenc_codec`` is ``None``
-            (default: last entry in :data:`CPU_FALLBACK_CODECS`).
-        cpu_extra_args: Extra ffmpeg arguments for the CPU encoder (e.g. CRF / quality flags).
+        encode_args: Full ffmpeg encoder argument list from the shared ladder (``get_video_encode_args`` or
+            ``SVTAV1_FFMPEG_ARGS``). Already carries ``-c:v``, the pixel format, and container flags.
+        enc_width: Encoded output width; if it differs from ``out_width`` an ffmpeg ``scale`` filter downscales the
+            frames during encode. Defaults to ``out_width`` (no rescale).
+        enc_height: Encoded output height (see ``enc_width``). Defaults to ``out_height``.
 
     Returns:
         ``None``. Raises :class:`RuntimeError` on ffmpeg failure or broken pipe during write.
     """
-    if nvenc_codec is not None:
-        codec = nvenc_codec
-        extra_args = [
-            "-preset",
-            "p4",
-            "-tune",
-            "hq",
-            "-rc",
-            "vbr",
-            "-cq",
-            "23",
-            "-b:v",
-            "0",
-        ]
-    else:
-        codec = cpu_codec or CPU_FALLBACK_CODECS[-1][0]
-        extra_args = cpu_extra_args or CPU_FALLBACK_CODECS[-1][1]
-    logger.info("[VIDEO] Using %s encoder", codec)
+    enc_width = enc_width if enc_width is not None else out_width
+    enc_height = enc_height if enc_height is not None else out_height
+    scale_args = (
+        ["-vf", f"scale={enc_width}:{enc_height}"] if (enc_width != out_width or enc_height != out_height) else []
+    )
+    logger.info("[VIDEO] Using encoder args %s", encode_args)
 
     # Build ffmpeg command
     ffmpeg_cmd = [
@@ -649,11 +569,8 @@ def _write_video_with_ffmpeg_internal(
         "-i",
         "-",  # input from stdin
         "-an",  # no audio
-        "-vcodec",
-        codec,
-        *extra_args,  # Add encoder-specific args
-        "-pix_fmt",
-        "yuv420p",
+        *scale_args,  # optional downscale to keep the encoded resolution within the H.264 limit
+        *encode_args,
         output_path,
     ]
 
@@ -714,7 +631,7 @@ def _write_video_with_ffmpeg_internal(
     logger.info(
         "[VIDEO] Waiting for FFmpeg to exit (%s: encode + mux to disk). "
         "Stderr is disabled, so there is no encoder live log — heartbeats every 5s while the process runs.",
-        codec,
+        encode_args,
     )
     # After stdin closes, ffmpeg may run a long time with no output (we discard stderr). Poll with timeout so users see
     # heartbeats instead of assuming a hang.
@@ -756,6 +673,42 @@ def _write_video_with_ffmpeg_internal(
             "(container write complete; continuing visualization pipeline if any)",
             output_path,
         )
+
+
+def write_tiled_video(
+    tiles: Sequence[np.ndarray | None],
+    num_rows: int,
+    num_cols: int,
+    num_frames: int,
+    tile_height: int,
+    tile_width: int,
+    output_path: str,
+    fps: float,
+    use_gpu: bool = True,
+) -> None:
+    """Tile ``tiles`` into a ``num_rows x num_cols`` grid and encode the result to ``output_path``.
+
+    Convenience wrapper that chains :func:`tiled_frames_generator` and :func:`write_video_with_ffmpeg` with a
+    consistent output resolution (``tile_width * num_cols`` by ``tile_height * num_rows``). Shared by callers that
+    build a fixed grid of equally sized tiles (e.g. the camera-only tiled feature video and the type-only
+    combined-patch video).
+
+    Args:
+        tiles: Row-major list of ``(num_frames, H, W, 3)`` tile arrays (or ``None`` for a black tile); length must
+            equal ``num_rows * num_cols``.
+        num_rows: Grid row count.
+        num_cols: Grid column count.
+        num_frames: Number of frames to emit.
+        tile_height: Per-tile height in pixels (tiles are resized to this).
+        tile_width: Per-tile width in pixels.
+        output_path: Destination video path.
+        fps: Output frame rate.
+        use_gpu: Use GPU-accelerated tile resizing when available (passed to :func:`tiled_frames_generator`).
+    """
+    frame_generator = tiled_frames_generator(
+        tiles, num_rows, num_cols, num_frames, tile_height, tile_width, use_gpu=use_gpu
+    )
+    write_video_with_ffmpeg(frame_generator, output_path, tile_width * num_cols, tile_height * num_rows, fps)
 
 
 def get_pe_image_transform(
@@ -808,6 +761,8 @@ def _preprocess_camera_only_with_black_world(
     paired_augmentation: Any = None,
     image_size: tuple[int, int] | None = None,
     seed: int | None = None,
+    ref_fps: float | None = None,
+    materialize_black_world: bool = True,
 ) -> WorldCameraVideoPairResult:
     """Load only the camera stream and build a black world tensor of the same shape.
 
@@ -823,42 +778,72 @@ def _preprocess_camera_only_with_black_world(
             ``image_size`` is set.
         image_size: ``(H, W)`` resize target before ``paired_augmentation``; required if ``paired_augmentation`` is set.
         seed: RNG seed for stochastic sampling methods.
+        ref_fps: Rate of the shared logical timeline the camera stream is resampled onto. ``None`` samples the camera
+            frames directly (no rate conversion); a positive value no greater than the camera FPS strides the camera
+            by ``camera_fps / ref_fps``, matching the camera side of the two-stream path.
+        materialize_black_world: When ``True`` (default), allocate the full ``(N, C, H, W)`` black world tensor —
+            required by a caller that feeds it somewhere (visualization tiling, a two-branch forward). When ``False``,
+            return ``world_video=None`` without allocating it: a caller that forwards ``world_image=None`` only needs
+            the world shape, which it can read from the camera stream, so the tensor would double the decoded clip's
+            memory for nothing. ``paired_augmentation`` requires a world tensor, so it must be ``None`` when this is
+            ``False``.
 
     Returns:
-        :class:`WorldCameraVideoPairResult` with black ``world_video``, real ``camera_video``, identical FPS
-        fields, and matching frame index lists.
+        :class:`WorldCameraVideoPairResult` with real ``camera_video``, identical FPS fields, matching frame index
+        lists, and a black ``world_video`` (``None`` when ``materialize_black_world=False``).
 
     Raises:
-        ValueError: If the camera path is missing, or ``paired_augmentation`` is set without ``image_size``.
+        ValueError: If the camera path is missing, ``paired_augmentation`` is set without ``image_size``, or
+            ``paired_augmentation`` is combined with ``materialize_black_world=False``.
     """
+    if paired_augmentation is not None and not materialize_black_world:
+        raise ValueError(
+            "paired_augmentation requires a world tensor; it cannot be used with materialize_black_world=False"
+        )
     if not camera_video_path or not os.path.exists(camera_video_path):
         raise ValueError(f"Invalid camera video path: '{camera_video_path}'")
     if paired_augmentation is not None and image_size is None:
         raise ValueError("image_size must be provided when paired_augmentation is used")
 
-    camera_decoder, camera_fps, camera_total_frames = _open_video_reader(camera_video_path)
-    effective_total_frames = camera_total_frames
-    num_frames, camera_frame_indices, _ = _sample_frame_indices_single_stream(
-        effective_total_frames,
-        num_frames,
-        sample_method,
-        seed,
-        invalid_fallback_uniform=True,
-    )
+    camera_fps, camera_total_frames = _probe_video_metadata(camera_video_path)
+    # Resample the camera stream onto a shared logical timeline at ref_fps, mirroring the camera side of the two-stream
+    # path so the object-check timeline is identical whether or not a world video is present.
+    if ref_fps is not None:
+        if ref_fps <= 0 or ref_fps > camera_fps:
+            raise ValueError(f"ref_fps must be positive and no greater than camera_fps={camera_fps}, got {ref_fps}")
+        camera_every_n_frames = camera_fps / ref_fps
+    else:
+        camera_every_n_frames = 1.0
+    effective_total_frames = int(camera_total_frames / camera_every_n_frames)
+    if num_frames == -1:
+        num_frames = effective_total_frames
+        logical_indices = list(range(num_frames))
+    else:
+        num_frames, logical_indices, _ = _sample_frame_indices_single_stream(
+            effective_total_frames,
+            num_frames,
+            sample_method,
+            seed,
+            invalid_fallback_uniform=True,
+        )
+    camera_frame_indices = [int(i * camera_every_n_frames) for i in logical_indices]
 
-    camera_video = _decode_video_frames_to_tensor(camera_decoder, camera_frame_indices)
+    camera_video = _decode_video_frames_to_tensor(camera_video_path, camera_frame_indices)
 
-    # Black world: same shape as camera; use 0 so transform (Normalize 0.5,0.5) yields -1
-    world_video = torch.zeros_like(camera_video)
+    # Black world: same shape as camera; use 0 so transform (Normalize 0.5,0.5) yields -1. Skipped entirely when the
+    # caller forwards ``world_image=None`` and only needs the world shape (which equals the camera shape here).
+    world_video: torch.Tensor | None = torch.zeros_like(camera_video) if materialize_black_world else None
 
     if paired_augmentation is not None:
+        assert world_video is not None  # guaranteed: paired_augmentation + materialize_black_world=False raises above
         resize_size = list(image_size) if image_size is not None else None
         camera_video = v2.functional.resize(camera_video, resize_size, interpolation=v2.InterpolationMode.BILINEAR)
         world_video = v2.functional.resize(world_video, resize_size, interpolation=v2.InterpolationMode.NEAREST_EXACT)
         world_video, camera_video = paired_augmentation(world_video, camera_video)
 
     if transform is not None:
-        world_video = transform(world_video)
+        if world_video is not None:
+            world_video = transform(world_video)
         camera_video = transform(camera_video)
 
     result: WorldCameraVideoPairResult = {
@@ -869,6 +854,7 @@ def _preprocess_camera_only_with_black_world(
         "num_frames": num_frames,
         "camera_frame_indices": camera_frame_indices,
         "world_frame_indices": camera_frame_indices,
+        "logical_frame_indices": logical_indices,
     }
     return result
 
@@ -885,6 +871,8 @@ def preprocess_world_camera_video_pair(
     seed: int | None = None,
     world_frame_interpolation_mode: str = "nearest-exact",
     create_black_world_if_missing: bool = False,
+    ref_fps: float | None = None,
+    materialize_black_world: bool = True,
 ) -> WorldCameraVideoPairResult:
     """Decode world and camera videos, sample aligned frames, optionally augment, and apply transforms.
 
@@ -909,14 +897,22 @@ def preprocess_world_camera_video_pair(
             ``nearest``; any other string uses nearest-exact (same as the ``else`` branch in the implementation).
         create_black_world_if_missing: If ``True``, when the world path is missing, run the camera-only black-world
             path instead of raising.
+        materialize_black_world: Forwarded to the camera-only black-world path; when ``False``, ``world_video`` is
+            returned as ``None`` instead of a full-resolution black tensor (see
+            :func:`_preprocess_camera_only_with_black_world`). Has no effect on the two-stream path.
+        ref_fps: Rate of the shared logical timeline the two streams are aligned on. ``None`` uses
+            ``min(world_fps, camera_fps)``, which keeps every frame of the slower stream. Pass a lower rate to
+            subsample both streams onto a coarser timeline — a caller scoring against annotations sparser than
+            either video wants its annotation rate here. Must not exceed either stream's own rate.
 
     Returns:
         :class:`WorldCameraVideoPairResult` whose keys are documented on that type: decoded tensors, FPS values,
         final frame count ``num_frames``, and per-stream ``*_frame_indices`` used for decoding.
 
     Raises:
-        ValueError: Invalid paths, ``paired_augmentation`` without ``image_size``, or invalid ``sample_method`` when
-            not using the camera-only fallback.
+        ValueError: Invalid paths, ``paired_augmentation`` without ``image_size``, invalid ``sample_method`` when
+            not using the camera-only fallback, or a ``ref_fps`` that is non-positive, exceeds either stream's
+            rate, or was supplied alongside the camera-only fallback.
     """
     # Validate parameters
     if paired_augmentation is not None and image_size is None:
@@ -925,7 +921,8 @@ def preprocess_world_camera_video_pair(
     world_missing = not (world_video_path and world_video_path.strip() and os.path.exists(world_video_path))
     if world_missing and create_black_world_if_missing:
         # Load only camera and create black world frames (for inference with blacken_input_world_frames when TSV has no
-        # world_video)
+        # world_video). ``ref_fps`` resamples the camera stream onto the shared logical timeline exactly as the
+        # two-stream path does for its camera stream, so the object-check timeline is identical in both modes.
         return _preprocess_camera_only_with_black_world(
             camera_video_path=camera_video_path,
             num_frames=num_frames,
@@ -934,6 +931,8 @@ def preprocess_world_camera_video_pair(
             paired_augmentation=paired_augmentation,
             image_size=image_size,
             seed=seed,
+            ref_fps=ref_fps,
+            materialize_black_world=materialize_black_world,
         )
     if world_missing:
         raise ValueError(f"Invalid world video path: '{world_video_path}'")
@@ -955,12 +954,19 @@ def preprocess_world_camera_video_pair(
     if not camera_video_path or not os.path.exists(camera_video_path):
         raise ValueError(f"Invalid camera video path: '{camera_video_path}'")
 
-    world_decoder, camera_decoder, world_fps, camera_fps, world_total_frames, camera_total_frames = (
-        _open_world_camera_decoders(world_video_path, camera_video_path, verbose)
+    world_fps, camera_fps, world_total_frames, camera_total_frames = _probe_world_camera_metadata(
+        world_video_path, camera_video_path, verbose
     )
 
     # Calculate the reference FPS and the number of frames to sample from
-    ref_fps = min(world_fps, camera_fps)
+    native_ref_fps = min(world_fps, camera_fps)
+    if ref_fps is None:
+        ref_fps = native_ref_fps
+    elif ref_fps <= 0 or ref_fps > native_ref_fps:
+        raise ValueError(
+            f"ref_fps must be positive and no greater than min(world_fps={world_fps}, camera_fps={camera_fps})"
+            f" = {native_ref_fps}, got {ref_fps}"
+        )
     world_every_n_frames = world_fps / ref_fps
     camera_every_n_frames = camera_fps / ref_fps
     # Calculate the effective number of frames at the reference FPS
@@ -1021,15 +1027,14 @@ def preprocess_world_camera_video_pair(
     decoding_start_time = time.time()
 
     if verbose:
-        logger.info("Using torchcodec for frame decoding...")
         logger.info("Decoding world video frames...")
         world_decode_start = time.time()
-    world_video = _decode_video_frames_to_tensor(world_decoder, world_frame_indices)
+    world_video = _decode_video_frames_to_tensor(world_video_path, world_frame_indices)
     if verbose:
         world_decode_time = time.time() - world_decode_start
         logger.info("Decoding camera video frames...")
         camera_decode_start = time.time()
-    camera_video = _decode_video_frames_to_tensor(camera_decoder, camera_frame_indices)
+    camera_video = _decode_video_frames_to_tensor(camera_video_path, camera_frame_indices)
     if verbose:
         camera_decode_time = time.time() - camera_decode_start
         logger.info("World video decoding: %.3fs", world_decode_time)
@@ -1090,5 +1095,6 @@ def preprocess_world_camera_video_pair(
         "num_frames": num_frames,
         "camera_frame_indices": camera_frame_indices,
         "world_frame_indices": world_frame_indices,
+        "logical_frame_indices": logical_indices,
     }
     return result

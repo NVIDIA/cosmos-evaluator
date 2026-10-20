@@ -24,13 +24,18 @@ from functools import lru_cache
 from pydantic import Field
 from pydantic_settings import SettingsConfigDict
 
+from services.framework.worker_settings import WorkerDatabaseSettings
 from services.settings_base import SettingsBase
 
 
-class Settings(SettingsBase):
+class Settings(WorkerDatabaseSettings):
     """Settings for the Hallucination service."""
 
     process_concurrency_limit: int = Field(default=4, ge=1)
+    config_dir: str | None = Field(
+        default=None,
+        description="Directory holding the checker's config files. None lets the processor resolve its own default.",
+    )
 
     model_config = SettingsConfigDict(
         strict=True, extra="ignore", env_prefix="HALLUCINATION_", case_sensitive=False, frozen=True

@@ -13,19 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
     name = "s3_storage_provider_test",
     srcs = ["s3_storage_provider_test.py"],
     deps = [
+        "//services:settings_base",
         "//services/framework/protocols:storage_provider",
+        "//services/framework/storage_providers:config",
+        "//services/framework/storage_providers:exceptions",
         "//services/framework/storage_providers:s3_storage_provider",
-        "//services/framework/storage_providers/utils:s3",
-        requirement("aiohttp"),
-        requirement("botocore"),
-        requirement("pytest-asyncio"),
+        "@pypi//aiohttp",
+        "@pypi//botocore",
+        "@pypi//multidict",
+        "@pypi//pydantic",
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
+        "@pypi//yarl",
     ],
 )
 
@@ -34,6 +39,7 @@ py_test(
     srcs = ["factory_test.py"],
     deps = [
         "//services:settings_base",
+        "//services/framework/storage_providers:azure_blob_storage_provider",
         "//services/framework/storage_providers:factory",
         "//services/framework/storage_providers:local_storage_provider",
         "//services/framework/storage_providers:s3_storage_provider",
@@ -50,9 +56,16 @@ py_test(
 )
 
 py_test(
-    name = "local_test",
-    srcs = ["local_test.py"],
+    name = "azure_blob_storage_provider_test",
+    srcs = ["azure_blob_storage_provider_test.py"],
     deps = [
-        "//services/framework/storage_providers/utils:local",
+        "//services/framework/protocols:storage_provider",
+        "//services/framework/storage_providers:azure_blob_storage_provider",
+        "//services/framework/storage_providers:config",
+        "//services/framework/storage_providers:exceptions",
+        "@pypi//azure_core",
+        "@pypi//pydantic",
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
     ],
 )

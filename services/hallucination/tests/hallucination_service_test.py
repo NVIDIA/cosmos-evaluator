@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 import unittest
 from unittest import mock
 
@@ -88,6 +89,7 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
             total_frames=10,
             total_hallucinated_dynamic_pixels=1,
             total_augmented_dynamic_pixels=100,
+            duration_seconds=1.25,
         )
         with (
             mock.patch.object(HallucinationService, "get_default_config", return_value={"threshold": 0.5}),
@@ -98,7 +100,20 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, expected)
         mock_processor_cls.assert_called_once_with(params={"threshold": 0.5}, config_dir=None, verbose="DEBUG")
-        mock_processor_cls.return_value.process.assert_called_once_with("clip-a", "orig.mp4", "aug.mp4")
+        mock_processor_cls.return_value.process.assert_called_once_with("clip-a", "orig.mp4", "aug.mp4", None)
+
+    async def test_process_hands_the_cancel_event_to_the_processor(self) -> None:
+        """The processor polls this event in its frame loop, so an abandoned job stops instead of running the clip."""
+        request = HallucinationRequest(clip_id="clip-c", original_video_path="orig.mp4", augmented_video_path="aug.mp4")
+        cancel_event = threading.Event()
+
+        with (
+            mock.patch.object(HallucinationService, "get_default_config", return_value={}),
+            mock.patch("services.hallucination.service.HallucinationProcessor") as mock_processor_cls,
+        ):
+            await self.service.process(request, cancel_event)
+
+        mock_processor_cls.return_value.process.assert_called_once_with("clip-c", "orig.mp4", "aug.mp4", cancel_event)
 
     async def test_process_merges_override_config(self) -> None:
         """Test request config overrides default config values."""
@@ -116,6 +131,7 @@ class TestHallucinationService(unittest.IsolatedAsyncioTestCase):
             total_frames=10,
             total_hallucinated_dynamic_pixels=1,
             total_augmented_dynamic_pixels=100,
+            duration_seconds=1.25,
         )
         with (
             mock.patch.object(

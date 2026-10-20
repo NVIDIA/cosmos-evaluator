@@ -20,14 +20,16 @@ Parses the ``deps`` field from each checker section in the checker config, valid
 unknown refs, no self-deps), computes topological priorities, and builds a CheckerQueue for a given set of requested
 checkers.
 
-This base supports a single per-view checker: ``av.objects_single_view``. Per-view checkers are expanded into N
+This base supports the generic per-view checkers ``av.objects_single_view``, ``metropolis.hallucination``,
+``metropolis.attribute_verification``, and ``metropolis.physical_plausibility``. Per-view checkers are expanded into N
 parameterized jobs, one per entry in the request's ``augmented_video_urls`` dict. A single-view camera missing its
-per-camera world-model (control) video is inserted already in the ``SKIPPED`` terminal state rather than failing the
-whole request, so the other cameras still run.
+per-camera world-model (control) video runs camera-only (the static check on the camera stream alone) rather than
+being skipped; a hallucination camera missing its original video is inserted already ``SKIPPED`` so the other cameras
+still run.
 
-Client overlays that add more checkers extend this base by overriding :meth:`DependencyGraph._per_camera_checkers` (to
+A deployment that adds more checkers extends this base by overriding :meth:`DependencyGraph._per_camera_checkers` (to
 fan additional checkers out per camera) and/or :meth:`DependencyGraph.build_queue` (to add cross-camera aggregator jobs
-such as a multi-view stage), composing the protected helpers this base itself uses: :meth:`_resolve_needed`,
+that consume every per-camera result), composing the protected helpers this base itself uses: :meth:`_resolve_needed`,
 :meth:`_per_camera_priorities`, and :meth:`_build_queue_for`.
 """
 
@@ -44,6 +46,8 @@ _SINGLE_VIEW_CHECKER: str = "av.objects_single_view"
 _HALLUCINATION_CHECKER: str = "metropolis.hallucination"
 # Base name of the per-camera attribute-verification check (fans out per camera; consumes only the augmented video).
 _ATTRIBUTE_VERIFICATION_CHECKER: str = "metropolis.attribute_verification"
+# Base name of the per-camera physical-plausibility check (consumes only the augmented video).
+_PHYSICAL_PLAUSIBILITY_CHECKER: str = "metropolis.physical_plausibility"
 
 
 def single_view_job_name(camera_full_name: str) -> str:
@@ -68,18 +72,6 @@ def world_model_url(
     running it against a wrong video.
     """
     return world_model_video_urls.get(camera_full_name) or None
-
-
-def missing_world_model_reason(
-    camera_full_name: str,
-    world_model_video_urls: dict[str, str],
-) -> str:
-    """Human-readable skip reason for a single-view camera lacking its per-camera control video."""
-    return (
-        f"world_model_video_urls has no world-model (control) video for single-view camera {camera_full_name!r}; a "
-        f"per-camera control video is required (there is no shared fallback). Provided cameras: "
-        f"{sorted(world_model_video_urls)}"
-    )
 
 
 def original_video_url(
@@ -138,11 +130,11 @@ class DependencyGraph:
     """Represents the dependency relationships between checker jobs.
 
     Constructed from the parsed checker config dict. Each checker section may contain an optional ``deps`` list naming
-    other checkers that must complete before this one is dispatched.
+    other checkers that must complete before this one is queued.
 
     Example config structure::
 
-        av.objects_multi_view:
+        av.my_aggregator:
           deps:
             - av.objects_single_view
           ...other config...
@@ -160,8 +152,15 @@ class DependencyGraph:
                 self._deps[name] = []
 
     def _per_camera_checkers(self) -> frozenset[str]:
-        """Base names that fan out to one parameterized job per camera. Overlays extend this set."""
-        return frozenset({_SINGLE_VIEW_CHECKER, _HALLUCINATION_CHECKER, _ATTRIBUTE_VERIFICATION_CHECKER})
+        """Base names that fan out to one parameterized job per camera. Subclasses extend this set."""
+        return frozenset(
+            {
+                _SINGLE_VIEW_CHECKER,
+                _HALLUCINATION_CHECKER,
+                _ATTRIBUTE_VERIFICATION_CHECKER,
+                _PHYSICAL_PLAUSIBILITY_CHECKER,
+            }
+        )
 
     def validate(self) -> None:
         """Validate the dependency graph.
@@ -178,7 +177,7 @@ class DependencyGraph:
                 if dep not in all_names:
                     raise DependencyGraphError(f"Checker '{name}' depends on unknown checker '{dep}'")
 
-        # Cycle detection via DFS colouring (white=0, gray=1, black=2)
+        # Cycle detection via DFS coloring (white=0, gray=1, black=2)
         WHITE, GRAY, BLACK = 0, 1, 2
         color: dict[str, int] = {name: WHITE for name in self._deps}
 
@@ -199,7 +198,7 @@ class DependencyGraph:
         """Return the topological depth of a checker (0 = no deps = highest priority).
 
         A checker's priority is one more than the maximum priority of its dependencies, so that all dependencies are
-        always dispatched at a lower priority number (higher urgency) than their dependents.
+        always queued at a lower priority number (higher urgency) than their dependents.
         """
         memo: dict[str, int] = {}
 
@@ -226,9 +225,10 @@ class DependencyGraph:
         ``world_model_video_urls``; hallucination jobs additionally carry a per-camera ``original_video_url`` taken from
         ``original_video_urls`` — both authoritative per-camera sources, fanned out symmetrically with
         ``augmented_video_url`` (there is no shared fallback). A single-view camera missing its per-camera world-model
-        video — or a hallucination camera missing its per-camera original video — has its job inserted directly in the
-        ``SKIPPED`` terminal state, so the remaining cameras still run and the response surfaces the per-camera skip
-        reason. Every other checker becomes a single plain job.
+        video runs camera-only (the static check on the camera stream alone) rather than being skipped. A hallucination
+        camera missing its per-camera original video has its job inserted directly in the ``SKIPPED`` terminal state, so
+        the remaining cameras still run and the response surfaces the per-camera skip reason. Every other checker
+        becomes a single plain job.
 
         Transitively includes any dependencies not already in ``checkers``, logging a warning for each auto-added
         checker.
@@ -238,16 +238,16 @@ class DependencyGraph:
             augmented_video_urls: Mapping of full RDS camera stream id to per-camera augmented video URL. Keys drive
                 per-view fan-out. Ignored for non-per-view checkers.
             world_model_video_urls: Mapping of full RDS camera stream id to per-camera world-model (control) video URL.
-                The authoritative source consumed only by single-view jobs; a single-view camera without an entry has
-                its job SKIPPED (no shared fallback).
+                The authoritative source consumed only by single-view jobs; a single-view camera without an entry runs
+                camera-only (no shared fallback).
             original_video_urls: Mapping of full RDS camera stream id to per-camera original/reference video URL. The
                 authoritative source consumed only by hallucination jobs; a hallucination camera without an entry has
                 its job SKIPPED (no shared fallback).
 
         Returns:
-            A CheckerQueue with all required jobs at their correct priorities. Single-view cameras without a world-model
-            video (and hallucination cameras without an original video) are present in the queue already in the
-            ``SKIPPED`` terminal state.
+            A CheckerQueue with all required jobs at their correct priorities. A single-view camera without a
+            world-model video runs camera-only; a hallucination camera without an original video is present already in
+            the ``SKIPPED`` terminal state.
         """
         augmented_video_urls = augmented_video_urls or {}
         world_model_video_urls = world_model_video_urls or {}
@@ -294,11 +294,11 @@ class DependencyGraph:
         """Fan out per-camera checkers in ``names`` and create a single plain job for every other checker.
 
         Per-camera checkers (see :meth:`_per_camera_checkers`) expand to one parameterized job per entry in
-        ``augmented_video_urls``; single-view jobs additionally carry a per-camera ``world_model_video_url`` and
-        hallucination jobs a per-camera ``original_video_url``. Such a job is inserted already ``SKIPPED`` when its
-        required per-camera video is missing (no shared fallback), so the remaining cameras still run. Every other
-        checker becomes one plain job carrying its raw config deps. Overlays compose this helper (typically excluding
-        any names they handle as cross-camera aggregators) to extend the queue.
+        ``augmented_video_urls``; a single-view job additionally carries a per-camera ``world_model_video_url`` when one
+        is available (else it runs camera-only), and a hallucination job carries a per-camera ``original_video_url``.
+        A hallucination job whose original video is missing is inserted already ``SKIPPED`` (no shared fallback) so the
+        remaining cameras still run. Every other checker becomes one plain job carrying its raw config deps. Subclasses
+        compose this helper (typically excluding any names they handle as cross-camera aggregators) to extend the queue.
         """
         per_camera_checkers = self._per_camera_checkers()
         jobs: list[CheckerJob] = []
@@ -309,8 +309,8 @@ class DependencyGraph:
         for name in names:
             if name in per_camera_checkers:
                 for cam_full, video_url in augmented_video_urls.items():
-                    # Only single-view consumes a world-model video; only hallucination consumes an original video.
-                    # Both are required per camera (no fallback).
+                    # Single-view attaches a per-camera world-model video when one is available (a two-stream run) and
+                    # runs camera-only when it is absent; hallucination consumes a per-camera original video.
                     world_url = (
                         world_model_url(cam_full, world_model_video_urls) if name == _SINGLE_VIEW_CHECKER else None
                     )
@@ -327,9 +327,9 @@ class DependencyGraph:
                             params=per_camera_job_params(cam_full, video_url, world_url, original_url),
                         )
                     )
-                    if name == _SINGLE_VIEW_CHECKER and world_url is None:
-                        per_camera_skips[job_name] = missing_world_model_reason(cam_full, world_model_video_urls)
-                    elif name == _HALLUCINATION_CHECKER and original_url is None:
+                    # A single-view camera with no world-model video is not skipped: the static (CWIP) check runs
+                    # camera-only on the camera stream alone. Only hallucination still requires its per-camera video.
+                    if name == _HALLUCINATION_CHECKER and original_url is None:
                         per_camera_skips[job_name] = missing_original_video_reason(cam_full, original_video_urls)
             else:
                 jobs.append(

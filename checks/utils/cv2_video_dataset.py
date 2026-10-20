@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
-
 """Single camera mp4 dataset that uses open cv backend."""
 
 from collections.abc import Callable, Generator, Iterator

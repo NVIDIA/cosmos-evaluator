@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
@@ -21,7 +20,7 @@ py_test(
     srcs = ["results_test.py"],
     deps = [
         "//checks/objects:results",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -31,7 +30,7 @@ py_test(
     deps = [
         "//checks/objects/single_view:importance_filter",
         "//checks/utils:cuboid",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -40,7 +39,7 @@ py_test(
     srcs = ["object_processor_base_test.py"],
     deps = [
         "//checks/objects/single_view:object_processor_base",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -50,8 +49,10 @@ py_test(
     deps = [
         "//checks/objects/single_view:object_processor_dynamic",
         "//checks/objects/single_view:seg_mask_cache",
-        requirement("numpy"),
-        requirement("torch"),
+        "//checks/utils:frame_rates",
+        "//utils:cancellation",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -59,11 +60,17 @@ py_test(
     name = "object_processor_static_test",
     srcs = ["object_processor_static_test.py"],
     deps = [
+        "//checks/objects/single_view:cwip_helper",
         "//checks/objects/single_view:cwip_inference_cache",
-        "//checks/objects/single_view:object_processor_base",
         "//checks/objects/single_view:object_processor_static",
-        requirement("numpy"),
-        requirement("torch"),
+        "//checks/utils:frame_rates",
+        "//checks/utils:object_class_names",
+        "//checks/utils/models/cwip/modules:class_mapping",
+        "//checks/utils/models/cwip/modules:presence",
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "//utils:cancellation",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -72,7 +79,7 @@ py_test(
     srcs = ["cwip_inference_cache_test.py"],
     deps = [
         "//checks/objects/single_view:cwip_inference_cache",
-        requirement("torch"),
+        "@pypi//torch",
     ],
 )
 
@@ -96,8 +103,8 @@ py_test(
     srcs = ["seg_helper_test.py"],
     deps = [
         "//checks/objects/single_view:seg_helper",
-        requirement("numpy"),
-        requirement("torch"),
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -106,7 +113,7 @@ py_test(
     srcs = ["seg_mask_cache_test.py"],
     deps = [
         "//checks/objects/single_view:seg_mask_cache",
-        requirement("torch"),
+        "@pypi//torch",
     ],
 )
 
@@ -115,8 +122,9 @@ py_test(
     srcs = ["visualization_helper_test.py"],
     deps = [
         "//checks/objects/single_view:visualization_helper",
-        requirement("numpy"),
-        "@opencv_python_headless",
+        "//checks/utils:rds_geometry",
+        "//checks/utils:scene_rasterizer",
+        "@pypi//numpy",
     ],
 )
 
@@ -125,10 +133,7 @@ py_test(
     srcs = ["hallucination_detector_test.py"],
     deps = [
         "//checks/objects/single_view:hallucination_detector",
-        "//checks/objects/single_view:seg_helper",
-        "//checks/utils:cuboid",
-        requirement("numpy"),
-        "@opencv_python_headless",
+        "@pypi//numpy",
     ],
 )
 
@@ -137,16 +142,17 @@ py_test(
     srcs = ["hallucination_tracking_test.py"],
     deps = [
         "//checks/objects/single_view:hallucination_tracking",
-        "//checks/objects/single_view:seg_helper",
-        requirement("numpy"),
-        requirement("torch"),
+        "@pypi//numpy",
     ],
 )
 
 py_test(
     name = "api_test",
     srcs = ["api_test.py"],
-    deps = ["//checks/objects/single_view:api"],
+    deps = [
+        "//checks/objects/single_view:api",
+        "//checks/objects/single_view:object_processor_base",
+    ],
 )
 
 py_test(
@@ -155,7 +161,9 @@ py_test(
     deps = [
         "//checks/objects/single_view:cwip_helper",
         "//checks/utils/models/cwip/modules:class_mapping",
-        requirement("torch"),
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -165,17 +173,20 @@ py_test(
     deps = [
         "//checks/objects/single_view:traffic_light_state_checker",
         "//checks/utils/models/cwip/modules:class_mapping",
-        requirement("numpy"),
-        requirement("torch"),
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
 py_test(
     name = "overlap_detector_test",
     srcs = ["overlap_detector_test.py"],
+    data = ["//checks:config"],
     deps = [
         "//checks/objects/single_view:overlap_detector",
-        requirement("numpy"),
+        "//checks/utils:config_manager",
         "@opencv_python_headless",
+        "@pypi//numpy",
     ],
 )

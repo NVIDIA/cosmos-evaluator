@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-
 """
 HallucinationService implementation for processing hallucination detection.
 
@@ -24,13 +22,14 @@ service interface for deployment as a microservice.
 
 import asyncio
 import logging
-import os
+import threading
 from typing import Any
 
 from checks.hallucination.processor import HallucinationProcessor, HallucinationResult
 from checks.utils.multistorage import is_remote_path, validate_uri
 from services.framework.service_base import ServiceBase
 from services.hallucination.models import HallucinationRequest
+from services.hallucination.settings import get_settings
 
 
 class HallucinationService(ServiceBase[HallucinationRequest, HallucinationResult]):
@@ -89,18 +88,30 @@ class HallucinationService(ServiceBase[HallucinationRequest, HallucinationResult
         Returns:
             Default configuration for hallucination processing
         """
-        config_dir = os.getenv("CONFIG_DIR", None)
+        config_dir = get_settings().config_dir
         config = (await asyncio.to_thread(HallucinationProcessor.get_default_config, config_dir)).get(
             "metropolis.hallucination", {}
         )
         return config
 
-    async def process(self, request: HallucinationRequest) -> HallucinationResult:
+    async def process(
+        self, request: HallucinationRequest, cancel_event: threading.Event | None = None
+    ) -> HallucinationResult:
+        """Run the hallucination check off the event loop.
+
+        Args:
+            request: The local-path request to process
+            cancel_event: Optional cooperative-cancellation event handed to the processor's frame loop
+        """
         config = await HallucinationService.get_default_config()
         if request.config is not None:
             config.update(request.config)
-        config_dir = os.getenv("CONFIG_DIR", None)
+        config_dir = get_settings().config_dir
         processor = HallucinationProcessor(params=config, config_dir=config_dir, verbose=request.verbose)
         return await asyncio.to_thread(
-            processor.process, request.clip_id, request.original_video_path, request.augmented_video_path
+            processor.process,
+            request.clip_id,
+            request.original_video_path,
+            request.augmented_video_path,
+            cancel_event,
         )

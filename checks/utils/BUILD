@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
@@ -22,7 +21,17 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "//utils:bazel",
-        requirement("pyyaml"),
+        "@pypi//pyyaml",
+    ],
+)
+
+py_library(
+    name = "ground_plane",
+    srcs = ["ground_plane.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
     ],
 )
 
@@ -30,17 +39,14 @@ py_library(
     name = "multistorage",
     srcs = ["multistorage.py"],
     visibility = ["//visibility:public"],
-    deps = [
-        requirement("multi-storage-client"),
-        requirement("boto3"),
-    ],
+    deps = ["@pypi//multi_storage_client"],
 )
 
 py_library(
     name = "types",
     srcs = ["types.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("pydantic")],
+    deps = ["@pypi//pydantic"],
 )
 
 py_library(
@@ -49,8 +55,8 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         ":types",
-        requirement("numpy"),
         "@opencv_python_headless",
+        "@pypi//numpy",
     ],
 )
 
@@ -58,13 +64,38 @@ py_library(
     name = "coord_transforms",
     srcs = ["coord_transforms.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("numpy")],
+    deps = ["@pypi//numpy"],
+)
+
+py_library(
+    name = "ego_importance",
+    srcs = ["ego_importance.py"],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
     name = "object_class_names",
     srcs = ["object_class_names.py"],
     visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "numeric",
+    srcs = ["numeric.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "lane_style",
+    srcs = ["lane_style.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "tl_state",
+    srcs = ["tl_state.py"],
+    visibility = ["//visibility:public"],
+    deps = [":numeric"],
 )
 
 py_library(
@@ -77,14 +108,6 @@ py_library(
     name = "cli_common",
     srcs = ["cli_common.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("python-dotenv")],
-)
-
-py_library(
-    name = "perturbation_schema",
-    srcs = ["perturbation_schema.py"],
-    visibility = ["//visibility:public"],
-    deps = [requirement("pyyaml")],
 )
 
 py_library(
@@ -92,8 +115,9 @@ py_library(
     srcs = ["onnx.py"],
     visibility = ["//visibility:public"],
     deps = [
-        requirement("onnxruntime_gpu"),
-        requirement("torch"),
+        "//utils:gpu",
+        "@pypi//onnxruntime_gpu",
+        "@pypi//torch",
     ],
 )
 
@@ -102,8 +126,10 @@ py_library(
     srcs = ["video.py"],
     visibility = ["//visibility:public"],
     deps = [
+        ":video_codec",
+        "//utils:gpu",
         "@opencv_python_headless",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -114,7 +140,7 @@ py_library(
     deps = [
         ":video",
         "@opencv_python_headless",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -125,8 +151,8 @@ py_library(
     deps = [
         ":video",
         "@opencv_python_headless",
-        requirement("numpy"),
-        requirement("torch"),
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -135,9 +161,10 @@ py_library(
     srcs = ["rasterization.py"],
     visibility = ["//visibility:public"],
     deps = [
-        requirement("numpy"),
-        requirement("numba"),
+        ":coord_transforms",
         "@opencv_python_headless",
+        "@pypi//numba",
+        "@pypi//numpy",
     ],
 )
 
@@ -147,7 +174,7 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "@cosmos_drive_dreams_toolkits//:camera_base",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -158,7 +185,7 @@ py_library(
     deps = [
         ":rds_geometry",
         "@cosmos_drive_dreams_toolkits//:camera_base",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -167,8 +194,12 @@ py_library(
     srcs = ["static_object_tracker.py"],
     visibility = ["//visibility:public"],
     deps = [
-        requirement("numpy"),
-        requirement("scipy"),
+        ":multi_polyline",
+        ":polyline",
+        ":polyline_grouping",
+        ":rds_geometry",
+        "@pypi//numpy",
+        "@pypi//scipy",
     ],
 )
 
@@ -181,6 +212,7 @@ py_library(
         ":rasterization",
         ":rds_geometry",
         "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
     ],
 )
 
@@ -189,10 +221,33 @@ py_library(
     srcs = ["polyline.py"],
     visibility = ["//visibility:public"],
     deps = [
-        ":coord_transforms",
         ":rasterization",
         ":rds_geometry",
         "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
+    ],
+)
+
+py_library(
+    name = "multi_polyline",
+    srcs = ["multi_polyline.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":polyline",
+        ":rds_geometry",
+        "@cosmos_drive_dreams_toolkits//:camera_base",
+        "@pypi//numpy",
+    ],
+)
+
+py_library(
+    name = "polyline_grouping",
+    srcs = ["polyline_grouping.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":polyline",
+        "@opencv_python_headless",
+        "@pypi//numpy",
     ],
 )
 
@@ -201,11 +256,11 @@ py_library(
     srcs = ["surface.py"],
     visibility = ["//visibility:public"],
     deps = [
-        ":coord_transforms",
         ":rasterization",
         ":rds_geometry",
         "@cosmos_drive_dreams_toolkits//:camera_base",
-        requirement("shapely"),
+        "@pypi//numpy",
+        "@pypi//shapely",
     ],
 )
 
@@ -214,15 +269,16 @@ py_library(
     srcs = ["rds_data_loader.py"],
     visibility = ["//visibility:public"],
     deps = [
-        ":coord_transforms",
         ":cuboid",
+        ":frame_rates",
         ":object_class_names",
-        ":perturbation_schema",
         ":polyline",
+        ":rds_geometry",
         ":static_object_tracker",
         ":surface",
         "@cosmos_drive_dreams_toolkits//:camera_ftheta",
-        requirement("webdataset"),
+        "@pypi//numpy",
+        "@pypi//webdataset",
     ],
 )
 
@@ -235,9 +291,21 @@ py_library(
         ":cv2_video_dataset",
         ":onnx",
         "//utils:bazel",
-        requirement("numpy"),
-        "@opencv_python_headless",
-        requirement("torch"),
-        requirement("torchvision"),
+        "@pypi//numpy",
+        "@pypi//onnxruntime_gpu",
+        "@pypi//torch",
+        "@pypi//torchvision",
     ],
+)
+
+py_library(
+    name = "video_codec",
+    srcs = ["video_codec.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "frame_rates",
+    srcs = ["frame_rates.py"],
+    visibility = ["//visibility:public"],
 )

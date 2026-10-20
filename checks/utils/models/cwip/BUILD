@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
@@ -26,8 +25,12 @@ py_library(
         "//checks/utils/models/cwip/tools:__pkg__",
     ],
     deps = [
-        "//checks/utils/models/cwip/modules",
+        "//checks/utils/models/cwip/modules:class_mapping",
         "//checks/utils/models/cwip/modules:hf_integration",
+        "//checks/utils/models/cwip/modules:parallel_patchformer",
+        "//checks/utils/models/cwip/modules:parallel_pe",
+        "//checks/utils/models/cwip/modules:parallelism",
+        "//checks/utils/models/cwip/modules/configs/defaults:model",
         "//checks/utils/models/cwip/visualization:basic_vis_utils",
         "//checks/utils/models/cwip/visualization:feature_vis_utils",
         "//checks/utils/models/cwip/visualization:image_video_utils",
@@ -35,10 +38,10 @@ py_library(
         "//checks/utils/models/cwip/visualization:patch_vis_utils",
         "//checks/utils/models/cwip/visualization:world_model_utils",
         "@detectron2//:config",
-        requirement("einops"),
-        requirement("numpy"),
-        requirement("omegaconf"),
-        requirement("safetensors"),
-        requirement("torch"),
+        "@pypi//einops",
+        "@pypi//numpy",
+        "@pypi//omegaconf",
+        "@pypi//safetensors",
+        "@pypi//torch",
     ],
 )

@@ -85,7 +85,7 @@ def check_url_security(url: str, trusted_hosts: Collection[str] = ()) -> None:
     ``pbss.s8k.io``) whose resolution to a private/reserved IP is permitted by design. An allowlisted ``https`` host
     skips the private-IP checks; TLS certificate verification on the fetch is the backstop here, since a DNS rebind to
     a different internal host would still have to present a valid certificate for the allowlisted name. ``http://`` is
-    rejected even for allowlisted hosts. Empty (the default) preserves the original behaviour for every caller.
+    rejected even for allowlisted hosts. Empty (the default) preserves the original behavior for every caller.
     """
     parsed = urlparse(url)
 

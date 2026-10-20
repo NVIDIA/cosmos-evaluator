@@ -34,6 +34,27 @@ The Hallucination Service compares an augmented video against its paired origina
 - `config` (optional object): runtime overrides for `metropolis.hallucination` parameters
 - `verbose` (optional): one of `DEBUG`, `INFO`, `WARNING`, `ERROR`
 
+Local paths and `s3://`, `gs://`, `azure://`, `msc://`, or `https://` inputs are supported. Unencrypted `http://` inputs are rejected.
+
+## Response Model (`POST /process`)
+
+The response data contains the clip identifier, pass/fail decision, threshold, score, aligned frame count, dynamic-pixel totals, and elapsed processing time:
+
+```json
+{
+  "clip_id": "clip-123",
+  "passed": true,
+  "threshold": 0.682,
+  "score": 0.8255804747848313,
+  "total_frames": 31,
+  "total_hallucinated_dynamic_pixels": 15422,
+  "total_augmented_dynamic_pixels": 88419,
+  "duration_seconds": 2.418
+}
+```
+
+If the input videos have different frame counts, the service scores only their aligned frames and logs how many unmatched frames were ignored from each tail.
+
 ## Environment Settings
 
 The Hallucination Service inherits base settings from [`SettingsBase`](../settings_base.py). For local development, settings are loaded from `~/.cosmos_evaluator/.env` and `~/.aws/.env`.
@@ -43,6 +64,15 @@ The Hallucination Service inherits base settings from [`SettingsBase`](../settin
 | `COSMOS_EVALUATOR_ENV` | `local` \| `dev` \| `staging` \| `production` | `local` | Deployment environment |
 | `COSMOS_EVALUATOR_LOG_LEVEL` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` | `INFO` | Logging verbosity |
 | `MULTISTORAGECLIENT_CONFIGURATION` | JSON string | - | Multistorage client config used to resolve remote URIs |
+| `HALLUCINATION_PROCESS_CONCURRENCY_LIMIT` | integer >= 1 | `4` | Number of job slots on this replica, shared by claimed queue work and `POST /process` |
+| `HALLUCINATION_DATABASE_API_URL` | string | `""` | Base URL of the Database REST API whose queue this replica claims from |
+| `HALLUCINATION_DATABASE_WORKER_KEY` | string | `""` | Worker-scoped API key sent as `X-API-Key` when claiming and reporting jobs |
+
+The last two turn queue claiming on and are all-or-nothing: set both to claim, or neither to run standalone as a plain
+`POST /process` service. Setting exactly one is a startup error rather than a silent fallback. The key must also appear
+in the Database REST API's `DATABASE_WORKER_KEYS` list, or every claim is rejected with 401 — which presents as a
+replica that is healthy and permanently idle. See
+[Provisioning worker keys](../database/README.md#provisioning-worker-keys).
 
 ## Run the REST API on `localhost`
 
@@ -62,4 +92,4 @@ options:
 
 ## Release and Deployment
 
-See [services/README.md](../README.md#release-and-deployment) for the release process and unified deployment script.
+See the [Deployment Guide](../../docs/deployment.md) for building, tagging, pushing, and running this service.

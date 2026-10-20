@@ -13,18 +13,19 @@ Core modules:
 ## Features
 
 - Config-driven parameters via `checks/cosmos_evaluator.yaml` (`metropolis.hallucination`)
-- Supports local files and remote URIs (for example, `s3://...`)
+- Supports local files and secure remote URIs (`s3://`, `gs://`, `azure://`, `msc://`, and `https://`)
 - Structured JSON output per clip
 - Logging control with `--verbose`
 
 ## Processing Pipeline
 
 1. Load original and augmented videos.
-2. Compute dynamic masks frame-to-frame for each stream.
-3. Count hallucinated dynamic pixels in augmented motion regions.
-4. Compute final score:
+2. Align the streams frame-by-frame over their shared length, warning when either stream has unmatched tail frames.
+3. Compute dynamic masks frame-to-frame for each aligned stream.
+4. Count augmented dynamic pixels that are farther than `dist_tol_px` from original dynamic regions.
+5. Compute final score:
    `score = max(0.0, 1.0 - total_hallucinated_dynamic_pixels / total_augmented_dynamic_pixels)`
-5. Mark pass/fail using configured `threshold`.
+6. Mark pass/fail using configured `threshold`.
 
 ## Usage
 
@@ -70,6 +71,7 @@ dazel run --auto_output_filter=none //checks/hallucination:run -- \
 
 - **Score**: `1 - (total_hallucinated_dynamic_pixels / total_augmented_dynamic_pixels)` in `[0, 1]`
 - **Pass/Fail**: `passed = (score >= threshold)`
+- **Duration**: elapsed download, decode, and processing time in seconds
 - **JSON file**: `{clip_id}.hallucination.results.json` under `--output-dir`
 - **Console summary**: score, threshold, pass/fail, frame count, and pixel totals
 
@@ -83,7 +85,8 @@ dazel run --auto_output_filter=none //checks/hallucination:run -- \
   "score": 0.8255804747848313,
   "total_frames": 31,
   "total_hallucinated_dynamic_pixels": 15422,
-  "total_augmented_dynamic_pixels": 88419
+  "total_augmented_dynamic_pixels": 88419,
+  "duration_seconds": 2.418
 }
 ```
 
@@ -93,4 +96,5 @@ dazel run --auto_output_filter=none //checks/hallucination:run -- \
 
 1. **Missing credentials**: Confirm `checks/hallucination/.env` is configured when using protected remote paths.
 2. **Invalid paths**: Verify both `--original-video-path` and `--augmented-video-path` point to readable videos.
-3. **Unexpected score changes**: Check `metropolis.hallucination.threshold` and related params in `checks/cosmos_evaluator.yaml`.
+3. **Frame-count warnings**: The checker scores only aligned frames and ignores the unmatched tail of the longer video.
+4. **Unexpected score changes**: Check `metropolis.hallucination.threshold` and related params in `checks/cosmos_evaluator.yaml`.

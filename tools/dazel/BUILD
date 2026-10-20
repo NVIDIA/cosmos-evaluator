@@ -13,12 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_python//python:defs.bzl", "py_library")
+load("@rules_python//python:defs.bzl", "py_binary")
 
-# `dazel.py` is invoked directly as an executable script by the `dazel` shell function
-# defined in `tools/env_setup.sh`. This library target only exists so unit tests can import
-# the module and exercise its dataclasses / pure helpers.
-py_library(
+py_binary(
     name = "dazel",
     srcs = ["dazel.py"],
     visibility = ["//tools/dazel/tests:__pkg__"],

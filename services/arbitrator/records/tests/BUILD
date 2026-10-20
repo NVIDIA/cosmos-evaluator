@@ -27,6 +27,7 @@ py_test(
     name = "checker_execution_record_test",
     srcs = ["checker_execution_record_test.py"],
     deps = [
+        "//database:api_client",
         "//services/arbitrator/records:checker_execution_record",
     ],
 )

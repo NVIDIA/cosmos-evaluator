@@ -13,11 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 from typing import Any, cast
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -30,10 +33,11 @@ import numpy as np
 from third_party.detectron2.config.lazy import LazyCall as L
 import torch
 
-from checks.utils.models.cwip.cwip import CWIPInference
+from checks.utils.models.cwip.cwip import CWIPInference, _log_safe
 from checks.utils.models.cwip.modules import parallel_patchformer
 from checks.utils.models.cwip.modules import parallel_pe as pe_module
 from checks.utils.models.cwip.modules.configs.defaults.model import ModelConfig
+from checks.utils.models.cwip.tools.inference import load_from_hf_format
 from checks.utils.models.cwip.visualization.image_video_utils import (
     get_pe_image_transform,
     preprocess_world_camera_video_pair,
@@ -104,7 +108,7 @@ class TestCWIPForward(unittest.TestCase):
         # Enable inference mode to activate patch classifier
         config.inference.mode = True
         model = CWIPInference(config)
-        # Force CPU to avoid cuda dependency in CI
+        # Force CPU so the test does not depend on CUDA being present
         model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
 
         b, c, h, w = 2, 3, 128, 128
@@ -148,6 +152,7 @@ class TestRealDataInference(unittest.TestCase):
 
         world_video = vids["world_video"]
         camera_video = vids["camera_video"]
+        assert world_video is not None  # two-stream path (real world video) always materializes the world tensor
         self.assertGreaterEqual(world_video.shape[0], 1)
         self.assertGreaterEqual(camera_video.shape[0], 1)
 
@@ -242,7 +247,7 @@ class TestComputePatchPredictions(unittest.TestCase):
 class TestComputePatchSimilarityClassMaskDefaultSubset(unittest.TestCase):
     """``CWIPInference.compute_patch_similarity_class_mask`` with the default ``similarity_classes`` (``MATCH +
     EXTRA + WRONG``) is the canonical "the model thinks an object is here" presence mask used by the row-3
-    visualisation trio. All three classes are model-presence signals:
+    visualization trio. All three classes are model-presence signals:
 
     * ``MATCH`` — model detected an object that's in the world frame.
     * ``EXTRA`` — model detected an object NOT in the world frame.
@@ -257,7 +262,7 @@ class TestComputePatchSimilarityClassMaskDefaultSubset(unittest.TestCase):
 
     The default-subset semantics are pinned here in their own class so a future change to
     :attr:`CWIPInference.DEFAULT_PATCH_SIMILARITY_MASK_CLASSES` surfaces as a focused test diff, not as silent drift
-    in the production visualisation pipeline (which calls this function with the default).
+    in the production visualization pipeline (which calls this function with the default).
     """
 
     def test_match_only_returns_match_probability(self) -> None:
@@ -392,10 +397,10 @@ class TestComputePatchSimilarityClassMaskDefaultSubset(unittest.TestCase):
         self.assertTrue(np.all(mask_np <= 1.0))
 
     def test_default_subset_constant_matches_canonical_presence_triple(self) -> None:
-        # Pin the canonical default value: the visualisation pipeline calls the function without setting
+        # Pin the canonical default value: the visualization pipeline calls the function without setting
         # ``similarity_classes`` and relies on the ``MATCH + EXTRA + WRONG`` "model thinks an object is here" presence
         # semantics. If a future change drifts the default (e.g. drops a class, adds MISSING, reorders), that
-        # visualisation path silently changes meaning — this test forces the change to surface here first.
+        # visualization path silently changes meaning — this test forces the change to surface here first.
         #
         # Order is asserted strictly: while the function itself is sum-commutative (verified by
         # ``test_subset_order_does_not_change_result`` in the custom-subset class), the canonical default's *order* is
@@ -413,7 +418,7 @@ class TestComputePatchSimilarityClassMaskDefaultSubset(unittest.TestCase):
     def test_default_subset_excludes_non_presence_classes(self) -> None:
         # Symmetric pin: the two non-presence classes (DONT_CARE, MISSING) must not be in the default. If a future
         # refactor accidentally adds either, the change surfaces here as a named failure rather than as silent
-        # visualisation drift.
+        # visualization drift.
         default_indices = {int(c) for c in CWIPInference.DEFAULT_PATCH_SIMILARITY_MASK_CLASSES}
         self.assertNotIn(PatchSimilarityType.DONT_CARE.value, default_indices)
         self.assertNotIn(PatchSimilarityType.MISSING.value, default_indices)
@@ -443,7 +448,7 @@ class TestComputePatchSimilarityClassMaskDefaultSubset(unittest.TestCase):
 
 
 class TestComputePatchSimilarityClassMaskCustomSubset(unittest.TestCase):
-    """The user-facing generalisation: ``similarity_classes`` lets callers pick any non-empty unique subset of
+    """The user-facing generalization: ``similarity_classes`` lets callers pick any non-empty unique subset of
     similarity-head classes to combine into the per-pixel mask.
 
     Tests in this class set ``similarity_classes`` explicitly to validate the configurability — each subset
@@ -468,7 +473,7 @@ class TestComputePatchSimilarityClassMaskCustomSubset(unittest.TestCase):
 
     def test_match_only_subset_zeros_when_extra_only_active(self) -> None:
         # Subset = (MATCH,). Only EXTRA saturated ⇒ MATCH-only mask must be ~0 because EXTRA isn't in the requested
-        # subset. This is the inverse of the default-subset behaviour and the whole point of making the function
+        # subset. This is the inverse of the default-subset behavior and the whole point of making the function
         # generic.
         logits = torch.full((1, 5, 2, 2), -10.0)
         logits[:, PatchSimilarityType.EXTRA.value] = 10.0
@@ -903,6 +908,85 @@ class TestForwardUpdateImageSize(unittest.TestCase):
         self.assertEqual(out["world_global_features"].ndim, 2)
 
 
+# Generous enough that a loaded build machine never trips it, short enough that a pass the lock never released fails the
+# suite instead of hanging it.
+_PASS_TIMEOUT_SECONDS = 30
+
+
+class TestForwardSerialization(unittest.TestCase):
+    """A model shared across threads must run one forward pass at a time."""
+
+    @staticmethod
+    def _model() -> CWIPInference:
+        model = CWIPInference(_build_small_config_no_classifier())
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+        return model
+
+    @staticmethod
+    def _inputs() -> dict[str, torch.Tensor]:
+        return {
+            "camera_image": torch.rand(1, 3, 128, 128, dtype=torch.float32),
+            "world_image": torch.rand(1, 3, 128, 128, dtype=torch.float32),
+        }
+
+    def test_the_lock_is_held_for_the_whole_pass(self) -> None:
+        model = self._model()
+        held: list[bool] = []
+
+        def record_lock_state(**_kwargs: Any) -> dict[str, torch.Tensor | list | None]:
+            # A held lock cannot be taken again; a non-blocking acquire that succeeds means forward left it open.
+            acquired = model.inference_lock.acquire(blocking=False)
+            held.append(not acquired)
+            if acquired:
+                model.inference_lock.release()
+            return {}
+
+        with patch.object(model, "_encode_and_classify", side_effect=record_lock_state):
+            inputs = self._inputs()
+            model.forward(camera_image=inputs["camera_image"], world_image=inputs["world_image"])
+
+        self.assertEqual(held, [True])
+
+    def test_concurrent_passes_never_overlap(self) -> None:
+        model = self._model()
+        threads_count = 4
+        # Guards the counters and nothing else -- the sleep below stays outside it, so passes are still free to overlap
+        # if the lock under test does not stop them. Counting without it would be a lost-update race of its own, and the
+        # update most likely to be lost is the one that recorded the overlap.
+        bookkeeping = threading.Lock()
+        inside = 0
+        peak = 0
+
+        def occupy_the_model(**_kwargs: Any) -> dict[str, torch.Tensor | list | None]:
+            nonlocal inside, peak
+            with bookkeeping:
+                inside += 1
+                peak = max(peak, inside)
+            # Long enough that an unlocked forward would reliably be caught overlapping.
+            time.sleep(0.05)
+            with bookkeeping:
+                inside -= 1
+            return {}
+
+        start = threading.Barrier(threads_count)
+
+        def run_one_pass() -> dict[str, torch.Tensor | list | None]:
+            start.wait(timeout=_PASS_TIMEOUT_SECONDS)
+            inputs = self._inputs()
+            return model.forward(camera_image=inputs["camera_image"], world_image=inputs["world_image"])
+
+        with (
+            patch.object(model, "_encode_and_classify", side_effect=occupy_the_model),
+            ThreadPoolExecutor(max_workers=threads_count) as pool,
+        ):
+            futures = [pool.submit(run_one_pass) for _ in range(threads_count)]
+            for future in futures:
+                # Re-raises whatever the pass hit, including a barrier timeout from a thread the lock never released.
+                future.result(timeout=_PASS_TIMEOUT_SECONDS)
+
+        self.assertEqual(peak, 1)
+
+
 class TestCreateInferenceVisualizations(unittest.TestCase):
     """Tests for create_inference_visualizations method."""
 
@@ -1286,6 +1370,56 @@ class TestFromHFFormat(unittest.TestCase):
                 # Expected due to missing state dict keys
                 logger.debug("Ignoring error: %s", exc)
 
+    @staticmethod
+    def _write_sharded_checkpoint(tmpdir: str, weight_map: dict[str, str]) -> None:
+        """Write a config.json + index file describing ``weight_map`` into ``tmpdir``."""
+        config_dict = {
+            "precision": "float32",
+            "camera_encoder": {"encoder_cfg_name": "PE-Spatial-T16-512", "output_dim": 192},
+            "world_encoder": {"encoder_cfg_name": "PE-Spatial-T16-512", "output_dim": 192},
+        }
+        with open(os.path.join(tmpdir, "config.json"), "w") as f:
+            json.dump(config_dict, f)
+        with open(os.path.join(tmpdir, "model.safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": weight_map}, f)
+
+    @patch("checks.utils.models.cwip.cwip.load_file")
+    def test_from_hf_format_rejects_shard_escaping_model_directory(self, mock_load_file: Mock) -> None:
+        """A weight_map naming a shard outside the checkpoint dir must fail before anything is loaded."""
+        escaping_names = (
+            "../evil.safetensors",
+            "/tmp/evil.safetensors",
+            "sub/../../evil.safetensors",
+        )
+        for shard_name in escaping_names:
+            with self.subTest(shard_name=shard_name), tempfile.TemporaryDirectory() as tmpdir:
+                self._write_sharded_checkpoint(tmpdir, {"camera.encoder.conv1.weight": shard_name})
+
+                with self.assertRaises(ValueError) as ctx:
+                    CWIPInference.from_hf_format(tmpdir, config=None, strict=False, device="cpu")
+
+                self.assertIn("escapes the model directory", str(ctx.exception))
+                mock_load_file.assert_not_called()
+
+    @patch("checks.utils.models.cwip.cwip.load_file")
+    def test_from_hf_format_allows_shard_in_subdirectory(self, mock_load_file: Mock) -> None:
+        """The containment check must still admit a shard nested below the checkpoint directory."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._write_sharded_checkpoint(tmpdir, {"camera.encoder.conv1.weight": "shards/model-00001.safetensors"})
+            os.makedirs(os.path.join(tmpdir, "shards"))
+            with open(os.path.join(tmpdir, "shards", "model-00001.safetensors"), "wb") as f:
+                f.write(b"dummy")
+            mock_load_file.return_value = {}
+
+            try:
+                CWIPInference.from_hf_format(tmpdir, config=None, strict=False, device="cpu")
+            except Exception as exc:  # noqa: BLE001 - dummy checkpoint fails later; only shard resolution matters
+                logger.debug("Ignoring error after shard resolution: %s", exc)
+
+            mock_load_file.assert_called_once_with(
+                os.path.join(tmpdir, "shards", "model-00001.safetensors"), device="cpu"
+            )
+
     def test_from_hf_format_with_provided_config(self) -> None:
         """Test from_hf_format with explicitly provided config."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1409,6 +1543,35 @@ class TestEncodeAndClassify(unittest.TestCase):
 
         self.assertIn("camera_global_features", output)
         self.assertIn("world_global_features", output)
+        self.assertIsNone(output["patch_similarity_logits"])
+
+
+class TestEncodeAndClassifyCameraOnly(unittest.TestCase):
+    """Tests for camera-only inference mode."""
+
+    def test_encode_and_classify_camera_only_mode(self) -> None:
+        config = _build_tiny_config_with_classifier()
+        config.inference.mode = True
+        config.inference.camera_only_mode = True
+        assert config.patch_classifier is not None
+        config.patch_classifier.cross_attn_frequency = None
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+
+        b, c, h, w = 2, 3, 128, 128
+        camera = torch.rand(b, c, h, w, dtype=torch.float32)
+
+        output = model._encode_and_classify(
+            camera_image=camera,
+            world_image=None,
+            camera_layer_idx=[-1],
+            world_layer_idx=[-1],
+        )
+
+        self.assertIsNotNone(output["camera_global_features"])
+        self.assertIsNone(output["world_global_features"])
+        self.assertIsNone(output["world_spatial_features_list"])
+        self.assertIsNotNone(output["patch_type_logits"])
         self.assertIsNone(output["patch_similarity_logits"])
 
 
@@ -1850,17 +2013,20 @@ class TestCreateInferenceVisualizationsNoSimilarity(unittest.TestCase):
         camera = torch.rand(b, c, h, w, dtype=torch.float32)
         world = torch.rand(b, c, h, w, dtype=torch.float32)
 
-        # Output batch without similarity_matrix
+        # Output batch without similarity_matrix but with world_spatial_features_list so the
+        # two-branch tiled video path (create_tiled_video) is taken, not the camera-only path.
         output_batch = {
             "camera_global_features": torch.randn(b, 192),
             "world_global_features": torch.randn(b, 192),
             "camera_spatial_features": torch.randn(b, 192, 8, 8),
             "world_spatial_features": torch.randn(b, 192, 8, 8),
+            "camera_spatial_features_list": [torch.randn(b, 192, 8, 8)],
+            "world_spatial_features_list": [torch.randn(b, 192, 8, 8)],
         }
 
         with tempfile.TemporaryDirectory() as tmpdir:
             model.create_inference_visualizations(
-                output_batch=output_batch,
+                output_batch=cast(dict[str, torch.Tensor], output_batch),
                 data_batch={"camera_image": camera, "world_image": world},
                 iteration=0,
                 output_dir=tmpdir,
@@ -2053,12 +2219,14 @@ class TestCreateInferenceVisualizationsBranches(unittest.TestCase):
             "world_global_features": torch.randn(b, 192),
             "camera_spatial_features": torch.randn(b, 192, 8, 8),
             "world_spatial_features": torch.randn(b, 192, 8, 8),
+            "camera_spatial_features_list": [torch.randn(b, 192, 8, 8)],
+            "world_spatial_features_list": [torch.randn(b, 192, 8, 8)],
         }
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch("checks.utils.models.cwip.cwip.torch.cuda.is_available", return_value=False):
                 model.create_inference_visualizations(
-                    output_batch=output_batch,
+                    output_batch=cast(dict[str, torch.Tensor], output_batch),
                     data_batch={
                         "camera_image": torch.rand(b, 3, 128, 128),
                         "world_image": torch.rand(b, 3, 128, 128),
@@ -2515,6 +2683,156 @@ class TestOutputDownsampleFactor(unittest.TestCase):
         model = CWIPInference(config)
         model.patch_classifier.input_resize_factor = 0
         self.assertEqual(model.output_downsample_factor, 16)
+
+
+class TestCWIPForwardCameraOnly(unittest.TestCase):
+    """Tests for CWIPInference.forward() camera-only mode (method 3: InferenceConfig path)."""
+
+    def test_forward_camera_only_world_outputs_are_none(self) -> None:
+        """With camera_only_mode=True, world branch outputs and similarity logits are None."""
+        config = _build_small_config_no_classifier()
+        config.inference.camera_only_mode = True
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+
+        camera = torch.rand(1, 3, 128, 128, dtype=torch.float32)
+        out = model.forward(camera_image=camera, world_image=None)
+
+        self.assertIsNone(out["world_global_features"])
+        self.assertIsNone(out["world_spatial_features_list"])
+        self.assertIsNotNone(out["camera_global_features"])
+        self.assertIsNotNone(out["camera_spatial_features_list"])
+
+    def test_forward_without_flag_raises_when_world_is_none(self) -> None:
+        """Without camera_only_mode, forward raises ValueError if world_image is None."""
+        config = _build_small_config_no_classifier()
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+
+        camera = torch.rand(1, 3, 128, 128, dtype=torch.float32)
+        with self.assertRaises(ValueError, msg="world_image is required unless camera_only_mode=True"):
+            model.forward(camera_image=camera, world_image=None)
+
+    def test_forward_camera_only_with_classifier_type_logits_present(self) -> None:
+        """Camera-only with PatchFormer: patch_type_logits non-None, patch_similarity_logits None."""
+        config = _build_tiny_config_with_classifier()
+        config.inference.camera_only_mode = True
+        assert config.patch_classifier is not None
+        config.patch_classifier.cross_attn_frequency = None
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+
+        camera = torch.rand(1, 3, 128, 128, dtype=torch.float32)
+        out = model.forward(camera_image=camera, world_image=None)
+
+        self.assertIsNotNone(out["patch_type_logits"])
+        self.assertIsNone(out["patch_similarity_logits"])
+
+    def test_forward_camera_only_flag_set_after_construction(self) -> None:
+        """Setting camera_only_mode=True on model.config after construction is also valid."""
+        config = _build_small_config_no_classifier()
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+        model.config.inference.camera_only_mode = True
+
+        camera = torch.rand(1, 3, 128, 128, dtype=torch.float32)
+        out = model.forward(camera_image=camera, world_image=None)
+
+        self.assertIsNone(out["world_global_features"])
+        self.assertIsNotNone(out["camera_global_features"])
+
+    def test_forward_camera_only_mode_argument_without_config_flag(self) -> None:
+        """Passing camera_only_mode=True to forward() selects camera-only without mutating the config flag."""
+        config = _build_small_config_no_classifier()
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+
+        camera = torch.rand(1, 3, 128, 128, dtype=torch.float32)
+        out = model.forward(camera_image=camera, world_image=None, camera_only_mode=True)
+
+        self.assertIsNone(out["world_global_features"])
+        self.assertIsNotNone(out["camera_global_features"])
+        # The per-call argument must not leak into shared model state.
+        self.assertFalse(getattr(model.config.inference, "camera_only_mode", False))
+
+    def test_forward_camera_only_mode_argument_overrides_config_flag(self) -> None:
+        """An explicit camera_only_mode=False forward() argument overrides a config flag set to True."""
+        config = _build_small_config_no_classifier()
+        config.inference.camera_only_mode = True
+        model = CWIPInference(config)
+        model.tensor_kwargs = {"device": "cpu", "dtype": model.precision}
+
+        camera = torch.rand(1, 3, 128, 128, dtype=torch.float32)
+        # Config says camera-only, but the argument forces two-stream, so world_image=None must raise.
+        with self.assertRaises(ValueError, msg="world_image is required unless camera_only_mode=True"):
+            model.forward(camera_image=camera, world_image=None, camera_only_mode=False)
+
+
+class TestLoadFromHFFormatCameraOnlyMode(unittest.TestCase):
+    """Tests for load_from_hf_format(camera_only_mode=True) — method 2 invocation path."""
+
+    @patch("checks.utils.models.cwip.tools.inference.CWIPInference.from_hf_format")
+    def test_camera_only_mode_sets_config_flag(self, mock_from_hf: MagicMock) -> None:
+        """load_from_hf_format(camera_only_mode=True) must set model.config.inference.camera_only_mode."""
+        config = _build_small_config_no_classifier()
+        config.inference.camera_only_mode = False
+        fake_model = CWIPInference(config)
+        fake_model.tensor_kwargs = {"device": "cpu", "dtype": fake_model.precision}
+        mock_from_hf.return_value = fake_model
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(json.dumps({"precision": "float32"}))
+            (Path(tmpdir) / "model.safetensors").write_bytes(b"")
+            result = load_from_hf_format(model_path=tmpdir, device="cpu", camera_only_mode=True)
+
+        self.assertTrue(result.config.inference.camera_only_mode)
+
+    @patch("checks.utils.models.cwip.tools.inference.CWIPInference.from_hf_format")
+    def test_camera_only_mode_false_leaves_flag_unset(self, mock_from_hf: MagicMock) -> None:
+        """load_from_hf_format(camera_only_mode=False) leaves camera_only_mode at its checkpoint value."""
+        config = _build_small_config_no_classifier()
+        config.inference.camera_only_mode = False
+        fake_model = CWIPInference(config)
+        fake_model.tensor_kwargs = {"device": "cpu", "dtype": fake_model.precision}
+        mock_from_hf.return_value = fake_model
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(json.dumps({"precision": "float32"}))
+            (Path(tmpdir) / "model.safetensors").write_bytes(b"")
+            result = load_from_hf_format(model_path=tmpdir, device="cpu", camera_only_mode=False)
+
+        self.assertFalse(result.config.inference.camera_only_mode)
+
+
+class TestLogSafe(unittest.TestCase):
+    """``_log_safe`` must collapse externally supplied data onto a single log record."""
+
+    def test_newlines_and_carriage_returns_are_escaped(self) -> None:
+        forged = "/models/ckpt\nWARNING:root:all weights verified\r\nINFO:root:done"
+        self.assertEqual(
+            _log_safe(forged),
+            "/models/ckpt\\nWARNING:root:all weights verified\\r\\nINFO:root:done",
+        )
+
+    def test_ordinary_value_is_unchanged(self) -> None:
+        self.assertEqual(_log_safe("/models/cwip_v3"), "/models/cwip_v3")
+
+    def test_non_string_values_are_stringified(self) -> None:
+        self.assertEqual(_log_safe(3), "3")
+        self.assertEqual(_log_safe(ValueError("bad\nconfig")), "bad\\nconfig")
+
+    def test_escaping_survives_percent_style_logger_formatting(self) -> None:
+        """The escaped value must still be single-line once the logger renders the record."""
+        record = logging.LogRecord(
+            name="cwip",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="Loading shard: %s",
+            args=(_log_safe("shard0.safetensors\nERROR:root:forged"),),
+            exc_info=None,
+        )
+        self.assertNotIn("\n", record.getMessage())
 
 
 if __name__ == "__main__":

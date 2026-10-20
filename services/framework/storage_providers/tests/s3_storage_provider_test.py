@@ -22,8 +22,12 @@ import sys
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import aiohttp
 from botocore.exceptions import ClientError, NoCredentialsError
+from multidict import CIMultiDict, CIMultiDictProxy
+from pydantic import ValidationError
 import pytest
+from yarl import URL
 
 from services.framework.protocols.storage_provider import StorageProvider, StorageUrls
 from services.framework.storage_providers.config import S3Config
@@ -34,7 +38,59 @@ from services.framework.storage_providers.exceptions import (
     StoragePermissionError,
     StorageQuotaExceededError,
 )
-from services.framework.storage_providers.s3_storage_provider import S3StorageProvider
+from services.framework.storage_providers.s3_storage_provider import S3StorageProvider, _describe_download_error
+from services.settings_base import S3Credentials
+
+_CLIENT_SESSION_TARGET = "services.framework.storage_providers.s3_storage_provider.aiohttp.ClientSession"
+
+
+def _make_response_cm(
+    status: int,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+    *,
+    body_error: BaseException | None = None,
+    status_error: BaseException | None = None,
+) -> AsyncMock:
+    """Builds a mock aiohttp response context manager.
+
+    ``body_error`` is raised after ``body`` has been yielded, simulating a transfer that dies partway through the
+    payload; ``status_error`` is raised from ``raise_for_status()`` instead, simulating an HTTP error response.
+    """
+    response = AsyncMock()
+    response.status = status
+    response.headers = headers or {}
+    response.raise_for_status = MagicMock(side_effect=status_error)
+
+    async def iter_chunked(size: int) -> AsyncIterator[bytes]:
+        for offset in range(0, len(body), size):
+            yield body[offset : offset + size]
+        if body_error is not None:
+            raise body_error
+
+    response.content.iter_chunked = iter_chunked
+    return AsyncMock(__aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=None))
+
+
+def _make_session_cm(get_side_effect: Any) -> AsyncMock:
+    """Wraps ``get_side_effect`` in a mock ClientSession context manager."""
+    session = AsyncMock()
+    session.get = MagicMock(side_effect=get_side_effect)
+    return AsyncMock(__aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock(return_value=None))
+
+
+def _http_error(status: int) -> aiohttp.ClientResponseError:
+    """Builds the ClientResponseError that ``raise_for_status()`` would raise for ``status``."""
+    return aiohttp.ClientResponseError(MagicMock(), (), status=status, message=f"HTTP {status}")
+
+
+def _parse_range(headers: dict[str, str] | None) -> tuple[int, int] | None:
+    """Extracts ``(start, end)`` from a ``Range: bytes=<start>-<end>`` header, or None when there is no Range."""
+    byte_range = (headers or {}).get("Range", "")
+    if not byte_range.startswith("bytes="):
+        return None
+    start_s, end_s = byte_range[len("bytes=") :].split("-")
+    return int(start_s), int(end_s)
 
 
 class TestS3Config:
@@ -100,6 +156,34 @@ class TestS3Config:
         assert config.retry_mode == "standard"
         assert config.storage_class == "REDUCED_REDUNDANCY"
         assert config.enable_versioning is True
+
+    def test_config_download_defaults(self) -> None:
+        """The HTTP download knobs default to a 1 MiB chunk and a 3-attempt doubling backoff."""
+        config = S3Config(bucket_name="test-bucket")
+
+        assert config.download_chunk_size == 1 << 20
+        assert config.download_max_attempts == 3
+        assert config.download_retry_backoff_base == 0.5
+        assert config.download_retry_backoff_factor == 2.0
+        # Distinct from botocore's client-level retry budget, which governs boto3 calls rather than HTTP downloads.
+        assert config.max_attempts == 3
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            # A zero/negative chunk size makes iter_chunked yield empty bytes forever; zero attempts makes
+            # _transfer_with_retry skip the transfer entirely and report success on an empty file.
+            ("download_chunk_size", 0),
+            ("download_chunk_size", -1),
+            ("download_max_attempts", 0),
+            ("download_retry_backoff_base", -0.1),
+            ("download_retry_backoff_factor", -1.0),
+        ],
+    )
+    def test_config_download_bounds_reject_invalid_values(self, field: str, value: float) -> None:
+        """Out-of-range download knobs fail at the config boundary rather than mid-transfer."""
+        with pytest.raises(ValidationError):
+            S3Config(bucket_name="test-bucket", **{field: value})
 
     def test_get_boto3_config(self) -> None:
         """Tests boto3 config generation."""
@@ -256,7 +340,7 @@ class TestS3StorageProvider:
         assert provider.make_key_prefix("/tmp/x", "egomotion", "cam_front") == "tmp/x/egomotion/cam_front/"
 
     def test_make_key_prefix_strips_trailing_slash(self, provider: S3StorageProvider) -> None:
-        """Trailing slashes are normalised."""
+        """Trailing slashes are normalized."""
         assert provider.make_key_prefix("/tmp/x/", "egomotion", "cam_front") == "tmp/x/egomotion/cam_front/"
 
     def test_make_key_prefix_relative_first_part(self, provider: S3StorageProvider) -> None:
@@ -1048,6 +1132,315 @@ class TestS3StorageProviderNewMethods:
         assert destination.read_bytes() == payload
 
     @pytest.mark.asyncio
+    async def test_download_from_url_retries_payload_error(self, tmp_path: Path) -> None:
+        """A ClientPayloadError mid-body is retried, and the retry overwrites the partial first attempt.
+
+        This is the aiohttp 3.14 failure mode where a clean connection close while the parser is paused by
+        back-pressure surfaces a ContentLengthError even though every byte arrived.
+        """
+        config = S3Config(bucket_name="test-bucket", download_retry_backoff_base=0.0)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "video.mp4"
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Signature=abc"
+        full_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(200)  # probe: no range support -> single-stream path
+            nonlocal full_gets
+            full_gets += 1
+            if full_gets == 1:
+                payload_error = aiohttp.ClientPayloadError("Response payload is not completed")
+                return _make_response_cm(200, b"truncated", body_error=payload_error)
+            return _make_response_cm(200, b"the complete object")
+
+        with patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)):
+            result = await provider.download_from_url(url, destination)
+
+        assert result == destination
+        assert destination.read_bytes() == b"the complete object", "retry must truncate the failed attempt's bytes"
+        assert full_gets == 2
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_retry_budget_exhausted(self, tmp_path: Path) -> None:
+        """Once every attempt fails, the error surfaces as S3StorageError and no partial file is left behind."""
+        config = S3Config(bucket_name="test-bucket", download_retry_backoff_base=0.0, download_max_attempts=3)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "video.mp4"
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Signature=abc"
+        full_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(200)
+            nonlocal full_gets
+            full_gets += 1
+            return _make_response_cm(200, b"partial", body_error=aiohttp.ClientPayloadError("payload not completed"))
+
+        with (
+            patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)),
+            pytest.raises(S3StorageError, match="Failed to download"),
+        ):
+            await provider.download_from_url(url, destination)
+
+        assert full_gets == 3, "must stop at download_max_attempts"
+        assert not destination.exists()
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_does_not_retry_4xx(self, tmp_path: Path) -> None:
+        """A 403 (e.g. an expired presigned URL) fails on the first attempt - retrying can never help."""
+        config = S3Config(bucket_name="test-bucket", download_retry_backoff_base=0.0)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "video.mp4"
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Signature=abc"
+        full_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(403)
+            nonlocal full_gets
+            full_gets += 1
+            return _make_response_cm(403, status_error=_http_error(403))
+
+        with (
+            patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)),
+            pytest.raises(S3StorageError, match="Failed to download"),
+        ):
+            await provider.download_from_url(url, destination)
+
+        assert full_gets == 1, "a 4xx must not be retried"
+        assert not destination.exists()
+
+    def test_retry_log_description_redacts_presigned_url(self) -> None:
+        """A retried 5xx is logged as type + status, never as the exception's URL-bearing repr."""
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Credential=AKIA%2Fus-west-2&X-Amz-Signature=deadbeef"
+        request_info = aiohttp.RequestInfo(URL(url), "GET", CIMultiDictProxy(CIMultiDict()))
+        exc = aiohttp.ClientResponseError(request_info, (), status=503, message="Service Unavailable")
+
+        described = _describe_download_error(exc)
+
+        assert described == "ClientResponseError(status=503)"
+        # The redaction is load-bearing only because the exception really does carry the signature.
+        assert "X-Amz-Signature" in repr(exc) and "X-Amz-Signature" in str(exc)
+
+    def test_retry_log_description_keeps_url_free_detail(self) -> None:
+        """Failures that cannot carry a presigned URL keep their message, which is the useful diagnostic."""
+        described = _describe_download_error(aiohttp.ClientPayloadError("received 100 of 200 bytes"))
+
+        assert described == "ClientPayloadError: received 100 of 200 bytes"
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_retries_5xx(self, tmp_path: Path) -> None:
+        """A transient 503 from S3 is retried, unlike a 4xx."""
+        config = S3Config(bucket_name="test-bucket", download_retry_backoff_base=0.0)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "video.mp4"
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Signature=abc"
+        full_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(200)
+            nonlocal full_gets
+            full_gets += 1
+            if full_gets == 1:
+                return _make_response_cm(503, status_error=_http_error(503))
+            return _make_response_cm(200, b"served on retry")
+
+        with patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)):
+            await provider.download_from_url(url, destination)
+
+        assert full_gets == 2
+        assert destination.read_bytes() == b"served on retry"
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_does_not_retry_refused_redirect(self, tmp_path: Path) -> None:
+        """The SSRF redirect guard is not a transient failure - it must fail immediately, not burn the budget."""
+        config = S3Config(bucket_name="test-bucket", download_retry_backoff_base=0.0)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "video.mp4"
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Signature=abc"
+        full_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(302)
+            nonlocal full_gets
+            full_gets += 1
+            return _make_response_cm(302)
+
+        with (
+            patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)),
+            pytest.raises(S3StorageError, match="redirect"),
+        ):
+            await provider.download_from_url(url, destination)
+
+        assert full_gets == 1
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_uses_configured_chunk_size(self, tmp_path: Path) -> None:
+        """The streaming read uses download_chunk_size, which also sets aiohttp's read high-water mark."""
+        config = S3Config(bucket_name="test-bucket", download_chunk_size=4)
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "f.bin"
+        url = "https://bucket.s3.amazonaws.com/f.bin?X-Amz-Signature=abc"
+        chunk_sizes: list[int] = []
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(200)
+            response = AsyncMock()
+            response.status = 200
+            response.headers = {}
+            response.raise_for_status = MagicMock()
+
+            async def iter_chunked(size: int) -> AsyncIterator[bytes]:
+                chunk_sizes.append(size)
+                yield b"abcdefgh"
+
+            response.content.iter_chunked = iter_chunked
+            return AsyncMock(__aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock(return_value=None))
+
+        with patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)) as mock_session_cls:
+            await provider.download_from_url(url, destination)
+
+        assert chunk_sizes == [4]
+        # read_bufsize is the half that actually widens the reader's watermarks; iter_chunked alone would leave the
+        # parser pausing at aiohttp's 64 KiB default.
+        assert mock_session_cls.call_args.kwargs["read_bufsize"] == 4
+        assert destination.read_bytes() == b"abcdefgh"
+
+    @pytest.mark.asyncio
+    async def test_download_backoff_grows_exponentially(self, tmp_path: Path) -> None:
+        """Retry delays follow base * factor ** (attempt - 1)."""
+        config = S3Config(
+            bucket_name="test-bucket",
+            download_max_attempts=3,
+            download_retry_backoff_base=0.25,
+            download_retry_backoff_factor=3.0,
+        )
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "video.mp4"
+        url = "https://bucket.s3.amazonaws.com/video.mp4?X-Amz-Signature=abc"
+        delays: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            if _parse_range(headers) is not None:
+                return _make_response_cm(200)
+            return _make_response_cm(200, b"x", body_error=aiohttp.ClientPayloadError("payload not completed"))
+
+        with (
+            patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)),
+            patch("services.framework.storage_providers.s3_storage_provider.asyncio.sleep", fake_sleep),
+            pytest.raises(S3StorageError),
+        ):
+            await provider.download_from_url(url, destination)
+
+        assert delays == [0.25, 0.75], "one sleep between each pair of attempts, doubling per the factor"
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_multipart_retries_single_part(self, tmp_path: Path) -> None:
+        """A transient failure on one ranged part is retried in place, not demoted to a single-stream GET."""
+        payload = bytes(range(256)) * 64  # 16 KiB -> 4 parts at a 4 KiB chunk size
+        total = len(payload)
+        config = S3Config(
+            bucket_name="test-bucket",
+            multipart_threshold=1024,
+            multipart_chunksize=4096,
+            download_retry_backoff_base=0.0,
+        )
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "big.bin"
+        url = "https://bucket.s3.amazonaws.com/big.bin?X-Amz-Signature=abc"
+        flaky_part_attempts = 0
+        rangeless_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            byte_range = _parse_range(headers)
+            if byte_range is None:
+                nonlocal rangeless_gets
+                rangeless_gets += 1
+                return _make_response_cm(200, payload)
+            start, end = byte_range
+            if (start, end) == (0, 0):
+                return _make_response_cm(206, payload[0:1], {"Content-Range": f"bytes 0-0/{total}"})
+            content_range = {"Content-Range": f"bytes {start}-{end}/{total}"}
+            if (start, end) == (4096, 8191):
+                nonlocal flaky_part_attempts
+                flaky_part_attempts += 1
+                if flaky_part_attempts == 1:
+                    payload_error = aiohttp.ClientPayloadError("payload not completed")
+                    return _make_response_cm(206, payload[start : start + 16], content_range, body_error=payload_error)
+            return _make_response_cm(206, payload[start : end + 1], content_range)
+
+        with patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)):
+            result = await provider.download_from_url(url, destination)
+
+        assert result == destination
+        assert destination.read_bytes() == payload, "the retried part must overwrite its own partial write"
+        assert flaky_part_attempts == 2
+        assert rangeless_gets == 0, "a retryable part failure must not demote the object to single-stream"
+
+    @pytest.mark.asyncio
+    async def test_download_from_url_multipart_non_206_falls_back_without_retry(self, tmp_path: Path) -> None:
+        """A server declining Range is not transient: parts fail once each and the download degrades immediately."""
+        payload = bytes(range(256)) * 32  # 8 KiB -> 2 parts at a 4 KiB chunk size
+        total = len(payload)
+        config = S3Config(
+            bucket_name="test-bucket",
+            multipart_threshold=1024,
+            multipart_chunksize=4096,
+            download_retry_backoff_base=0.0,
+            download_max_attempts=3,
+        )
+        provider = S3StorageProvider(config)
+        destination = tmp_path / "big.bin"
+        url = "https://bucket.s3.amazonaws.com/big.bin?X-Amz-Signature=abc"
+        part_gets = 0
+        rangeless_gets = 0
+
+        def session_get(
+            req_url: str, headers: dict[str, str] | None = None, ssl: Any = None, allow_redirects: bool = True
+        ) -> AsyncMock:
+            byte_range = _parse_range(headers)
+            if byte_range is None:
+                nonlocal rangeless_gets
+                rangeless_gets += 1
+                return _make_response_cm(200, payload)
+            if byte_range == (0, 0):
+                return _make_response_cm(206, payload[0:1], {"Content-Range": f"bytes 0-0/{total}"})
+            nonlocal part_gets
+            part_gets += 1
+            return _make_response_cm(200, payload)  # range silently ignored by the server
+
+        with patch(_CLIENT_SESSION_TARGET, return_value=_make_session_cm(session_get)):
+            result = await provider.download_from_url(url, destination)
+
+        assert result == destination
+        assert destination.read_bytes() == payload
+        assert part_gets <= 2, "a declined Range must not be retried per part (2 parts, 1 attempt each)"
+        assert rangeless_gets == 1, "the download must fall back to a single streaming GET"
+
+    @pytest.mark.asyncio
     async def test_download_from_url_raw_s3(
         self, provider: S3StorageProvider, mock_client: AsyncMock, tmp_path: Path
     ) -> None:
@@ -1172,26 +1565,32 @@ class TestS3StorageProviderNewMethods:
             await provider.download_from_url(str(tmp_path / "does-not-exist.bin"), destination)
 
     def test_from_settings(self) -> None:
-        """Tests factory method from_settings."""
+        """Tests factory method from_settings, which reads the region from the configured output storage URL."""
         mock_settings = MagicMock()
-        mock_settings.storage_access_key = "test-access-key"
-        mock_settings.storage_secret_key = "test-secret-key"
-        mock_settings.storage_region = "us-west-2"
+        mock_settings.s3_credentials = S3Credentials("test-access-key", "test-secret-key", "test-session-token")
+        mock_settings.output_storage_type = "s3"
+        mock_settings.output_storage_url = ""
+        mock_settings.storage_url = "https://other-bucket.s3.us-west-2.amazonaws.com"
 
         with patch("services.framework.storage_providers.s3_storage_provider.SettingsBase") as mock_cls:
             mock_cls.return_value = mock_settings
             mock_cls.get_env_files.return_value = []
             provider = S3StorageProvider.from_settings(bucket_name="my-bucket")
 
+        # The caller's bucket wins over the one the storage URL names; only the region is taken from the URL.
         assert provider.config.bucket_name == "my-bucket"
         assert provider.config.region_name == "us-west-2"
+        # Without the session token a signature minted from assumed-role credentials is rejected by S3.
+        assert provider.config.aws_session_token is not None
+        assert provider.config.aws_session_token.get_secret_value() == "test-session-token"
 
     def test_from_settings_default_region(self) -> None:
-        """Tests from_settings with no region falls back to us-east-1."""
+        """Tests from_settings with no storage URL falls back to us-east-1."""
         mock_settings = MagicMock()
-        mock_settings.storage_access_key = "test-access-key"
-        mock_settings.storage_secret_key = "test-secret-key"
-        mock_settings.storage_region = None
+        mock_settings.s3_credentials = S3Credentials("test-access-key", "test-secret-key", None)
+        mock_settings.output_storage_type = "s3"
+        mock_settings.output_storage_url = ""
+        mock_settings.storage_url = ""
 
         with patch("services.framework.storage_providers.s3_storage_provider.SettingsBase") as mock_cls:
             mock_cls.return_value = mock_settings
@@ -1199,6 +1598,22 @@ class TestS3StorageProviderNewMethods:
             provider = S3StorageProvider.from_settings(bucket_name="my-bucket")
 
         assert provider.config.bucket_name == "my-bucket"
+        assert provider.config.region_name == "us-east-1"
+        assert provider.config.aws_session_token is None
+
+    def test_from_settings_ignores_non_s3_storage_url(self) -> None:
+        """An Azure output URL names no AWS region, so the fallback applies rather than a parse failure."""
+        mock_settings = MagicMock()
+        mock_settings.s3_credentials = S3Credentials(None, "account-key", None)
+        mock_settings.output_storage_type = "azure"
+        mock_settings.output_storage_url = "https://myacct.blob.core.windows.net/my-container"
+        mock_settings.storage_url = ""
+
+        with patch("services.framework.storage_providers.s3_storage_provider.SettingsBase") as mock_cls:
+            mock_cls.return_value = mock_settings
+            mock_cls.get_env_files.return_value = []
+            provider = S3StorageProvider.from_settings(bucket_name="my-bucket")
+
         assert provider.config.region_name == "us-east-1"
 
 

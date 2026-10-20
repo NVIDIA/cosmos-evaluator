@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary")
 
 py_binary(
     name = "lcov_to_cobertura",
     srcs = ["lcov_to_cobertura.py"],
-    deps = [requirement("lcov_cobertura")],
+    visibility = ["//tools/coverage/tests:__pkg__"],
+    deps = ["@pypi//lcov_cobertura"],
 )

@@ -24,8 +24,6 @@ bundled in the app layer).
 import json
 import logging
 import os
-import re
-import subprocess
 import time
 from typing import Any
 import unittest
@@ -35,57 +33,11 @@ import urllib.request
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from utils.bazel import get_runfiles_path
+from utils.container_images import load_image
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-def load_image() -> str:
-    """Load the OCI image into Docker using the image_load.sh script.
-
-    The oci_load rule in rules_oci 2.x creates a shell script that pipes
-    a tar stream to docker load. The image tag is parsed directly from the
-    script's stdout ("Loaded image: <tag>") rather than reconstructing it
-    from version.txt, since version.txt is not available in the test's
-    runfiles (the oci_load/oci_image rules don't propagate Python runfiles).
-
-    Returns:
-        The name/tag of the loaded image.
-
-    Raises:
-        FileNotFoundError: If the loader script cannot be found.
-        subprocess.CalledProcessError: If loading fails.
-        ValueError: If the image tag cannot be parsed from the script output.
-    """
-    loader_script = get_runfiles_path("services/attribute_verification/tests/test_image_load.sh")
-
-    if not loader_script or not os.path.isfile(loader_script):
-        raise FileNotFoundError(
-            "Could not find test_image_load.sh script. Make sure the test depends on :test_image_load."
-        )
-
-    logger.info("Loading image using script: %s", loader_script)
-
-    result = subprocess.run(
-        ["bash", loader_script],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-    logger.info("Image load output: %s", result.stdout)
-    if result.stderr:
-        logger.warning("Image load stderr: %s", result.stderr)
-
-    match = re.search(r"Loaded image:\s*(\S+)", result.stdout)
-    if not match:
-        raise ValueError(f"Could not parse image tag from image_load.sh output: {result.stdout}")
-
-    image_tag = match.group(1)
-    logger.info("Parsed image tag: %s", image_tag)
-    return image_tag
 
 
 _raw_port = os.environ.get("UVICORN_PORT")
@@ -132,7 +84,7 @@ class TestAttributeVerificationImage(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """Loads the Docker image and start the container."""
-        cls.image_name = load_image()
+        cls.image_name = load_image("services/attribute_verification/tests/test_image_load.sh")
         logger.info("Using image: %s", cls.image_name)
 
         # Start a shared container for all tests
@@ -146,7 +98,7 @@ class TestAttributeVerificationImage(unittest.TestCase):
         """Stops the shared container.
 
         The loaded Docker image is intentionally kept to preserve layer cache for
-        subsequent runs. The CI after_script handles cleanup via docker image prune.
+        subsequent runs. Cleanup is left to the caller's `docker image prune`.
         """
         if hasattr(cls, "container") and cls.container:
             cls.container.stop()
@@ -257,6 +209,37 @@ class TestAttributeVerificationImage(unittest.TestCase):
             "THIRD-PARTY-NOTICES.txt not found at /app/THIRD-PARTY-NOTICES.txt in the container image",
         )
 
+    def test_system_trust_store_has_certificates(self) -> None:
+        """The packaged Python must find system CAs without a host mount or SSL_CERT_FILE override."""
+        wrapped = self.container.get_wrapped_container()
+        exit_code, output = wrapped.exec_run(
+            [
+                "/bin/sh",
+                "-c",
+                'python_path=$(find /app/rest_api_deployment.runfiles -path "*/bin/python3" -print -quit); '
+                'env -u SSL_CERT_FILE -u SSL_CERT_DIR "$python_path" -c '
+                "'import ssl; context = ssl.create_default_context(); "
+                "assert context.get_ca_certs(), context.cert_store_stats()'",
+            ],
+        )
+        self.assertEqual(exit_code, 0, f"Python cannot load the system trust store: {output.decode()}")
+
+    def test_dpkg_attributes_openssl_files_to_their_package(self) -> None:
+        """Scanners match /usr/bin/openssl against the patched Ubuntu package only if dpkg records it as that package's.
+
+        A file no package claims is reported at the upstream version embedded in the binary instead, which misses
+        Ubuntu's backported fixes. The ``.md5sums`` that ``dpkg --verify`` checks are also what syft reads ownership
+        from.
+        """
+        wrapped = self.container.get_wrapped_container()
+
+        exit_code, output = wrapped.exec_run(["dpkg", "-S", "/usr/bin/openssl"])
+        self.assertEqual(exit_code, 0, f"dpkg -S /usr/bin/openssl failed: {output.decode()}")
+        self.assertEqual(output.decode().strip(), "openssl: /usr/bin/openssl")
+
+        exit_code, output = wrapped.exec_run(["dpkg", "--verify", "openssl", "ca-certificates"])
+        self.assertEqual((exit_code, output.decode()), (0, ""), "dpkg --verify reported missing or modified files")
+
     def test_ffmpeg_has_all_shared_libraries(self) -> None:
         """Tests that the packaged FFmpeg binary has all shared library dependencies satisfied."""
         wrapped = self.container.get_wrapped_container()
@@ -273,21 +256,40 @@ class TestAttributeVerificationImage(unittest.TestCase):
         )
         logger.info("All shared library dependencies for FFmpeg are satisfied")
 
-    def test_ffmpeg_has_libopenh264_encoder(self) -> None:
-        """Tests that the packaged FFmpeg build includes the libopenh264 encoder."""
+    def test_ffmpeg_has_expected_encoders(self) -> None:
+        """Tests the packaged FFmpeg build has the whole encode ladder, and no software H.264.
+
+        Membership only: exactness is owned by //third_party/ffmpeg/tests:ffmpeg_encoders_test, which pins the full set
+        against the tarball on a CPU-only host. What this adds is that the layer actually reached *this* image.
+        """
         wrapped = self.container.get_wrapped_container()
 
         exit_code, output = wrapped.exec_run(["/usr/local/bin/ffmpeg", "-encoders"])
         encoder_output = output.decode()
         self.assertEqual(exit_code, 0, f"ffmpeg -encoders failed: {encoder_output}")
 
-        self.assertIn(
-            "libopenh264",
-            encoder_output,
-            "FFmpeg does not have the libopenh264 encoder. "
-            "Ensure the custom FFmpeg layer (//services:ffmpeg_layer) is included in the image.",
-        )
-        logger.info("FFmpeg libopenh264 encoder is available")
+        # Isolate the encoder-name column (2nd whitespace-delimited token of each row after the "------" divider) so the
+        # absence check for libopenh264 can't be fooled by that name appearing in another encoder's description text.
+        encoder_names: set[str] = set()
+        in_table = False
+        for line in encoder_output.splitlines():
+            if not in_table:
+                in_table = line.lstrip().startswith("------")
+                continue
+            fields = line.split()
+            if len(fields) >= 2:
+                encoder_names.add(fields[1])
+
+        for expected in ("h264_nvenc", "av1_nvenc", "libsvtav1"):
+            self.assertIn(
+                expected,
+                encoder_names,
+                f"FFmpeg does not have the {expected} encoder. "
+                "Ensure the custom FFmpeg layer (//services:ffmpeg_layer) is included in the image.",
+            )
+        # The self-built OpenH264 software H.264 encoder is not supported for patent reasons
+        self.assertNotIn("libopenh264", encoder_names, "libopenh264 should not exist in the FFmpeg build")
+        logger.info("FFmpeg encode ladder (h264_nvenc, av1_nvenc, libsvtav1) is available and libopenh264 is absent")
 
     def test_container_stays_running(self) -> None:
         """Tests that the container stays running without crashing."""

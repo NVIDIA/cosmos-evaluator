@@ -20,42 +20,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from checks.objects.single_view.importance_filter import ImportanceFilter, _rdf_position_to_flu
+from checks.objects.single_view.importance_filter import ImportanceFilter
 from checks.utils.cuboid import Cuboid
-
-
-class TestRdfPositionToFlu(unittest.TestCase):
-    """Test RDF to FLU coordinate conversion."""
-
-    def test_identity(self) -> None:
-        """RDF (0,0,0) -> FLU (0,0,0)."""
-        self.assertTrue(np.allclose(_rdf_position_to_flu(np.array([0, 0, 0])), [0, 0, 0]))
-
-    def test_forward(self) -> None:
-        """RDF z=10 (forward) -> FLU x=10 (forward)."""
-        flu = _rdf_position_to_flu(np.array([0.0, 0.0, 10.0]))
-        self.assertAlmostEqual(flu[0], 10.0)  # forward
-        self.assertAlmostEqual(flu[1], 0.0)  # left
-        self.assertAlmostEqual(flu[2], 0.0)  # up
-
-    def test_right(self) -> None:
-        """RDF x=5 (right) -> FLU y=-5 (right = negative left)."""
-        flu = _rdf_position_to_flu(np.array([5.0, 0.0, 0.0]))
-        self.assertAlmostEqual(flu[0], 0.0)  # forward
-        self.assertAlmostEqual(flu[1], -5.0)  # left (negative = right)
-        self.assertAlmostEqual(flu[2], 0.0)  # up
-
-    def test_down(self) -> None:
-        """RDF y=3 (down) -> FLU z=-3 (down = negative up)."""
-        flu = _rdf_position_to_flu(np.array([0.0, 3.0, 0.0]))
-        self.assertAlmostEqual(flu[0], 0.0)
-        self.assertAlmostEqual(flu[1], 0.0)
-        self.assertAlmostEqual(flu[2], -3.0)
-
-    def test_combined(self) -> None:
-        """RDF (2, 1, 10) -> FLU (10, -2, -1)."""
-        flu = _rdf_position_to_flu(np.array([2.0, 1.0, 10.0]))
-        np.testing.assert_allclose(flu, [10.0, -2.0, -1.0])
 
 
 class TestImportanceFilter(unittest.TestCase):
@@ -90,14 +56,44 @@ class TestImportanceFilter(unittest.TestCase):
         self.assertEqual(reason, "passed")
 
     def test_static_object_importance_attrs(self) -> None:
-        attrs = self.filter.get_importance_attributes(self.static_object, self.ego_pose, track_id=1)
+        # Static objects report the loader-recorded ``ego_distance_m`` (RdsDataLoader.get_object_data_for_frame stamps
+        # it at load time), not a recompute here, so distance breakdowns work for every object.
+        obj = {**self.static_object, "ego_distance_m": 25.0}
+        attrs = self.filter.get_importance_attributes(obj, self.ego_pose, track_id=1)
         self.assertTrue(attrs["is_important"])
         self.assertEqual(attrs["lane"], "n/a")
+        self.assertEqual(attrs["distance_m"], 25.0)
+
+    def test_static_object_no_centroid_distance_none(self) -> None:
+        # A static object without a centroid pose (e.g. laneline / road boundary) self-excludes with distance None.
+        laneline_like = {"geometry": None, "is_static": True}
+        attrs = self.filter.get_importance_attributes(laneline_like, self.ego_pose, track_id=1)
+        self.assertTrue(attrs["is_important"])
+        self.assertEqual(attrs["lane"], "n/a")
+        self.assertIsNone(attrs["distance_m"])
+
+    def test_static_object_geometry_without_pose_distance_none(self) -> None:
+        # The other missing-geometry branch: geometry is present but has no ``object_to_world_pose`` (extended map
+        # geometry, e.g. a laneline polyline). The static path must not index/pose it — it self-excludes with
+        # distance None while staying important, and must not raise.
+        no_pose_geom = {"geometry": object(), "is_static": True}
+        attrs = self.filter.get_importance_attributes(no_pose_geom, self.ego_pose, track_id=1)
+        self.assertTrue(attrs["is_important"])
+        self.assertEqual(attrs["lane"], "n/a")
+        self.assertIsNone(attrs["distance_m"])
 
     def test_no_centroid_filtered(self) -> None:
         attrs = self.filter.get_importance_attributes(self.no_centroid_object, self.ego_pose, track_id=1)
         self.assertFalse(attrs["is_important"])
         self.assertEqual(attrs["lane"], "unknown")
+        self.assertIsNone(attrs["distance_m"])
+
+    def test_should_process_no_centroid_does_not_raise(self) -> None:
+        # Regression: a filtered no-centroid object has distance_m=None; building the skip reason must not raise on
+        # the ``None > distance_threshold_m`` comparison.
+        should_process, reason = self.filter.should_process_object(self.no_centroid_object, self.ego_pose, track_id=1)
+        self.assertFalse(should_process)
+        self.assertIsInstance(reason, str)
 
     @patch("checks.objects.single_view.importance_filter.get_object_to_camera_pose")
     def test_passes_all_filters(self, mock_get_pose: MagicMock) -> None:
@@ -106,7 +102,8 @@ class TestImportanceFilter(unittest.TestCase):
         mock_get_pose.return_value = np.array([[1, 0, 0, 0.0], [0, 1, 0, 0.0], [0, 0, 1, 10.0], [0, 0, 0, 1]]).astype(
             float
         )
-        should_process, reason = self.filter.should_process_object(self.sample_object, self.ego_pose, track_id=1)
+        obj = {**self.sample_object, "ego_distance_m": 10.0}
+        should_process, reason = self.filter.should_process_object(obj, self.ego_pose, track_id=1)
         self.assertTrue(should_process)
         self.assertEqual(reason, "passed")
 
@@ -116,7 +113,8 @@ class TestImportanceFilter(unittest.TestCase):
         mock_get_pose.return_value = np.array([[1, 0, 0, 0.0], [0, 1, 0, 0.0], [0, 0, 1, 100.0], [0, 0, 0, 1]]).astype(
             float
         )
-        should_process, reason = self.filter.should_process_object(self.sample_object, self.ego_pose, track_id=1)
+        obj = {**self.sample_object, "ego_distance_m": 100.0}
+        should_process, reason = self.filter.should_process_object(obj, self.ego_pose, track_id=1)
         self.assertFalse(should_process)
         self.assertIn("distance_threshold_m", reason)
 
@@ -126,7 +124,9 @@ class TestImportanceFilter(unittest.TestCase):
         mock_get_pose.return_value = np.array([[1, 0, 0, 10.0], [0, 1, 0, 0.0], [0, 0, 1, 10.0], [0, 0, 0, 1]]).astype(
             float
         )
-        should_process, reason = self.filter.should_process_object(self.sample_object, self.ego_pose, track_id=1)
+        # Within the 50m threshold (so distance passes) — only the lane filter should reject.
+        obj = {**self.sample_object, "ego_distance_m": 14.14}
+        should_process, reason = self.filter.should_process_object(obj, self.ego_pose, track_id=1)
         self.assertFalse(should_process)
         self.assertIn("relevant_lanes", reason)
 

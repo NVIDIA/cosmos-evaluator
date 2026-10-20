@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
@@ -27,10 +26,16 @@ py_test(
     tags = ["gpu"],
     deps = [
         "//checks/utils/models/cwip",
+        "//checks/utils/models/cwip/modules:parallel_patchformer",
+        "//checks/utils/models/cwip/modules:parallel_pe",
+        "//checks/utils/models/cwip/modules/configs/defaults:model",
+        "//checks/utils/models/cwip/tools:inference",
         "//checks/utils/models/cwip/visualization:image_video_utils",
+        "//checks/utils/models/cwip/visualization:metrics_utils",
         "//checks/utils/models/cwip/visualization:world_model_utils",
-        "//utils:bazel",
         "@detectron2//:config",
-        requirement("torch"),
+        "@pypi//numpy",
+        "@pypi//omegaconf",
+        "@pypi//torch",
     ],
 )

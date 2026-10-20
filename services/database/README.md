@@ -19,24 +19,58 @@ PostgreSQL over `asyncpg` (there is no SQLite path). For the storage layer itsel
 | GET | `/health` | read | Health check - returns service status and version |
 | GET | `/arbitrator-executions/{request_id}` | read | Fetch a parent execution row |
 | GET | `/arbitrator-executions/{request_id}/checker-executions` | read | Fetch all checker-execution rows for a request |
+| GET | `/arbitrator-executions/{request_id}/checker-states` | read | Compact per-checker status for one request |
 | POST | `/clients` | admin | Upsert a client record |
 | POST | `/arbitrator-executions` | admin | Create a parent execution row |
 | PUT | `/arbitrator-executions/{request_id}` | admin | Update a parent execution row (status, response, duration) |
+| POST | `/arbitrator-executions/heartbeat` | admin | Renew one replica's lease on every request it is orchestrating |
+| POST | `/arbitrator-executions/adopt` | admin | Claim requests whose orchestrating replica stopped renewing |
 | POST | `/checker-executions` | admin | Create a checker-execution row |
 | PUT | `/checker-executions/{execution_id}` | admin | Update a checker-execution row |
 
+The job queue that checker replicas claim their own work from:
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| POST | `/checker-executions/claim-next` | worker | Long-poll for and claim the oldest queued jobs for one checker |
+| POST | `/checker-executions/{execution_id}/heartbeat` | worker | Renew the job lease; reports back whether a cancellation was requested |
+| POST | `/checker-executions/{execution_id}/complete` | worker | Record the terminal status and result |
+| POST | `/checker-executions/{execution_id}/cancel` | admin | Flag a job so its owner stops at the next checkpoint |
+| POST | `/checker-executions/reap` | admin | Return jobs whose owner stopped renewing to the queue |
+| POST | `/checker-executions/states` | read | Batch row lookup, backing the arbitrator's poll and its adoption rebuild |
+
 ## Authentication and RBAC
 
-Authentication is a two-key model over the `X-API-Key` request header:
+Authentication is a three-key model over the `X-API-Key` request header:
 
 | Key | Environment variable | Grants |
 |-----|----------------------|--------|
 | Read key | `DATABASE_READ_KEY` | Read endpoints and `/health` |
 | Admin key | `DATABASE_ADMIN_KEY` | All write endpoints (and, being a superset, reads) |
+| Worker keys | `DATABASE_WORKER_KEYS` | The worker rows above, and nothing else — no reads, no other writes |
 
-Both keys are **mandatory in staging and production** (validated at startup). In `local` mode, if no keys are
-configured the endpoints are open for convenience. The Arbitrator authenticates with the admin key via its
+The read and admin keys are **mandatory in staging and production** (validated at startup). In `local` mode, if no keys
+are configured the endpoints are open for convenience. The Arbitrator authenticates with the admin key via its
 `ARBITRATOR_DATABASE_API_KEY` setting.
+
+### Provisioning worker keys
+
+A checker replica holds a worker key rather than the admin key, so its entire database surface is the job rows it owns.
+Worker keys are optional: with none provisioned, the worker endpoints still accept the admin key, so adding them only
+ever narrows access for the pods that hold one.
+
+`DATABASE_WORKER_KEYS` holds a list rather than a single value, so a fleet can be moved onto a new key with both
+accepted for the overlap. Supply it comma-separated or as a JSON array; keys must not themselves contain a comma:
+
+```bash
+DATABASE_WORKER_KEYS=outgoing-key,incoming-key
+DATABASE_WORKER_KEYS=["outgoing-key","incoming-key"]
+```
+
+Generate one with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Each checker service reads its own
+copy from `<PREFIX>_DATABASE_WORKER_KEY` (e.g. `OBJECTS_DATABASE_WORKER_KEY`), whose value must appear in this list —
+otherwise every claim is rejected with 401, which presents as a replica that is healthy and permanently idle rather
+than as a startup failure.
 
 ## Environment Settings
 
@@ -48,6 +82,7 @@ prefix. For local development, settings are loaded from `~/.cosmos_evaluator/.en
 | `DATABASE_DB_CONFIG` | JSON string | — | Connection blob: `{ "host", "port", "database", "user", "password", "connect_timeout"?, "echo"? }` |
 | `DATABASE_READ_KEY` | string | — | API key granting read access |
 | `DATABASE_ADMIN_KEY` | string | — | API key granting write access |
+| `DATABASE_WORKER_KEYS` | comma-separated string or JSON array | `[]` | API keys granting access to the worker endpoints only |
 | `COSMOS_EVALUATOR_ENV` | `local` \| `dev` \| `staging` \| `production` | `local` | Deployment environment |
 | `COSMOS_EVALUATOR_LOG_LEVEL` | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR` | `INFO` | Logging verbosity |
 

@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//services:local_ports.bzl", "LOCAL_PORTS")
@@ -37,28 +36,34 @@ py_test(
     env = {"UVICORN_PORT": str(LOCAL_PORTS["attribute_verification"])},
     tags = [
         "exclusive",  # Run in isolation to avoid resource contention
-        "no-coverage",  # No meaningful Python coverage is collected so exclude from coverage CI job to improve runtime
+        "no-coverage",  # No meaningful Python coverage is collected so exclude it from coverage runs to improve runtime
     ],
     deps = [
-        "//utils:bazel",
-        requirement("testcontainers"),
+        "//utils:container_images",
+        "@pypi//testcontainers",
     ],
 )
 
 py_test(
     name = "attribute_verification_service_test",
     srcs = ["attribute_verification_service_test.py"],
-    deps = ["//services/attribute_verification:attribute_verification_service"],
+    deps = [
+        "//checks/attribute_verification:processor",
+        "//services/attribute_verification:attribute_verification_service",
+    ],
 )
 
 py_test(
     name = "rest_api_test",
     srcs = ["rest_api_test.py"],
     deps = [
+        "//checks/attribute_verification:processor",
         "//services:utils",
+        "//services/attribute_verification:models",
         "//services/attribute_verification:rest_api",
-        requirement("fastapi"),
-        requirement("httpx"),
+        "//services/attribute_verification:rest_api_common",
+        "@pypi//fastapi",
+        "@pypi//httpx",  # keep: runtime backend for starlette/fastapi TestClient, not a static import
     ],
 )
 
@@ -69,6 +74,6 @@ py_test(
         "//services:settings_base",
         "//services/attribute_verification:settings",
         "//utils:environment",
-        requirement("pydantic"),
+        "@pypi//pydantic",
     ],
 )

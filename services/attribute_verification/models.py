@@ -53,7 +53,10 @@ class AttributeVerificationRequestBase(BaseModel):
 class AttributeVerificationRequest(AttributeVerificationRequestBase):
     """Local-path request consumed by the service and processor."""
 
-    augmented_video_path: str = Field(..., description="Path (or URL) to the augmented video")
+    augmented_video_path: str = Field(
+        ...,
+        description="Path (or URL) to the augmented image or video; the field name is retained for compatibility",
+    )
 
 
 class AttributeVerificationCloudRequest(AttributeVerificationRequestBase):
@@ -63,4 +66,7 @@ class AttributeVerificationCloudRequest(AttributeVerificationRequestBase):
     straight onto the local-path field of :class:`AttributeVerificationRequest` without a separate download step.
     """
 
-    augmented_video_url: str = Field(..., description="URL or path to the augmented video")
+    augmented_video_url: str = Field(
+        ...,
+        description="URL or path to the augmented image or video; the field name is retained for compatibility",
+    )

@@ -26,7 +26,7 @@ invalidate the massive GPU layer.
 
 load("@aspect_bazel_lib//lib:tar.bzl", "mtree_mutate", "mtree_spec", "tar")
 
-# Matches the whole GPU package family in an mtree path (torch, torchvision, torchcodec, nvidia-*, triton, functorch).
+# Matches the whole GPU package family in an mtree path (torch, torchvision, nvidia-*, triton, functorch).
 # Used to split GPU pip packages away from the small, churny non-GPU pip packages. Matches the bzlmod pip repo segment
 # (`rules_python++pip+pypi_<pyver>_<pkg>`) rather than the site-packages dir so packages like nvidia_ml_py are matched
 # in full (module + dist-info), not just their dist-info.
@@ -36,7 +36,7 @@ GPU_DEPS_PATTERN = "rules_python++pip+pypi_[0-9][0-9]*_\\(torch\\|nvidia\\|trito
 # repo), triton, and the CUDA runtime wheels (nvidia_*_cu12). The trailing `\(/\|_\)` anchors each alternative to a full
 # package-name boundary: the package name is followed either by `/` (a bare repo dir like `pypi_<ver>_torch/`) or by `_`
 # (the start of a wheel-tag suffix like `triton_cp313_cp313_...` or `nvidia_cuda_runtime_cu12_py3_none_...`). This
-# boundary keeps `torch` from matching `torchvision`/`torchcodec` (both followed by a letter, not `/`/`_`) and keeps
+# boundary keeps `torch` from matching `torchvision` (followed by a letter, not `/`/`_`) and keeps
 # `nvidia_*_cu12` from matching `nvidia_ml_py` (no `_cu12` token). A bare trailing `/` would miss the suffixed triton and
 # nvidia_*_cu12 repos entirely, leaking ~5 GiB of CUDA/triton into each service's per-build gpu_extras layer instead of
 # the shared core. This is the set extracted into the shared //services:gpu_core_layer.
@@ -132,7 +132,7 @@ def py_image_layers(
 
     Produces tar layer targets suitable for use in oci_image(tars = [...]). Which pip layers are emitted depends on
     gpu_deps_pattern and extract_shared_gpu_core (the defaults emit pip_gpu_extras_layer + pip_other_deps_layer):
-      {name}_pip_gpu_extras_layer: GPU packages beyond the shared core, e.g. torchvision/torchcodec/nvidia_ml_py
+      {name}_pip_gpu_extras_layer: GPU packages beyond the shared core, e.g. torchvision/nvidia_ml_py
         (default: emitted when gpu_deps_pattern is set and extract_shared_gpu_core is True)
       {name}_pip_other_deps_layer: Remaining non-GPU pip packages (emitted whenever gpu_deps_pattern is set)
       {name}_pip_gpu_deps_layer: Whole GPU family matching gpu_deps_pattern, legacy non-shared-core mode
@@ -171,7 +171,7 @@ def py_image_layers(
         extract_shared_gpu_core: When True (the default; requires gpu_deps_pattern), the byte-identical GPU core
             (GPU_CORE_PATTERN: torch/triton/CUDA) is NOT emitted here — the image is expected to add the shared
             //services:gpu_core_layer instead. This macro then emits pip_gpu_extras_layer (GPU packages matching
-            gpu_deps_pattern but not GPU_CORE_PATTERN, e.g. torchvision/torchcodec/nvidia_ml_py) and the unchanged
+            gpu_deps_pattern but not GPU_CORE_PATTERN, e.g. torchvision/nvidia_ml_py) and the unchanged
             pip_other_deps_layer. When False, the legacy pip_gpu_deps_layer (whole GPU family) is emitted instead.
     """
 
@@ -257,7 +257,7 @@ def py_image_layers(
         )
 
         if extract_shared_gpu_core:
-            # GPU packages beyond the shared core (e.g. torchvision/torchcodec, nvidia_ml_py). The core itself
+            # GPU packages beyond the shared core (e.g. torchvision, nvidia_ml_py). The core itself
             # (GPU_CORE_PATTERN) is provided to the image by the shared //services:gpu_core_layer instead.
             native.genrule(
                 name = name + "_gpu_extras_mtree_filter",

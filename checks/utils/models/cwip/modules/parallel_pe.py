@@ -12,6 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Portions of the VisionTransformer class are derived from core/vision_encoder/pe.py in
+# https://github.com/facebookresearch/perception_models (commit 430a0121bd30e92df635bd59f724b2c52aa5bdd7),
+# Copyright (c) Meta Platforms, Inc. and affiliates, licensed under the Apache License, Version 2.0, and have been
+# modified by NVIDIA.
 
 """
 Parallel PE (Perception Encoder): ViT-compatible stack with optional **tensor parallelism**.

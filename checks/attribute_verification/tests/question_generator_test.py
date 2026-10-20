@@ -21,12 +21,13 @@ One test per code branch for 100% coverage without redundant tests.
 from collections.abc import AsyncGenerator
 import json
 import logging
+from typing import cast
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
 
-from checks.attribute_verification.question_generator import LLMQuestionGenerator
+from checks.attribute_verification.question_generator import LLMQuestionGenerator, _resolve_api_key
 
 
 def _make_mock_completion(content: str | None) -> MagicMock:
@@ -55,6 +56,9 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
                 model="test-model",
                 logger=self.logger,
             )
+        # ``AsyncOpenAI`` is patched above, so ``client`` is a MagicMock at runtime; expose it with a mock-typed
+        # handle so tests can stub/inspect ``chat.completions.create`` without tripping mypy's method-assign check.
+        self.mock_client = cast(MagicMock, self.generator.client)
 
     def test_from_config_returns_instance(self) -> None:
         """from_config builds an LLMQuestionGenerator with config params."""
@@ -69,6 +73,112 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(instance, LLMQuestionGenerator)
         self.assertEqual(instance.max_retries, 2)
         self.assertEqual(instance.temperature, 0.1)
+
+    def test_curated_options_prompt_matches_augmentation_contract(self) -> None:
+        prompt = self.generator._create_user_prompt("time_of_day", "night", ["day", "night"])
+        self.assertEqual(
+            prompt,
+            """Generate a verification question for the following variable:
+
+Variable: time_of_day
+Readable label: time of day
+Selected value: night
+All possible values: ['day', 'night']
+
+Create ONE multiple choice question that verifies whether the selected value is present in the image.
+
+Requirements:
+1. The question must have 2-4 answer options (A, B, C, D)
+2. The selected value 'night' MUST be one of the options
+3. The question should be simple and direct
+4. Options should include other possible values from the list above
+5. Format the correct answer as a single letter (A, B, C, or D)
+6. CRITICAL: The question text MUST explicitly name the variable or attribute being asked about. Use the readable label above when helpful. Do NOT use vague wording like "What is shown?" or "Which option is correct?"
+7. Keep the wording domain-agnostic. Do not assume the variable refers to clothing, color, weather, or any other specific use case unless that meaning is already explicit in the variable name or options.
+8. Distractor options must be visually and semantically distinct from the selected value. Do NOT include near-synonyms, parent/child labels, or overlapping color families as distractors. For example, if the selected value is "olive brown", do not offer both "olive" and "brown"; choose one correct option and use clearly different colors as distractors. For garment types, avoid ambiguous pairs such as "dress" and "skirt" in the same question when one is the correct answer.
+
+Output MUST be a single JSON object with the following structure:
+{
+    "variable": "time_of_day",
+    "value": "night",
+    "question": "Question text?",
+    "options": {"A": "option1", "B": "option2", "C": "option3", "D": "option4"},
+    "correct_answer": "B"
+}
+
+Do NOT include any explanatory text, markdown fences, or comments. Output ONLY the JSON object.""",  # noqa: E501
+        )
+
+    def test_generated_options_prompt_matches_augmentation_contract(self) -> None:
+        prompt = self.generator._create_user_prompt("anomaly_type", "person_falling", [])
+        self.assertEqual(
+            prompt,
+            """Generate a verification question for the following attribute:
+
+Variable: anomaly_type
+Readable label: anomaly type
+Correct value: person_falling
+
+Create ONE multiple choice question that verifies whether 'person_falling' is visible in the video frames.
+
+Requirements:
+1. The question MUST explicitly name the attribute (use the readable label). No vague wording like "What is shown?".
+2. Provide 3-4 total options. Exactly ONE option must be the correct value 'person_falling'.
+3. Invent the OTHER options yourself: plausible but clearly WRONG, visually distinct alternatives for this attribute. Do NOT use near-synonyms, paraphrases, parent/child labels, or overlapping categories of the correct value.
+4. Keep options short and mutually exclusive.
+5. Format the correct answer as a single letter (A, B, C, or D).
+
+Output MUST be a single JSON object with the following structure:
+{
+    "variable": "anomaly_type",
+    "value": "person_falling",
+    "question": "Question text?",
+    "options": {"A": "option1", "B": "option2", "C": "option3", "D": "option4"},
+    "correct_answer": "B"
+}
+
+Do NOT include any explanatory text, markdown fences, or comments. Output ONLY the JSON object.""",  # noqa: E501
+        )
+
+    def test_api_key_resolution_prefers_configured_environment_variable(self) -> None:
+        with patch.dict(
+            "checks.attribute_verification.question_generator.os.environ",
+            {"CUSTOM_KEY": "custom", "LLM_API_KEY": "role", "BUILD_NVIDIA_API_KEY": "legacy"},
+            clear=True,
+        ):
+            self.assertEqual(_resolve_api_key("CUSTOM_KEY", "LLM_API_KEY"), "custom")
+
+    def test_repair_options_normalizes_selected_value_and_removes_confusing_choices(self) -> None:
+        repaired = self.generator._repair_question_options(
+            {
+                "variable": "shirt_color",
+                "value": "olive brown",
+                "question": "What is the shirt color?",
+                "options": {"A": "green", "B": "brown", "C": "brown", "D": "red"},
+                "correct_answer": "A",
+            },
+            "shirt_color",
+            "olive brown",
+            ["brown", "green", "red", "blue"],
+        )
+        self.assertEqual(repaired["value"], "brown")
+        self.assertEqual(repaired["options"][repaired["correct_answer"]], "brown")
+        self.assertNotIn("green", repaired["options"].values())
+        self.assertEqual(len(repaired["options"]), len(set(repaired["options"].values())))
+
+    async def test_generate_options_preserves_model_distractors(self) -> None:
+        self.generator.generate_options = True
+        question = {
+            "variable": "weather",
+            "value": "snowy",
+            "question": "What weather is visible?",
+            "options": {"A": "foggy", "B": "snowy", "C": "sunny"},
+            "correct_answer": "B",
+        }
+        self.mock_client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(json.dumps(question)))
+        result = await self.generator.generate_question("weather", "snowy", ["snowy", "rainy"])
+        self.assertIn("foggy", result.options.values())
+        self.assertEqual(result.options[result.correct_answer], "snowy")
 
     def test_sanitize_model_output_strips_fences_and_comments(self) -> None:
         """_sanitize_model_output removes markdown fences and block comments."""
@@ -113,12 +223,10 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
             "options": {"A": "blue", "B": "red"},
             "correct_answer": "A",
         }
-        self.generator.client.chat.completions.create = AsyncMock(
-            return_value=_make_mock_completion(json.dumps(question))
-        )
+        self.mock_client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(json.dumps(question)))
         result = await self.generator.generate_question("color", "blue", ["blue", "red", "green"])
-        self.assertEqual(result["variable"], "color")
-        self.assertEqual(result["correct_answer"], "A")
+        self.assertEqual(result.variable, "color")
+        self.assertEqual(result.correct_answer, "A")
 
     async def test_generate_questions_returns_list_when_mock_returns_json(self) -> None:
         """generate_questions returns a list of questions per variable."""
@@ -129,15 +237,13 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
             "options": {"A": "green", "B": "red"},
             "correct_answer": "A",
         }
-        self.generator.client.chat.completions.create = AsyncMock(
-            return_value=_make_mock_completion(json.dumps(question))
-        )
+        self.mock_client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(json.dumps(question)))
         variables = {"color": "green"}
         variable_options = {"color": ["green", "red"]}
         result = await self.generator.generate_questions(variables, variable_options)
         self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]["variable"], "color")
-        self.assertEqual(result[0]["value"], "green")
+        self.assertEqual(result[0].variable, "color")
+        self.assertEqual(result[0].value, "green")
 
     # --- One test per additional branch for 100% coverage ---
 
@@ -224,10 +330,24 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         attempt returns None the call exhausts retries and raises the max-retries error rather than failing
         immediately on the first None.
         """
-        self.generator.client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(None))
+        self.mock_client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(None))
         with self.assertRaises(RuntimeError) as ctx:
             await self.generator.generate_question("x", "y", ["y", "z"])
         self.assertIn("Max retries reached", str(ctx.exception))
+
+    async def test_generate_question_repairs_a_missing_answer_field(self) -> None:
+        """Option repair pins a missing answer field to the selected ground-truth value."""
+        self.generator.max_retries = 0
+        incomplete = {
+            "variable": "color",
+            "value": "blue",
+            "question": "What color?",
+            "options": {"A": "blue", "B": "red"},
+        }
+        self.mock_client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(json.dumps(incomplete)))
+        result = await self.generator.generate_question("color", "blue", ["blue", "red"])
+        self.assertEqual(result.correct_answer, "A")
+        self.assertEqual(result.options["A"], "blue")
 
     async def test_generate_question_fallback_when_structured_output_fails(self) -> None:
         """generate_question: first create raises BadRequestError → fallback to manual parse (non-streaming)."""
@@ -240,15 +360,15 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         }
         raw = json.dumps(question)
         self.generator.stream = False
-        self.generator.client.chat.completions.create = AsyncMock(
+        self.mock_client.chat.completions.create = AsyncMock(
             side_effect=[
                 openai.BadRequestError("bad", response=MagicMock(), body=None),
                 _make_mock_completion(raw),
             ]
         )
         result = await self.generator.generate_question("c", "v", ["a", "b"])
-        self.assertEqual(result["variable"], "c")
-        self.assertEqual(self.generator.client.chat.completions.create.call_count, 2)
+        self.assertEqual(result.variable, "c")
+        self.assertEqual(self.mock_client.chat.completions.create.call_count, 2)
 
     async def test_generate_question_fallback_streaming(self) -> None:
         """generate_question: fallback path with stream=True → accumulate chunks then parse."""
@@ -273,14 +393,14 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
             yield chunk2
 
         stream_completion = _aiter_chunks()
-        self.generator.client.chat.completions.create = AsyncMock(
+        self.mock_client.chat.completions.create = AsyncMock(
             side_effect=[
                 openai.BadRequestError("bad", response=MagicMock(), body=None),
                 stream_completion,
             ]
         )
         result = await self.generator.generate_question("c", "v", ["a", "b"])
-        self.assertEqual(result["variable"], "c")
+        self.assertEqual(result.variable, "c")
 
     async def test_generate_question_retries_on_retryable_error(self) -> None:
         """generate_question: retryable error then success → retry and return."""
@@ -292,22 +412,20 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
             "correct_answer": "A",
         }
         self.generator.max_retries = 1
-        self.generator.client.chat.completions.create = AsyncMock(
+        self.mock_client.chat.completions.create = AsyncMock(
             side_effect=[
                 openai.APITimeoutError(request=MagicMock()),
                 _make_mock_completion(json.dumps(question)),
             ]
         )
         result = await self.generator.generate_question("x", "y", ["a", "b"])
-        self.assertEqual(result["variable"], "x")
-        self.assertEqual(self.generator.client.chat.completions.create.call_count, 2)
+        self.assertEqual(result.variable, "x")
+        self.assertEqual(self.mock_client.chat.completions.create.call_count, 2)
 
     async def test_generate_question_raises_after_exhausted_retries(self) -> None:
         """generate_question: retry=0 and create raises → RuntimeError after retries exhausted."""
         self.generator.max_retries = 0
-        self.generator.client.chat.completions.create = AsyncMock(
-            side_effect=openai.APITimeoutError(request=MagicMock())
-        )
+        self.mock_client.chat.completions.create = AsyncMock(side_effect=openai.APITimeoutError(request=MagicMock()))
         with self.assertRaises(RuntimeError) as ctx:
             await self.generator.generate_question("x", "y", ["a", "b"])
         self.assertIn("Max retries reached", str(ctx.exception))
@@ -321,17 +439,15 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
             "options": {"A": "blue", "B": "red"},
             "correct_answer": "A",
         }
-        self.generator.client.chat.completions.create = AsyncMock(
-            return_value=_make_mock_completion(json.dumps(question))
-        )
+        self.mock_client.chat.completions.create = AsyncMock(return_value=_make_mock_completion(json.dumps(question)))
         variables = {"color": "blue"}
         variable_options: dict[str, list[str]] = {}
         result = await self.generator.generate_questions(variables, variable_options)
         self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]["value"], "blue")
+        self.assertEqual(result[0].value, "blue")
 
     async def test_generate_questions_continues_after_retryable_error(self) -> None:
-        """generate_questions: a failure on first variable now propagates and stops processing."""
+        """generate_questions: try every variable, then reject a partially generated set."""
         question = {
             "variable": "b",
             "value": "y",
@@ -343,7 +459,7 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         # First variable "a": first create() raises (inner except catches and fallback);
         # fallback create() also raises → outer except, no retry, raise. So 2 calls for "a".
         # Second variable "b": one create() returns. Total 3 calls.
-        self.generator.client.chat.completions.create = AsyncMock(
+        self.mock_client.chat.completions.create = AsyncMock(
             side_effect=[
                 openai.APITimeoutError(request=MagicMock()),
                 openai.APITimeoutError(request=MagicMock()),
@@ -354,19 +470,19 @@ class TestLLMQuestionGenerator(unittest.IsolatedAsyncioTestCase):
         variable_options = {"a": ["x"], "b": ["y", "n"]}
         with self.assertRaises(RuntimeError) as ctx:
             await self.generator.generate_questions(variables, variable_options)
-        self.assertIn("Max retries reached", str(ctx.exception))
+        self.assertIn("Question generation failed for 1 of 2 variable(s)", str(ctx.exception))
+        self.assertEqual(self.mock_client.chat.completions.create.call_count, 3)
 
     async def test_generate_questions_raises_when_all_fail(self) -> None:
-        """generate_questions: failure from generate_question propagates RuntimeError."""
+        """generate_questions: report generation failures with variable context."""
         self.generator.max_retries = 0
-        self.generator.client.chat.completions.create = AsyncMock(
-            side_effect=openai.APITimeoutError(request=MagicMock())
-        )
+        self.mock_client.chat.completions.create = AsyncMock(side_effect=openai.APITimeoutError(request=MagicMock()))
         variables = {"x": "y"}
         variable_options = {"x": ["y"]}
         with self.assertRaises(RuntimeError) as ctx:
             await self.generator.generate_questions(variables, variable_options)
-        self.assertIn("Max retries reached", str(ctx.exception))
+        self.assertIn("Question generation failed for 1 of 1 variable(s)", str(ctx.exception))
+        self.assertIn("x:", str(ctx.exception))
 
 
 if __name__ == "__main__":

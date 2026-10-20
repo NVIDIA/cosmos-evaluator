@@ -17,9 +17,9 @@
 Per-request checker job lifecycle management for the Arbitrator.
 
 Tracks each checker job through its in-memory state machine, exposes simple iteration helpers used by the
-waiting-room scheduler, and cascades dependency failures. Retry pacing for HTTP 503 lives entirely on the
-per-checker, per-replica :class:`~services.arbitrator.waiting_room_queue.CheckerGate` — this module no longer
-schedules retries itself.
+waiting-room scheduler, and cascades dependency failures. This module schedules nothing itself: a job leaves it
+the moment its payload is on the queue, and the states past that point are the arbitrator's read of what the
+checker fleet has done with it.
 """
 
 from collections.abc import Iterator
@@ -30,9 +30,9 @@ from typing import Any
 
 class JobState(enum.Enum):
     PENDING = "pending"  # has unsatisfied deps
-    READY = "ready"  # eligible for dispatch (or retry)
-    DISPATCHED = "dispatched"  # HTTP request sent, awaiting accepted event
-    ACCEPTED = "accepted"  # checker reserved capacity, processing in progress
+    READY = "ready"  # dependencies met, eligible to be put on the queue
+    QUEUED = "queued"  # on the queue, waiting for a pod to claim it
+    IN_PROGRESS = "in_progress"  # a pod claimed it and is processing
     COMPLETED = "completed"  # terminal success
     FAILED = "failed"  # terminal failure (cascades to dependents)
     SKIPPED = "skipped"  # terminal: a dependency failed
@@ -48,7 +48,7 @@ class CheckerJob:
     ``base_name`` identifies the underlying checker (e.g. ``av.objects_single_view``) and is used for endpoint / health
     lookups. ``name`` is the queue-unique job identity: for per-camera jobs it includes a camera-scoped suffix
     (e.g. ``av.objects_single_view[camera_front_wide_120fov]``) so that fan-out jobs dedupe against each other. For
-    aggregator jobs (e.g. multi-view), ``name == base_name`` and ``params`` is empty.
+    aggregator jobs, ``name == base_name`` and ``params`` is empty.
     """
 
     name: str
@@ -71,15 +71,15 @@ class CheckerQueue:
 
     Jobs progress through a state machine:
       PENDING -> READY (when all deps complete)
-      READY -> DISPATCHED (on dispatch)
-      DISPATCHED -> ACCEPTED (on accepted event)
-      DISPATCHED -> READY (on rejection — HTTP 503; retry indefinitely, paced by the per-checker gate)
-      ACCEPTED -> COMPLETED (on completed event)
-      ACCEPTED -> FAILED (on error event or connection lost)
+      READY -> QUEUED (once the job's payload is on the queue)
+      QUEUED -> IN_PROGRESS (a pod has claimed it)
+      IN_PROGRESS -> COMPLETED (the pod wrote a result)
+      IN_PROGRESS -> FAILED (the pod wrote an error, or the job outlived its budget)
       FAILED -> cascades SKIPPED to all transitive dependents
 
-    The retry invariant: retries only happen before accepted. Once a checker emits accepted, the job will reach a
-    terminal state (COMPLETED or FAILED).
+    Past QUEUED the states are read, not driven: the arbitrator learns of each move by polling the job's row,
+    and a job that is handed to a second pod after the first one died stays where it is, because from here nothing
+    about it has changed -- it is still outstanding and its result will still arrive on the same row.
     """
 
     def __init__(self, jobs: list[CheckerJob] | None = None) -> None:
@@ -96,7 +96,7 @@ class CheckerQueue:
 
         If a job with the same ``name`` is already present, the incoming job is treated as a no-op (existing job is
         preserved). This lets fan-out builders safely emit overlapping parameterized jobs (e.g. single-view jobs
-        requested directly plus single-view jobs synthesized as multi-view dependencies) without having to deduplicate
+        requested directly plus single-view jobs synthesized as an aggregator's dependencies) without deduplicating
         ahead of time.
 
         The initial state of a newly added job is set here:
@@ -128,38 +128,34 @@ class CheckerQueue:
         return iter(self._jobs.values())
 
     def get_ready_jobs(self) -> list[CheckerJob]:
-        """Return all READY jobs, sorted by priority (ascending).
-
-        Retry pacing lives on the per-checker gate, not on the job — so any READY job is immediately
-        eligible for the scheduler to consider; the gate decides whether the dispatch fires *now*.
-        """
+        """Return all READY jobs, sorted by priority (ascending). Every one of them is eligible right now."""
         ready = [j for j in self._jobs.values() if j.state == JobState.READY]
         return sorted(ready, key=lambda j: j.priority)
 
-    def mark_dispatched(self, name: str) -> None:
-        """READY -> DISPATCHED. Increments the attempt counter."""
+    def mark_queued(self, name: str) -> None:
+        """READY -> QUEUED. Increments the attempt counter and clears any error from a previous attempt."""
         job = self._jobs[name]
         assert job.state == JobState.READY, f"{name}: expected READY, got {job.state}"
-        job.state = JobState.DISPATCHED
+        job.state = JobState.QUEUED
+        job.error = None
         job.attempt += 1
 
-    def mark_accepted(self, name: str) -> None:
-        """DISPATCHED -> ACCEPTED. The checker has reserved capacity. Idempotent.
+    def mark_in_progress(self, name: str) -> None:
+        """QUEUED -> IN_PROGRESS. A pod has claimed the job and is running it. Idempotent.
 
-        For streaming dispatchers ``mark_accepted`` fires twice — once when the checker emits the ``accepted``
-        NDJSON event, and again from the scheduler's existing 200-branch when the streaming consumer returns.
-        Treating the second call as a no-op keeps the dispatch path dispatcher-agnostic.
+        Idempotent because this records an observation rather than an action: the arbitrator learns a job was claimed by
+        polling its row, and the same claim can be seen more than once. A repeat is the normal case, not an error.
         """
         job = self._jobs[name]
-        if job.state == JobState.ACCEPTED:
+        if job.state == JobState.IN_PROGRESS:
             return
-        assert job.state == JobState.DISPATCHED, f"{name}: expected DISPATCHED, got {job.state}"
-        job.state = JobState.ACCEPTED
+        assert job.state == JobState.QUEUED, f"{name}: expected QUEUED, got {job.state}"
+        job.state = JobState.IN_PROGRESS
 
     def mark_completed(self, name: str, result: Any) -> None:
-        """ACCEPTED -> COMPLETED. Promotes PENDING dependents whose all deps are now done."""
+        """IN_PROGRESS -> COMPLETED. Promotes PENDING dependents whose all deps are now done."""
         job = self._jobs[name]
-        assert job.state == JobState.ACCEPTED, f"{name}: expected ACCEPTED, got {job.state}"
+        assert job.state == JobState.IN_PROGRESS, f"{name}: expected IN_PROGRESS, got {job.state}"
         job.state = JobState.COMPLETED
         job.result = result
 
@@ -168,27 +164,47 @@ class CheckerQueue:
             if dep_job.state == JobState.PENDING and self._all_deps_completed(dep_job):
                 dep_job.state = JobState.READY
 
-    def mark_rejected(self, name: str, error: str) -> None:
-        """DISPATCHED -> READY. Pure state flip; the per-checker gate paces retries.
-
-        Retries are unbounded (a checker is assumed to never be permanently broken — a 503 is back-pressure,
-        not failure). The gate's escalating backoff is the only timer; ``CheckerQueue`` no longer holds any
-        per-job retry state.
-        """
-        job = self._jobs[name]
-        assert job.state == JobState.DISPATCHED, f"{name}: expected DISPATCHED, got {job.state}"
-        job.state = JobState.READY
-        job.error = error
-
     def mark_failed(self, name: str, error: str) -> None:
-        """DISPATCHED/ACCEPTED -> FAILED. Cascades SKIPPED to all transitive dependents."""
+        """QUEUED/IN_PROGRESS -> FAILED. Cascades SKIPPED to all transitive dependents."""
         job = self._jobs[name]
-        assert job.state in (JobState.DISPATCHED, JobState.ACCEPTED), (
-            f"{name}: expected DISPATCHED or ACCEPTED, got {job.state}"
+        assert job.state in (JobState.QUEUED, JobState.IN_PROGRESS), (
+            f"{name}: expected QUEUED or IN_PROGRESS, got {job.state}"
         )
         job.state = JobState.FAILED
         job.error = error
         self._cascade_skip(name)
+
+    def restore(
+        self,
+        name: str,
+        state: JobState,
+        result: Any = None,
+        error: str | None = None,
+        attempt: int = 0,
+    ) -> None:
+        """Put a job into a state it already reached elsewhere, without replaying the transitions that got it there.
+
+        Used when one replica takes over a request another was running: each job's history is read back off its
+        ``checker_executions`` row rather than lived through. The guarded transitions cannot be replayed, because they
+        never happened in this process -- restoring a COMPLETED job through the state machine would mean walking it
+        through QUEUED and IN_PROGRESS, counting attempts this replica never made and firing their side effects.
+
+        The *consequences* of a terminal state are still applied, since they are properties of the state rather than of
+        the transition: a restored COMPLETED job promotes dependents whose dependencies are now all satisfied, and a
+        restored FAILED one cascades SKIPPED downstream.
+        """
+        job = self._jobs[name]
+        job.state = state
+        job.result = result
+        job.error = error
+        job.attempt = attempt
+        if state == JobState.COMPLETED:
+            for dep_name in self._dependents.get(name, set()):
+                dep_job = self._jobs[dep_name]
+                if dep_job.state == JobState.PENDING and self._all_deps_completed(dep_job):
+                    dep_job.state = JobState.READY
+        elif state == JobState.FAILED:
+            self._cascade_skip(name)
 
     def is_done(self) -> bool:
         """True when all jobs are in a terminal state."""

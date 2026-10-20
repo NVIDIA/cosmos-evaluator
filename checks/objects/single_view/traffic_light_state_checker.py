@@ -59,6 +59,15 @@ class TrafficLightStateResult:
     traffic_light_state_score: float
     traffic_light_multi_color_score: float
     confidence: float
+    # Expected GT traffic-light color for this object/frame ("red"/"yellow"/"green"/"unknown"/None). Surfaced so a
+    # result consumer can report which color was wrong (e.g. GT green + low state score -> the green was missed).
+    expected_state: str | None = None
+    # Per-color proportion of the CWIP TL probability mass over the visible cuboid pixels, one entry per class in
+    # {"red", "yellow", "green", "unknown"} (each in [0, 1], summing to ~1; "unknown" is the gray/off/unlit class).
+    # ``traffic_light_state_score`` is exactly ``state_probs[expected_state]``; the full breakdown is surfaced so a
+    # low-score light can be diagnosed (e.g. GT green but read mostly red -> rendered red; mostly unknown -> gray/off).
+    # None when scores are NaN (below the minimum TL probability mass).
+    state_probs: dict[str, float] | None = None
 
 
 class TrafficLightStateChecker:
@@ -107,6 +116,7 @@ class TrafficLightStateChecker:
         cwip_helper: CWIPInferenceHelper,
         scene_rasterizer: SceneRasterizer,
         logger: logging.Logger | None = None,
+        min_in_frame_fraction: float = 0.0,
     ) -> None:
         """Initialize the traffic light state checker.
 
@@ -116,11 +126,20 @@ class TrafficLightStateChecker:
             scene_rasterizer: Occlusion-aware rasterizer that provides
                 per-object visibility masks for projected cuboids.
             logger: Optional logger instance.  Defaults to module-level logger.
+            min_in_frame_fraction: Abstain on frames where the frame edge truncates
+                the projected cuboid below this fraction (see :meth:`check_frame`).
+                ``0`` (the default) disables the gate.  Sourced from
+                ``overlap_check.traffic_light.state_min_in_frame_fraction``, which is
+                separate from the ``min_in_frame_fraction`` gating correspondence in
+                ``OverlapDetector``: color reading is far more sensitive to a clipped
+                cuboid than existence is, and correspondence doubles as the existence
+                verdict downstream, so the two are tuned independently.
         """
         self._cwip_helper = cwip_helper
         self._scene_rasterizer = scene_rasterizer
         self._logger = logger or logging.getLogger(__name__)
         self._patch_size = cwip_helper.output_downsample_factor
+        self._min_in_frame_fraction = min_in_frame_fraction
 
         mapping_cls = get_object_type_class_mapping(getattr(cwip_helper.config, "object_type_class_mapping", None))
 
@@ -177,6 +196,27 @@ class TrafficLightStateChecker:
             if not self._scene_rasterizer.has_object(track_id_str):
                 continue
 
+            # Frame-edge truncation gate.  A cuboid clipped by the image edge shows only part of the
+            # light's housing, so the color mass ratios below are computed over an arbitrary crop —
+            # a red bulb cut off at the frame edge can read as green simply because the red pixels
+            # fell outside the image.  Abstain on the frame entirely (record nothing, so the frame is
+            # excluded from the per-track nanmean) rather than emit a score from a partial crop.
+            # Purely geometric and independent of occlusion, which the visibility mask already
+            # handles.  Shares the mechanism with the correspondence gate in
+            # ``OverlapDetector.process_class`` but is tuned separately (see ``__init__``).
+            if (
+                self._min_in_frame_fraction > 0.0
+                and self._scene_rasterizer.in_frame_fraction(track_id_str) < self._min_in_frame_fraction
+            ):
+                self._logger.debug(
+                    "Track %s frame %d: projected cuboid truncated by the frame edge (in-frame fraction "
+                    "below %.2f), skipping state check",
+                    track_id_str,
+                    frame_idx,
+                    self._min_in_frame_fraction,
+                )
+                continue
+
             vis_mask = self._scene_rasterizer.get_visibility_mask(track_id_str)
             if match_mask is not None:
                 vis_mask = vis_mask & match_mask
@@ -185,6 +225,7 @@ class TrafficLightStateChecker:
 
             w_vis = w_all[vis_mask]
             total_mass = float(w_vis.sum())
+            expected_state = self._get_expected_state(obj, frame_idx)
 
             if total_mass < self._MIN_TL_PROBABILITY_MASS:
                 self._logger.debug(
@@ -200,6 +241,7 @@ class TrafficLightStateChecker:
                     traffic_light_state_score=float("nan"),
                     traffic_light_multi_color_score=float("nan"),
                     confidence=float("nan"),
+                    expected_state=expected_state,
                 )
                 continue
 
@@ -220,13 +262,37 @@ class TrafficLightStateChecker:
             # Multi-color score (independent of expected state)
             multi_color_score = self._compute_multi_color_score(probs_np, vis_mask)
 
+            # Full per-color mass breakdown (diagnostic; state_score == state_probs[expected_state]).
+            state_probs = self._compute_state_probs(probs_np, vis_mask, total_mass)
+
             results[track_id_str] = TrafficLightStateResult(
                 traffic_light_state_score=state_score,
                 traffic_light_multi_color_score=multi_color_score,
                 confidence=confidence,
+                expected_state=expected_state,
+                state_probs=state_probs,
             )
 
         return results
+
+    def _compute_state_probs(
+        self,
+        probs_np: np.ndarray,
+        vis_mask: np.ndarray,
+        total_mass: float,
+    ) -> dict[str, float]:
+        """Per-color proportion of TL probability mass over visible pixels, for every TL color class.
+
+        Returns ``{"red", "yellow", "green", "unknown"}`` -> proportion in [0, 1] (summing to ~1). Each is the same
+        quantity ``_compute_state_score`` returns for the expected color, computed for every class so a low-score
+        light can be attributed (which color CWIP actually read). ``unknown`` is the gray / off / unlit class.
+        """
+        out: dict[str, float] = {}
+        for state_str in ("red", "yellow", "green", "unknown"):
+            indices = self._state_to_model_indices.get(state_str, [])
+            mass = float(probs_np[indices].sum(axis=0)[vis_mask].sum()) if indices else 0.0
+            out[state_str] = mass / total_mass if total_mass > 0 else float("nan")
+        return out
 
     def _compute_state_score(
         self,

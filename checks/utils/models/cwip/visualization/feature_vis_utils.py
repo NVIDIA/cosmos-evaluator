@@ -29,7 +29,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from checks.utils.models.cwip.visualization import basic_vis_utils, feature_similarity_utils
+from checks.utils.models.cwip.visualization import basic_vis_utils, feature_similarity_utils, image_video_utils
 
 logger = logging.getLogger(__name__)
 
@@ -416,6 +416,262 @@ def compute_spatial_cosine_similarity_heatmaps(
     return spatial_cosine_sim_rgb
 
 
+def _label_frames(frames: np.ndarray, label: str) -> np.ndarray:
+    """Draw a small top-right text label on every frame of a ``(N, H, W, 3)`` float ``[0, 1]`` array.
+
+    Returns a new float ``[0, 1]`` array (input is not mutated). Mirrors the labeling style used by the patch
+    visualizations so the camera-only tiled video panels are self-describing.
+    """
+    frames_uint8 = (np.clip(frames, 0.0, 1.0) * 255).astype(np.uint8)
+    for i in range(frames_uint8.shape[0]):
+        image_video_utils.draw_topright_lines(frames_uint8[i], [label], font_scale=0.7, y_start=20, y_spacing=20)
+    return frames_uint8.astype(np.float32) / 255.0
+
+
+def _maybe_backbone_layer(feature_list: list[torch.Tensor]) -> torch.Tensor | None:
+    """Return the detached frozen-backbone (pre-alignment) feature map, or ``None`` when unavailable.
+
+    The alignment-final features are always the last list entry. A distinct pre-alignment layer exists only when the
+    encoder fetched it separately; when ``layer_idx == [-1]`` the same tensor object is returned twice, so the identity
+    (``is``) check disambiguates a genuine two-layer fetch from a single-layer one.
+    """
+    if len(feature_list) >= 2 and feature_list[0] is not feature_list[-1]:
+        return feature_list[0].detach()
+    return None
+
+
+def _fit_joint_pca(
+    feature_tensors: list[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fit a single robust PCA basis jointly over several ``(B, D, H, W)`` feature maps.
+
+    Concatenates the maps along the batch dim, flattens to ``(N, D)``, and fits :func:`_get_robust_pca_with_timing`.
+    Fitting jointly means every projected panel (camera/world, backbone/aligned) shares one color basis and is directly
+    comparable across rows.
+
+    Args:
+        feature_tensors: Feature maps to pool for the fit; each ``(B, D, H, W)`` on the same device.
+
+    Returns:
+        ``(reduction_matrix, color_min, color_max)``, or ``None`` when the pool is empty (no rows to fit).
+    """
+    if not feature_tensors:
+        return None
+    pooled = torch.cat(feature_tensors, dim=0)
+    if pooled.shape[0] == 0:
+        return None
+    flat = einops.rearrange(pooled, "b d h w -> (b h w) d")
+    return _get_robust_pca_with_timing(flat, skip=0)
+
+
+def _project_optional_feature(
+    feats: torch.Tensor,
+    reduct_mat: torch.Tensor,
+    target_hw: tuple[int, int],
+    output_batch: dict[str, Any],
+    output_batch_key: str,
+) -> torch.Tensor:
+    """Project one optional ``(B, D, H, W)`` feature map to RGB and resize it to the camera/world spatial grid.
+
+    Shared by the optional patch- and type-camera feature maps in :func:`create_tiled_video`. Projects through the
+    joint ``reduct_mat`` when the channel dim matches, otherwise fits a fresh robust PCA on a small frame subset
+    (self-normalized). Each projection runs through :func:`_apply_pca_chunked` so the ``(B*H*W, D)`` intermediate never
+    materializes (that copy alone is ~8.85 GiB for ``(100, 768, 180, 320)`` bf16 features and OOMs the H100). The heavy
+    source tensor is freed immediately -- and popped from ``output_batch`` too, since ``.detach()`` on entry only shares
+    storage so both refs must drop for the storage to free -- to give the next projection and downstream tiling
+    headroom.
+
+    Args:
+        feats: ``(B, D, H, W)`` feature map (typically a ``.detach()`` of an ``output_batch`` entry).
+        reduct_mat: Joint ``(D, 3)`` PCA matrix to reuse when channel dims match.
+        target_hw: ``(H, W)`` of the camera/world spatial RGB grid to bilinear-resize the projection to.
+        output_batch: Model output dict; ``output_batch_key`` is popped from it after projection.
+        output_batch_key: Key in ``output_batch`` holding the source tensor (e.g. ``"camera_patch_features"``).
+
+    Returns:
+        CPU float32 ``(B, target_h, target_w, 3)`` tensor.
+    """
+    feats = feats.to(reduct_mat.device)
+    if feats.shape[1] != reduct_mat.shape[0]:
+        # Dimension mismatch -> fit a fresh PCA on a sub-batch. Sampling frames BEFORE rearrange keeps the fit input
+        # small.
+        n_fit_frames = min(8, feats.shape[0])
+        idx = torch.randperm(feats.shape[0], device=feats.device)[:n_fit_frames]
+        fit_subset = einops.rearrange(feats[idx], "b d h w -> (b h w) d")
+        fit_mat, _, _ = _get_robust_pca_with_timing(fit_subset, skip=0)
+        del fit_subset
+        rgb = _apply_pca_chunked(feats, fit_mat)
+    else:
+        rgb = _apply_pca_chunked(feats, reduct_mat)
+
+    del feats
+    output_batch.pop(output_batch_key, None)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    target_h, target_w = target_hw
+    if rgb.shape[1] != target_h or rgb.shape[2] != target_w:
+        # rgb: [B, H, W, 3] -> [B, 3, H, W] for interpolate -> [B, 3, target] -> [B, target, 3]
+        rgb_nchw = rgb.permute(0, 3, 1, 2)
+        rgb_nchw = F.interpolate(rgb_nchw, size=(target_h, target_w), mode="bilinear", align_corners=False)
+        rgb = rgb_nchw.permute(0, 2, 3, 1)
+        logger.info("  - Resized optional feature '%s' to (%s, %s)", output_batch_key, target_h, target_w)
+    return rgb
+
+
+def _extract_per_frame_meta(
+    data_batch: dict[str, Any],
+    key: str,
+    indices_to_use: torch.Tensor | None,
+    selection_column: int,
+) -> list[Any] | None:
+    """Pull a per-frame metadata list (session ids or frame numbers) from ``data_batch``, honoring frame selection.
+
+    Used for the camera/world session-id and frame-index text overlays in :func:`create_tiled_video`, which extracted
+    these four lists with near-identical blocks.
+
+    Args:
+        data_batch: Data batch that may contain ``key``.
+        key: Metadata key, e.g. ``"camera_session_id"`` or ``"world_frame_idx"``.
+        indices_to_use: ``(K, 2)`` selection tensor, or ``None`` to return every entry.
+        selection_column: Column of ``indices_to_use`` to select on (camera overlays use ``1``, world overlays ``0``).
+
+    Returns:
+        A list of scalars (``.item()`` applied to tensor scalars) for the selected frames, or ``None`` when ``key`` is
+        absent from ``data_batch``.
+    """
+    if key not in data_batch:
+        return None
+    values = data_batch[key]
+    selection = indices_to_use[:, selection_column].cpu().tolist() if indices_to_use is not None else range(len(values))
+    return [values[i] if isinstance(values, list) else values[i].item() for i in selection]
+
+
+def create_camera_only_tiled_video(
+    output_batch: dict[str, torch.Tensor],
+    data_batch: dict[str, torch.Tensor],
+    iteration: int,
+    output_dir: str,
+    camera_start_frame: int = 0,
+    use_gpu_encoding: bool = True,
+) -> None:
+    """Camera-only tiled video: ``[camera | backbone feature | aligned feature]`` as a single 1xN row.
+
+    :func:`create_tiled_video` is built around camera+world pairs (joint camera/world PCA, 2x2/3x2/3x3 layouts) and
+    requires ``world_spatial_features_list``. In camera-only mode there is no world stream, so this renders just the
+    camera column: the input frame plus PCA-colorized frozen-backbone (pre-alignment) and alignment-final
+    (post-alignment) encoder features. The backbone panel is omitted when the encoder returned a single layer
+    (``aligned is backbone``), yielding a 1x2 ``[camera | aligned feature]`` video instead.
+
+    Args:
+        output_batch: Model output. Must contain ``camera_spatial_features_list`` (list of ``(B, D, H, W)`` tensors,
+            backbone-first / alignment-final-last).
+        data_batch: Data batch containing ``camera_image``.
+        iteration: Iteration number (used in the output filename).
+        output_dir: Output directory.
+        camera_start_frame: Frame offset for camera frame numbering in the text overlay.
+        use_gpu_encoding: Use NVIDIA NVENC if available.
+    """
+    if "camera_image" not in data_batch:
+        logger.warning("Camera images not available for camera-only tiled video creation")
+        return
+    camera_features = output_batch.get("camera_spatial_features_list")
+    if camera_features is None:
+        logger.warning("camera_spatial_features_list not available for camera-only tiled video creation")
+        return
+    camera_spatial_features_list = cast(list[torch.Tensor], camera_features)
+
+    result = basic_vis_utils.extract_frames_from_data_batch(data_batch)
+    if result is None or result[0] is None:
+        logger.error("Failed to extract frames from data batch")
+        return
+    camera_images, _world_images, camera_fps = result
+    assert camera_images is not None
+    if camera_images.shape[0] == 0:
+        logger.error("No camera frames to visualize for camera-only tiled video")
+        return
+
+    # Alignment-final (post-alignment) features are always the last layer; the frozen-backbone (pre-alignment) layer is
+    # only distinct when the encoder fetched it separately (see :func:`_maybe_backbone_layer`).
+    camera_aligned_full = camera_spatial_features_list[-1].detach()
+    camera_backbone_full = _maybe_backbone_layer(camera_spatial_features_list)
+
+    # Joint PCA fit over the available camera feature maps so the backbone and aligned panels share a color basis and
+    # are directly comparable. Subsample frames BEFORE concatenating: torch.cat + rearrange on the full clip
+    # materializes a second copy of every feature map (~8.85 GiB for 100 bf16 frames at 768×180×320), which
+    # re-introduces OOM risk on long videos. 8 evenly-spaced frames are sufficient to capture the color basis.
+    _max_pca_frames = 8
+    pca_sample = [t[:_max_pca_frames] if t.shape[0] > _max_pca_frames else t for t in [camera_aligned_full]]
+    if camera_backbone_full is not None:
+        bb = camera_backbone_full
+        pca_sample.append(bb[:_max_pca_frames] if bb.shape[0] > _max_pca_frames else bb)
+    pca = _fit_joint_pca(pca_sample)
+    if pca is None:
+        logger.warning("No camera spatial features available for camera-only tiled video")
+        return
+    reduct_mat, color_min, color_max = pca
+
+    aligned_rgb = _apply_pca_chunked(camera_aligned_full, reduct_mat, color_min, color_max).float().numpy()
+    backbone_rgb = (
+        _apply_pca_chunked(camera_backbone_full, reduct_mat, color_min, color_max).float().numpy()
+        if camera_backbone_full is not None
+        else None
+    )
+
+    # Frame-number text overlay on the camera panel (gracefully degrades to plain frame numbers when no
+    # similarity_matrix is present, which is always the case in camera-only mode).
+    try:
+        camera_panel = add_text_overlays(camera_images, output_batch, camera_start_frame, "camera")
+    except Exception:
+        logger.exception("Failed to add camera text overlays; using raw frames")
+        camera_panel = camera_images
+
+    tile_h, tile_w = camera_images.shape[1], camera_images.shape[2]
+
+    def _resize_to_frame(rgb: np.ndarray) -> np.ndarray:
+        """Upscale a ``(N, H', W', 3)`` PCA feature panel to the camera frame size ``(N, tile_h, tile_w, 3)``.
+
+        Labels are drawn *after* this so the fixed-size text isn't clipped: the raw feature grid is tiny (e.g. ~80x45
+        at image_size 720x1280 with patch size 16), so a label drawn on it would run off the left edge (the "eature"
+        bug). Nearest-neighbor keeps the PCA color blocks crisp and matches the resize the tiler used previously.
+        """
+        out = np.empty((rgb.shape[0], tile_h, tile_w, 3), dtype=np.float32)
+        for i in range(rgb.shape[0]):
+            out[i] = cv2.resize(rgb[i], (tile_w, tile_h), interpolation=cv2.INTER_NEAREST)
+        return out
+
+    aligned_panel = _label_frames(_resize_to_frame(aligned_rgb), "After-Alignment Feature")
+    backbone_panel = (
+        _label_frames(_resize_to_frame(backbone_rgb), "Backbone Feature") if backbone_rgb is not None else None
+    )
+
+    num_frames = min(camera_panel.shape[0], aligned_rgb.shape[0])
+    camera_u8 = image_video_utils.to_uint8(camera_panel)
+    aligned_u8 = image_video_utils.to_uint8(aligned_panel)
+    if backbone_panel is not None:
+        # 2x2 with the camera as a per-row reference (16:9-friendly on screen):
+        #   Row 1: camera | backbone feature
+        #   Row 2: camera | after-alignment feature
+        backbone_u8 = image_video_utils.to_uint8(backbone_panel)
+        tiles = [camera_u8, backbone_u8, camera_u8, aligned_u8]
+        rows, cols = 2, 2
+        layout_desc = "2x2 (camera|backbone / camera|after-alignment)"
+    else:
+        # Only a single encoder layer available -> camera | after-alignment.
+        tiles = [camera_u8, aligned_u8]
+        rows, cols = 1, 2
+        layout_desc = "1x2 (camera | after-alignment)"
+
+    fps = camera_fps if camera_fps is not None else 30.0
+    video_path = os.path.join(output_dir, f"tiled_video_iter_{iteration:06d}.mp4")
+
+    logger.info("Creating camera-only tiled video %s -> %s", layout_desc, video_path)
+    image_video_utils.write_tiled_video(
+        tiles, rows, cols, num_frames, tile_h, tile_w, video_path, fps, use_gpu=use_gpu_encoding
+    )
+    logger.info("Created camera-only tiled video: %s (%s, %s frames)", video_path, layout_desc, num_frames)
+
+
 def create_tiled_video(
     output_batch: dict[str, torch.Tensor],
     data_batch: dict[str, torch.Tensor],
@@ -501,16 +757,9 @@ def create_tiled_video(
     world_spatial_features_full = world_spatial_features_list[-1].detach()
 
     # Frozen-backbone features (pre-alignment, layer just before alignment block) — only when the model fetched them as
-    # a distinct intermediate layer. When ``layer_idx`` is ``[-1]`` the encoder returns the same Python tensor object
-    # twice, so the ``is`` check correctly disambiguates this from a genuine two-layer fetch (``[-num_alignment_layers -
-    # 1, -1]``).
-    def _maybe_backbone(feature_list: list[torch.Tensor]) -> torch.Tensor | None:
-        if len(feature_list) >= 2 and feature_list[0] is not feature_list[-1]:
-            return feature_list[0].detach()
-        return None
-
-    camera_backbone_features_full = _maybe_backbone(camera_spatial_features_list)
-    world_backbone_features_full = _maybe_backbone(world_spatial_features_list)
+    # a distinct intermediate layer (see :func:`_maybe_backbone_layer`).
+    camera_backbone_features_full = _maybe_backbone_layer(camera_spatial_features_list)
+    world_backbone_features_full = _maybe_backbone_layer(world_spatial_features_list)
     if camera_backbone_features_full is not None:
         logger.info("  - Found camera backbone features: %s", tuple(camera_backbone_features_full.shape))
     if world_backbone_features_full is not None:
@@ -729,7 +978,6 @@ def create_tiled_video(
         pca_pool.append(camera_backbone_features_full)
     if world_backbone_features_full is not None:
         pca_pool.append(world_backbone_features_full)
-    spatial_features_for_pca = torch.cat(pca_pool, dim=0)
     logger.info(
         "  - Computing PCA jointly on backbone features "
         "(streams included: %s = camera_alignment + world_alignment%s%s)",
@@ -738,20 +986,11 @@ def create_tiled_video(
         " + world_backbone" if world_backbone_features_full is not None else "",
     )
 
-    # Check if we have valid spatial features
-    if spatial_features_for_pca.shape[0] == 0:
+    pca = _fit_joint_pca(pca_pool)
+    if pca is None:
         logger.warning("No spatial features available for tiled video generation")
         return None
-
-    # Use our custom robust PCA implementation with proper BFloat16 handling
-    # Reshape to (N, C) format expected by robust PCA
-    original_shape_pca = spatial_features_for_pca.shape  # (frames, channels, height, width)
-    logger.info("  - Computing PCA on backbone features shape: %s", original_shape_pca)
-    spatial_features_flat_pca = einops.rearrange(spatial_features_for_pca, "b d h w -> (b h w) d")  # (N, C)
-    logger.info("  - Flattened features for PCA: %s", spatial_features_flat_pca.shape)
-
-    # Get PCA transformation using our custom implementation (for backbone features)
-    reduct_mat, color_min, color_max = _get_robust_pca_with_timing(spatial_features_flat_pca, skip=0)
+    reduct_mat, color_min, color_max = pca
 
     # Apply PCA transformation to all three feature types separately. Each projection runs through `_apply_pca_chunked`
     # so the (B*H*W, D) intermediate copy never materializes; for (100, 768, 180, 320) bf16 features that copy alone
@@ -777,82 +1016,32 @@ def create_tiled_video(
         else None
     )
 
-    # Transform camera_patch_features if available (with self-normalization). Goes through `_apply_pca_chunked` so we
-    # never materialize the full (B*H*W, D) intermediate -- previously that copy alone was 8.85 GiB. We free the source
-    # tensor right after projection (it's no longer needed for Steps 3/4) so track the "we have patch RGB" signal
-    # explicitly.
+    # Transform camera_patch_features if available (joint or self-fit PCA basis). ``_project_optional_feature`` runs the
+    # chunked projection (never materializing the ~8.85 GiB (B*H*W, D) intermediate), frees the source tensor, and
+    # resizes to the camera/world spatial grid. Track the "we have patch RGB" signal explicitly since the source is
+    # dropped.
+    target_hw = (camera_rgb.shape[1], camera_rgb.shape[2])
     have_patch_rgb = False
     if camera_patch_features is not None:
-        patch_feats = camera_patch_features.to(reduct_mat.device)
-        if patch_feats.shape[1] != reduct_mat.shape[0]:
-            # Dimension mismatch -> fit a fresh PCA on a sub-batch. Sampling frames BEFORE rearrange keeps the fit input
-            # small.
-            n_fit_frames = min(8, patch_feats.shape[0])
-            idx = torch.randperm(patch_feats.shape[0], device=patch_feats.device)[:n_fit_frames]
-            fit_subset = einops.rearrange(patch_feats[idx], "b d h w -> (b h w) d")
-            patch_reduct_mat, _, _ = _get_robust_pca_with_timing(fit_subset, skip=0)
-            del fit_subset
-            patch_rgb = _apply_pca_chunked(patch_feats, patch_reduct_mat)
-        else:
-            patch_rgb = _apply_pca_chunked(patch_feats, reduct_mat)
-
-        have_patch_rgb = True
-        # Release the 8.85 GiB GPU tensor now that we have CPU patch_rgb -- needed so the camera_type_features
-        # projection below and downstream Steps 3/4 have headroom. Pop from output_batch too because `.detach()` on
-        # entry only shares storage, both refs must drop for the storage to free.
-        del patch_feats
-        output_batch.pop("camera_patch_features", None)
+        patch_rgb = _project_optional_feature(
+            camera_patch_features, reduct_mat, target_hw, output_batch, "camera_patch_features"
+        )
         camera_patch_features = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        # Resize patch_rgb to match camera/world spatial size if needed (e.g., when input_resize_factor > 1)
-        target_h, target_w = camera_rgb.shape[1], camera_rgb.shape[2]
-        if patch_rgb.shape[1] != target_h or patch_rgb.shape[2] != target_w:
-            # patch_rgb: [B, H, W, 3] -> [B, 3, H, W] for interpolate
-            # -> [B, 3, target_h, target_w] -> [B, target_h, target_w, 3]
-            patch_rgb_nchw = patch_rgb.permute(0, 3, 1, 2)  # [B, 3, H, W]
-            patch_rgb_nchw = F.interpolate(
-                patch_rgb_nchw, size=(target_h, target_w), mode="bilinear", align_corners=False
-            )
-            patch_rgb = patch_rgb_nchw.permute(0, 2, 3, 1)  # [B, target_h, target_w, 3]
-            logger.info("  - Resized patch features to (%s, %s) for visualization", target_h, target_w)
-
+        have_patch_rgb = True
         # Concatenate camera, world, and patch (all CPU)
         spatial_features_pca = torch.cat([camera_rgb, world_rgb, patch_rgb], dim=0).float().numpy()
     else:
         # Concatenate only camera and world
         spatial_features_pca = torch.cat([camera_rgb, world_rgb], dim=0).float().numpy()
 
-    # Transform camera_type_features if available (separate necks). Same chunked + self-normalize + free pattern as the
-    # patch features above.
+    # Transform camera_type_features if available (separate necks). Same projection/free/resize path as the patch
+    # features above.
     type_rgb_numpy = None
     if camera_type_features is not None:
-        type_feats = camera_type_features.to(reduct_mat.device)
-        if type_feats.shape[1] != reduct_mat.shape[0]:
-            n_fit_frames = min(8, type_feats.shape[0])
-            idx = torch.randperm(type_feats.shape[0], device=type_feats.device)[:n_fit_frames]
-            fit_subset = einops.rearrange(type_feats[idx], "b d h w -> (b h w) d")
-            type_reduct_mat, _, _ = _get_robust_pca_with_timing(fit_subset, skip=0)
-            del fit_subset
-            type_rgb = _apply_pca_chunked(type_feats, type_reduct_mat)
-        else:
-            type_rgb = _apply_pca_chunked(type_feats, reduct_mat)
-
-        del type_feats
-        output_batch.pop("camera_type_features", None)
+        type_rgb = _project_optional_feature(
+            camera_type_features, reduct_mat, target_hw, output_batch, "camera_type_features"
+        )
         camera_type_features = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        target_h, target_w = camera_rgb.shape[1], camera_rgb.shape[2]
-        if type_rgb.shape[1] != target_h or type_rgb.shape[2] != target_w:
-            type_rgb_nchw = type_rgb.permute(0, 3, 1, 2)
-            type_rgb_nchw = F.interpolate(
-                type_rgb_nchw, size=(target_h, target_w), mode="bilinear", align_corners=False
-            )
-            type_rgb = type_rgb_nchw.permute(0, 2, 3, 1)
-
         type_rgb_numpy = type_rgb.float().numpy()
 
     pca_transform_time = time.time() - pca_transform_start
@@ -910,62 +1099,12 @@ def create_tiled_video(
     # Use original output_batch for text overlays (no trimming needed)
     output_batch_for_text = output_batch
 
-    # Extract session IDs and frame indices from data_batch if available
-    camera_session_ids = None
-    camera_frame_indices = None
-    world_session_ids = None
-    world_frame_indices = None
-
-    if "camera_session_id" in data_batch:
-        cam_sids: list[Any] | torch.Tensor = data_batch["camera_session_id"]
-        if indices_to_use is not None:
-            # Extract session IDs for selected camera frames
-            camera_frame_idxs = indices_to_use[:, 1].cpu().tolist()
-            camera_session_ids = [
-                cam_sids[i] if isinstance(cam_sids, list) else cam_sids[i].item() for i in camera_frame_idxs
-            ]
-        else:
-            # Use all camera session IDs
-            camera_session_ids = [
-                cam_sids[i] if isinstance(cam_sids, list) else cam_sids[i].item() for i in range(len(cam_sids))
-            ]
-
-    if "camera_frame_idx" in data_batch:
-        cam_fnums: list[Any] | torch.Tensor = data_batch["camera_frame_idx"]
-        if indices_to_use is not None:
-            camera_frame_idxs = indices_to_use[:, 1].cpu().tolist()
-            camera_frame_indices = [
-                cam_fnums[i] if isinstance(cam_fnums, list) else cam_fnums[i].item() for i in camera_frame_idxs
-            ]
-        else:
-            camera_frame_indices = [
-                cam_fnums[i] if isinstance(cam_fnums, list) else cam_fnums[i].item() for i in range(len(cam_fnums))
-            ]
-
-    if "world_session_id" in data_batch:
-        world_sids: list[Any] | torch.Tensor = data_batch["world_session_id"]
-        if indices_to_use is not None:
-            world_frame_idxs = indices_to_use[:, 0].cpu().tolist()
-            world_session_ids = [
-                world_sids[i] if isinstance(world_sids, list) else world_sids[i].item() for i in world_frame_idxs
-            ]
-        else:
-            world_session_ids = [
-                world_sids[i] if isinstance(world_sids, list) else world_sids[i].item() for i in range(len(world_sids))
-            ]
-
-    if "world_frame_idx" in data_batch:
-        world_fnums: list[Any] | torch.Tensor = data_batch["world_frame_idx"]
-        if indices_to_use is not None:
-            world_frame_idxs = indices_to_use[:, 0].cpu().tolist()
-            world_frame_indices = [
-                world_fnums[i] if isinstance(world_fnums, list) else world_fnums[i].item() for i in world_frame_idxs
-            ]
-        else:
-            world_frame_indices = [
-                world_fnums[i] if isinstance(world_fnums, list) else world_fnums[i].item()
-                for i in range(len(world_fnums))
-            ]
+    # Extract session IDs and frame indices from data_batch if available (camera overlays select on column 1, world on
+    # column 0 of indices_to_use).
+    camera_session_ids = _extract_per_frame_meta(data_batch, "camera_session_id", indices_to_use, 1)
+    camera_frame_indices = _extract_per_frame_meta(data_batch, "camera_frame_idx", indices_to_use, 1)
+    world_session_ids = _extract_per_frame_meta(data_batch, "world_session_id", indices_to_use, 0)
+    world_frame_indices = _extract_per_frame_meta(data_batch, "world_frame_idx", indices_to_use, 0)
 
     # Add frame numbers and similarity scores as text overlays
     try:
@@ -1055,6 +1194,25 @@ def create_tiled_video(
         return tiled_image
 
 
+class _ChunkedFrames:
+    """Frame-indexed view over a list of uint8 chunks, so a frame-wise loop needs no chunk arithmetic."""
+
+    def __init__(self, chunks: list[np.ndarray], bounds: list[tuple[int, int]], total: int) -> None:
+        self._chunks = chunks
+        self._bounds = bounds
+        self._total = total
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __getitem__(self, frame_idx: int) -> np.ndarray:
+        """Return the frame as a view into its chunk, so drawing on it mutates the chunk."""
+        for chunk, (start, stop) in zip(self._chunks, self._bounds, strict=True):
+            if start <= frame_idx < stop:
+                return chunk[frame_idx - start]
+        raise IndexError(f"frame {frame_idx} out of range for {self._total} frames")
+
+
 def add_text_overlays(
     images: np.ndarray,
     output_batch: dict[str, torch.Tensor],
@@ -1089,17 +1247,26 @@ def add_text_overlays(
         images.max(),
     )
 
-    # Make a copy to avoid modifying the original
-    images_with_text = images.copy()
-
-    # Ensure images are in [0, 1] range
-    if images_with_text.max() > 1.0:
+    scale = 255.0
+    if images.max() > 1.0:
         logger.warning("  - Images appear to be in [0, 255] range, normalizing to [0, 1]")
-        images_with_text = images_with_text / 255.0
+        scale = 1.0
 
-    # Convert to uint8 for OpenCV
-    images_uint8 = (images_with_text * 255).astype(np.uint8)
-    logger.info("  - Converted to uint8: %s, dtype: %s", images_uint8.shape, images_uint8.dtype)
+    # The only full-size allocation is the float32 result, which doubles as scratch for the uint8 conversion. Frames
+    # are converted to uint8 in chunks of about 8 MB, drawn on, and divided back into the result chunk by chunk.
+    images_with_text = np.empty(images.shape, dtype=np.float32)
+    chunk_frames = max(1, int(8 * 1024 * 1024 // max(int(np.prod(images.shape[1:])), 1)))
+    chunk_bounds = [
+        (start, min(start + chunk_frames, images.shape[0])) for start in range(0, images.shape[0], chunk_frames)
+    ]
+    uint8_chunks = []
+    for start, stop in chunk_bounds:
+        window = images_with_text[start:stop]
+        np.multiply(images[start:stop], scale, out=window)
+        np.clip(window, 0, 255, out=window)
+        uint8_chunks.append(window.astype(np.uint8))
+    images_uint8 = _ChunkedFrames(uint8_chunks, chunk_bounds, images.shape[0])
+    logger.info("  - Converted to uint8 in %s chunk(s)", len(chunk_bounds))
 
     # Get similarity scores (diagonal of similarity matrix for frame-to-frame similarity)
     similarity_scores = None
@@ -1194,36 +1361,11 @@ def add_text_overlays(
         # View type label
         view_text = f"{view_type.capitalize()}"
 
-        # Text properties
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = 0.6
-        thickness = 2
-        color = (255, 255, 255)  # White text
-        outline_color = (0, 0, 0)  # Black outline
+        # Position frame/similarity/view text in the top-right corner.
+        image_video_utils.draw_topright_lines(frame, [view_text, frame_text, sim_text], font_scale=0.6)
 
-        # Get image dimensions
-        _h, w = frame.shape[:2]
-
-        # Position text in top right corner
-        texts = [view_text, frame_text, sim_text]
-        y_start = 25
-        y_spacing = 25
-
-        for i, text in enumerate(texts):
-            # Get text size for positioning
-            (text_w, _text_h), _baseline = cv2.getTextSize(text, font, font_scale, thickness)
-
-            # Position in top right corner with some margin
-            x = w - text_w - 10
-            y = y_start + i * y_spacing
-
-            # Draw text outline (black)
-            cv2.putText(frame, text, (x, y), font, font_scale, outline_color, thickness + 2)
-            # Draw text (white)
-            cv2.putText(frame, text, (x, y), font, font_scale, color, thickness)
-
-    # Convert back to float [0, 1]
-    images_with_text = images_uint8.astype(np.float32) / 255.0
+    for chunk, (start, stop) in zip(uint8_chunks, chunk_bounds, strict=True):
+        np.divide(chunk, 255.0, out=images_with_text[start:stop])
 
     logger.info("  - Successfully added text overlays to %s frames", len(images_uint8))
     return images_with_text

@@ -21,12 +21,13 @@ service interface for deployment as a microservice.
 """
 
 import logging
-import os
+import threading
 from typing import Any
 
 from checks.attribute_verification.processor import AttributeVerificationProcessor, AttributeVerificationResult
 from checks.utils.multistorage import validate_uri
 from services.attribute_verification.models import AttributeVerificationRequest
+from services.attribute_verification.settings import get_settings
 from services.framework.service_base import ServiceBase
 
 
@@ -64,15 +65,23 @@ class AttributeVerificationService(ServiceBase[AttributeVerificationRequest, Att
         Returns:
             Default configuration for attribute verification processing
         """
-        config_dir = os.getenv("CONFIG_DIR", None)
+        config_dir = get_settings().config_dir
         return AttributeVerificationProcessor.get_default_config(config_dir).get(
             "metropolis.attribute_verification", {}
         )
 
-    async def process(self, request: AttributeVerificationRequest) -> AttributeVerificationResult:
+    async def process(
+        self, request: AttributeVerificationRequest, cancel_event: threading.Event | None = None
+    ) -> AttributeVerificationResult:
+        """Run the attribute verification check.
+
+        Args:
+            request: The local-path request to process
+            cancel_event: Optional cooperative-cancellation event handed to the processor's VLM fan-out
+        """
         config = await AttributeVerificationService.get_default_config()
         if request.config is not None:
             config.update(request.config)
-        config_dir = os.getenv("CONFIG_DIR", None)
+        config_dir = get_settings().config_dir
         processor = AttributeVerificationProcessor(params=config, config_dir=config_dir, verbose=request.verbose)
-        return await processor.process(request.clip_id, request.augmented_video_path)
+        return await processor.process(request.clip_id, request.augmented_video_path, cancel_event)

@@ -41,7 +41,7 @@ def get_runfiles_path(repo_path: str, external_repo: str = "_main", source_repo:
        ``git_sha``) live alongside cosmos_eval code, so this fallback resolves them in both layouts.
 
     Args:
-        repo_path: Path to the file from the root of the repository (e.g., "checks/vlm/config/endpoints.json")
+        repo_path: Path to the file from the root of the repository (e.g., "checks/cosmos_evaluator.yaml")
         external_repo: Name of the external repository to use without the leading @ (default: "_main"). For
             cross-module lookups, pass the apparent name (e.g., "cosmos_eval") and set ``source_repo`` so the runfiles
             library resolves it through the appropriate repo mapping; if that fails, the stage-2 fallback above

@@ -21,8 +21,7 @@ so the suite is deterministic and clock-skew independent.
 """
 
 from datetime import UTC, datetime, timedelta
-
-import pytest
+import unittest
 
 from services.framework.url.expiry import SignedUrlExpiry, inspect_signed_url
 
@@ -70,54 +69,54 @@ def _azure_sas_url(*, expires: datetime, url_encode_se: bool = False) -> str:
     return f"https://account.blob.core.windows.net/container/blob?sv=2022-11-02&se={se}&sr=b&sp=r&sig=base64%3D%3D"
 
 
-class TestAwsSigV4:
+class TestAwsSigV4(unittest.TestCase):
     def test_fresh_url_reports_not_expired(self) -> None:
         url = _aws_sigv4_url(issued=_NOW - timedelta(minutes=5), expires_seconds=3600)
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "aws_sigv4"
-        assert result.expires_at == _NOW - timedelta(minutes=5) + timedelta(seconds=3600)
-        assert "valid for" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "aws_sigv4")
+        self.assertEqual(result.expires_at, _NOW - timedelta(minutes=5) + timedelta(seconds=3600))
+        self.assertIn("valid for", result.reason or "")
 
     def test_expired_url_reports_expired(self) -> None:
         url = _aws_sigv4_url(issued=_NOW - timedelta(hours=2), expires_seconds=3600)
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is True
-        assert result.signature_scheme == "aws_sigv4"
-        assert result.expires_at == _NOW - timedelta(hours=1)
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, True)
+        self.assertEqual(result.signature_scheme, "aws_sigv4")
+        self.assertEqual(result.expires_at, _NOW - timedelta(hours=1))
         # ``expires_at`` is the authoritative signal here; the reason string is human diagnostic text and intentionally
         # not pinned to an exact format.
-        assert "expired" in (result.reason or "")
+        self.assertIn("expired", result.reason or "")
 
     def test_at_exactly_expiry_is_expired(self) -> None:
         url = _aws_sigv4_url(issued=_NOW - timedelta(seconds=3600), expires_seconds=3600)
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_expired is True
+        self.assertIs(result.is_expired, True)
 
     def test_unparseable_date_is_signed_but_not_expired(self) -> None:
         url = "https://bucket.s3.amazonaws.com/key?X-Amz-Date=not-a-date&X-Amz-Expires=3600&X-Amz-Signature=x"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "aws_sigv4"
-        assert result.expires_at is None
-        assert "unparseable X-Amz-Date" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "aws_sigv4")
+        self.assertIsNone(result.expires_at)
+        self.assertIn("unparseable X-Amz-Date", result.reason or "")
 
     def test_unparseable_expires_is_signed_but_not_expired(self) -> None:
         url = "https://bucket.s3.amazonaws.com/key?X-Amz-Date=20260519T120000Z&X-Amz-Expires=abc&X-Amz-Signature=x"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert "unparseable X-Amz-Expires" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIn("unparseable X-Amz-Expires", result.reason or "")
 
     def test_missing_date_is_signed_but_not_expired(self) -> None:
         url = "https://bucket.s3.amazonaws.com/key?X-Amz-Expires=3600&X-Amz-Signature=x"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert "missing X-Amz-Date" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIn("missing X-Amz-Date", result.reason or "")
 
     def test_overflowing_expires_is_signed_but_not_expired(self) -> None:
         # ``X-Amz-Expires`` is parseable as int but pushes the resulting absolute expiry past ``datetime.max`` (year
@@ -129,55 +128,55 @@ class TestAwsSigV4:
             "&X-Amz-Signature=x"
         )
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.expires_at is None
-        assert "unparseable X-Amz-Expires" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIsNone(result.expires_at)
+        self.assertIn("unparseable X-Amz-Expires", result.reason or "")
 
 
-class TestGcsV4:
+class TestGcsV4(unittest.TestCase):
     def test_fresh_url(self) -> None:
         url = _gcs_v4_url(issued=_NOW - timedelta(minutes=1), expires_seconds=900)
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "gcs_v4"
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "gcs_v4")
 
     def test_expired_url(self) -> None:
         url = _gcs_v4_url(issued=_NOW - timedelta(hours=3), expires_seconds=3600)
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is True
-        assert result.signature_scheme == "gcs_v4"
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, True)
+        self.assertEqual(result.signature_scheme, "gcs_v4")
 
-    # GCS V4 shares the AWS SigV4 parsing path (``_inspect_amz_style``), so the malformed-input behaviour must be
+    # GCS V4 shares the AWS SigV4 parsing path (``_inspect_amz_style``), so the malformed-input behavior must be
     # symmetric across the two key sets. These tests mirror the SigV4 cases above with the X-Goog-* keys so a regression
     # that only breaks one keyset is caught.
 
     def test_missing_x_goog_date(self) -> None:
         url = "https://storage.googleapis.com/bucket/key?X-Goog-Expires=900&X-Goog-Signature=x"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "gcs_v4"
-        assert "missing X-Goog-Date" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "gcs_v4")
+        self.assertIn("missing X-Goog-Date", result.reason or "")
 
     def test_unparseable_x_goog_date(self) -> None:
         url = "https://storage.googleapis.com/bucket/key?X-Goog-Date=not-a-date&X-Goog-Expires=900&X-Goog-Signature=x"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "gcs_v4"
-        assert result.expires_at is None
-        assert "unparseable X-Goog-Date" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "gcs_v4")
+        self.assertIsNone(result.expires_at)
+        self.assertIn("unparseable X-Goog-Date", result.reason or "")
 
     def test_missing_x_goog_expires(self) -> None:
         url = "https://storage.googleapis.com/bucket/key?X-Goog-Date=20260519T120000Z&X-Goog-Signature=x"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "gcs_v4"
-        assert "missing X-Goog-Expires" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "gcs_v4")
+        self.assertIn("missing X-Goog-Expires", result.reason or "")
 
     def test_nonint_x_goog_expires(self) -> None:
         url = (
@@ -185,43 +184,43 @@ class TestGcsV4:
             "?X-Goog-Date=20260519T120000Z&X-Goog-Expires=abc&X-Goog-Signature=x"
         )
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "gcs_v4"
-        assert "unparseable X-Goog-Expires" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "gcs_v4")
+        self.assertIn("unparseable X-Goog-Expires", result.reason or "")
 
 
-class TestAwsSigV2:
+class TestAwsSigV2(unittest.TestCase):
     def test_fresh_url(self) -> None:
         expires_at = _NOW + timedelta(hours=1)
         url = _aws_sigv2_url(expires_unix=int(expires_at.timestamp()))
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "aws_sigv2"
-        assert result.expires_at == expires_at
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "aws_sigv2")
+        self.assertEqual(result.expires_at, expires_at)
 
     def test_expired_url(self) -> None:
         expires_at = _NOW - timedelta(hours=1)
         url = _aws_sigv2_url(expires_unix=int(expires_at.timestamp()))
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is True
-        assert result.signature_scheme == "aws_sigv2"
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, True)
+        self.assertEqual(result.signature_scheme, "aws_sigv2")
 
     def test_missing_expires_is_signed_but_not_expired(self) -> None:
         url = "https://bucket.s3.amazonaws.com/key?AWSAccessKeyId=AKIA&Signature=sig"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert "missing Expires" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIn("missing Expires", result.reason or "")
 
     def test_unparseable_expires_is_signed_but_not_expired(self) -> None:
         url = "https://bucket.s3.amazonaws.com/key?AWSAccessKeyId=AKIA&Signature=sig&Expires=tomorrow"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert "unparseable Expires" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIn("unparseable Expires", result.reason or "")
 
     def test_large_expires_is_signed_but_not_expired(self) -> None:
         # Mirrors the SigV4/GCS overflow guardrail: ``int()`` accepts arbitrarily large values, but
@@ -229,85 +228,88 @@ class TestAwsSigV2:
         # ``_inspect_sigv2`` must catch that and surface a diagnostic rather than 500-ing the caller.
         url = "https://bucket.s3.amazonaws.com/key?AWSAccessKeyId=AKIA&Signature=sig&Expires=9999999999999999"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
         # Current message is ``out-of-range Expires=...``; pinning to ``Expires`` keeps the assertion stable if the
         # wording is later unified with SigV4's ``unparseable``.
-        assert "Expires" in (result.reason or "")
+        self.assertIn("Expires", result.reason or "")
 
 
-class TestAzureSas:
+class TestAzureSas(unittest.TestCase):
     def test_fresh_url(self) -> None:
         url = _azure_sas_url(expires=_NOW + timedelta(hours=2))
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "azure_sas"
-        assert result.expires_at == _NOW + timedelta(hours=2)
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "azure_sas")
+        self.assertEqual(result.expires_at, _NOW + timedelta(hours=2))
 
     def test_expired_url(self) -> None:
         url = _azure_sas_url(expires=_NOW - timedelta(minutes=30))
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is True
-        assert result.signature_scheme == "azure_sas"
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, True)
+        self.assertEqual(result.signature_scheme, "azure_sas")
 
     def test_accepts_url_encoded_se(self) -> None:
         # Many Azure SAS generators URL-encode the colons in the expiry timestamp; parse_qs decodes those back
         # transparently, so the parser must accept both.
         url = _azure_sas_url(expires=_NOW + timedelta(hours=2), url_encode_se=True)
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert result.signature_scheme == "azure_sas"
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertEqual(result.signature_scheme, "azure_sas")
 
     def test_missing_se_is_signed_but_not_expired(self) -> None:
         url = "https://account.blob.core.windows.net/container/blob?sv=2022-11-02&sig=base64"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert "missing se" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIn("missing se", result.reason or "")
 
     def test_unparseable_se_is_signed_but_not_expired(self) -> None:
         url = "https://account.blob.core.windows.net/container/blob?sv=2022-11-02&se=garbage&sig=base64"
         result = inspect_signed_url(url, now=_NOW)
-        assert result.is_signed is True
-        assert result.is_expired is False
-        assert "unparseable se" in (result.reason or "")
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
+        self.assertIn("unparseable se", result.reason or "")
 
 
-class TestUnsignedAndEdgeCases:
+class TestUnsignedAndEdgeCases(unittest.TestCase):
     def test_plain_https_is_unsigned(self) -> None:
         result = inspect_signed_url("https://example.com/foo/bar.mp4", now=_NOW)
-        assert result == SignedUrlExpiry(
-            is_signed=False,
-            is_expired=False,
-            signature_scheme=None,
-            expires_at=None,
-            reason=None,
+        self.assertEqual(
+            result,
+            SignedUrlExpiry(
+                is_signed=False,
+                is_expired=False,
+                signature_scheme=None,
+                expires_at=None,
+                reason=None,
+            ),
         )
 
     def test_https_with_unrelated_query_is_unsigned(self) -> None:
         result = inspect_signed_url("https://example.com/foo?token=abc&version=2", now=_NOW)
-        assert result.is_signed is False
-        assert result.is_expired is False
+        self.assertIs(result.is_signed, False)
+        self.assertIs(result.is_expired, False)
 
     def test_s3_uri_is_unsigned(self) -> None:
         result = inspect_signed_url("s3://bucket/path/to/key.mp4", now=_NOW)
-        assert result.is_signed is False
+        self.assertIs(result.is_signed, False)
 
     def test_empty_url_is_unsigned(self) -> None:
         result = inspect_signed_url("", now=_NOW)
-        assert result.is_signed is False
+        self.assertIs(result.is_signed, False)
 
     def test_naive_now_is_treated_as_utc(self) -> None:
         # Passing a tz-naive ``now`` must not raise and must be interpreted as UTC.
         url = _aws_sigv4_url(issued=_NOW - timedelta(minutes=5), expires_seconds=3600)
         naive_now = _NOW.replace(tzinfo=None)
         result = inspect_signed_url(url, now=naive_now)
-        assert result.is_signed is True
-        assert result.is_expired is False
+        self.assertIs(result.is_signed, True)
+        self.assertIs(result.is_expired, False)
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    unittest.main()

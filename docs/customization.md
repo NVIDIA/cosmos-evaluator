@@ -57,7 +57,7 @@ source tools/env_setup.sh
 dazel build //...    # ~5 min first build, ~4 sec cached
 ```
 
-> **Note:** GPU-dependent features (Objects check's SegFormer/CWIP models) require a Linux machine with an NVIDIA GPU. macOS can run all other checkers and non-GPU code paths.
+> **Note:** GPU-dependent features (Objects check's SegFormer/CWIP models and Physical Plausibility's default configuration) require a Linux machine with an NVIDIA GPU. macOS can run the Hallucination and Attribute Verification checks and non-GPU code paths.
 
 
 ## Linting and Formatting
@@ -82,9 +82,11 @@ dazel test //...
 dazel test //checks/objects/single_view/tests:all
 dazel test //checks/hallucination/tests:all
 dazel test //checks/attribute_verification/tests:all
+dazel test //checks/physical_plausibility/tests:all
 dazel test //services/objects/single_view/tests:all
 dazel test //services/hallucination/tests:all
 dazel test //services/attribute_verification/tests:all
+dazel test //services/physical_plausibility/tests:all
 ```
 
 ## Project Structure
@@ -96,6 +98,7 @@ cosmos-evaluator/
 │   ├── cosmos_evaluator.yaml       # Central configuration
 │   ├── hallucination/              # Hallucination check
 │   ├── objects/single_view/        # Object correspondence check
+│   ├── physical_plausibility/      # Physical plausibility check
 │   ├── sample_data/                # Sample fixtures used by tests/docs
 │   └── utils/                      # Shared utilities (video I/O, data loading, transforms)
 ├── database/                       # PostgreSQL container + shared DB utilities
@@ -106,11 +109,20 @@ cosmos-evaluator/
 │   ├── database/                   # Database REST API service
 │   ├── framework/                  # Base classes and protocols
 │   ├── hallucination/              # Hallucination service
-│   └── objects/single_view/        # Single-view objects service
+│   ├── objects/single_view/        # Single-view objects service
+│   └── physical_plausibility/      # Physical plausibility service
 ├── tools/                          # Build infra (dazel, lint, format, env_setup.sh)
 ├── utils/                          # Cross-cutting utilities (bazel, environment, s3)
 ├── third_party                     # External dependencies
 ```
+
+## Configuration
+
+Check defaults live in `checks/cosmos_evaluator.yaml`, keyed per check (e.g. `av.objects_single_view`); edit it, or
+select an alternate file with a runner's `--config <name>` flag. A non-empty `config` sent by a REST caller
+**replaces** these defaults entirely — if you specify one it must be the **full** configuration (no partial configs,
+no assumed defaults), so each run is self-describing. Omitting `config`, or sending `null` or an empty `{}`, is
+treated identically and uses the image defaults. See each check's README / `docs/checks/` page for its specific knobs.
 
 ## Next Steps
 
@@ -119,6 +131,7 @@ Dive into one of the existing checkers, or create your own!
 - [Hallucination Check Guide](checks/hallucination.md) — Details on the hallucination checker
 - [Objects Check Guide](checks/objects.md) — Details on the objects checker
 - [Attribute Verification Check Guide](checks/attribute_verification.md) — Details on the attribute verification checker
+- [Physical Plausibility Check Guide](checks/physical_plausibility.md) — Details on the physical plausibility checker
 - [Custom Checker Tutorial](tutorials/custom_checker.md) — Build your own check from scratch
 - [Service Framework Guide](services/framework.md) — Building and deploying a microservice around your custom check
 - [Orchestration Layer Guide](services/orchestration.md) — Coordinate multiple checkers with the Arbitrator and Database REST API

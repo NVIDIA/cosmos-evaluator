@@ -47,6 +47,15 @@ class TestCuboid(unittest.TestCase):
         self.assertTrue(np.allclose(self.cuboid.lwh, self.sample_lwh))
         self.assertEqual(self.cuboid.corners.shape, (8, 3))
 
+    @patch("checks.utils.cuboid.get_object_to_camera_pose")
+    def test_ego_ground_distance_m(self, mock_pose: MagicMock) -> None:
+        """Ground distance is hypot(right, forward) in the ego RDF frame, ignoring the down component."""
+        # RDF translation [right=3, down=9, forward=4] -> ground distance = hypot(3, 4) = 5.0 (down is ignored).
+        mock_pose.return_value = np.array(
+            [[1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 9.0], [0.0, 0.0, 1.0, 4.0], [0.0, 0.0, 0.0, 1.0]]
+        )
+        self.assertEqual(self.cuboid.ego_ground_distance_m(np.eye(4)), 5.0)
+
     def test_init_with_lists(self) -> None:
         """Test Cuboid initialization with list inputs."""
         pose_list = self.sample_pose.tolist()
@@ -440,8 +449,8 @@ class TestCuboid(unittest.TestCase):
 
         # Sort rows lexicographically for stable comparison
         def sort_rows(a: np.ndarray) -> np.ndarray:
-            keys = (a[:, 2], a[:, 1], a[:, 0])
-            return a[np.lexsort(keys)]
+            rounded = np.round(a, 6)
+            return a[np.lexsort((rounded[:, 2], rounded[:, 1], rounded[:, 0]))]
 
         assert_array_almost_equal(sort_rows(recon), sort_rows(corners))
 
@@ -494,8 +503,8 @@ class TestCuboid(unittest.TestCase):
         recon = Cuboid(recovered_pose, recovered_lwh).corners
 
         def sort_rows(a: np.ndarray) -> np.ndarray:
-            keys = (a[:, 2], a[:, 1], a[:, 0])
-            return a[np.lexsort(keys)]
+            rounded = np.round(a, 6)
+            return a[np.lexsort((rounded[:, 2], rounded[:, 1], rounded[:, 0]))]
 
         assert_array_almost_equal(sort_rows(recon), sort_rows(corners))
 

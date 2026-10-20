@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import yaml
 
-from checks.utils.config_manager import ConfigManager
+from checks.utils.config_manager import ConfigManager, resolve_check_config
 
 
 class TestConfigManager(unittest.TestCase):
@@ -208,6 +208,78 @@ class TestConfigManager(unittest.TestCase):
         """Test listing configs in empty directory."""
         configs = self.config_manager.list_configs()
         self.assertEqual(configs, [])
+
+
+class TestResolveCheckConfig(unittest.TestCase):
+    """Test cases for the shared resolve_check_config helper."""
+
+    def setUp(self) -> None:
+        self.defaults = {"av.check": {"stage_a": {"enabled": True}, "stage_b": {"threshold": 0.5}}}
+
+    def test_none_resolves_to_defaults(self) -> None:
+        """An omitted config resolves to the default section."""
+        resolved = resolve_check_config(None, self.defaults, section_key="av.check")
+        self.assertEqual(resolved, self.defaults["av.check"])
+
+    def test_empty_dict_resolves_to_defaults(self) -> None:
+        """An empty {} config is treated identically to None."""
+        self.assertEqual(
+            resolve_check_config({}, self.defaults, section_key="av.check"),
+            resolve_check_config(None, self.defaults, section_key="av.check"),
+        )
+
+    def test_non_empty_config_replaces_defaults(self) -> None:
+        """A non-empty config replaces the defaults instead of being merged over them."""
+        resolved = resolve_check_config(
+            {"av.check": {"stage_a": {"enabled": False}}}, self.defaults, section_key="av.check"
+        )
+        self.assertEqual(resolved, {"stage_a": {"enabled": False}})
+        self.assertNotIn("stage_b", resolved)
+
+    def test_resolved_section_is_a_copy(self) -> None:
+        """Mutating the resolved section must not corrupt the caller's defaults."""
+        resolved = resolve_check_config(None, self.defaults, section_key="av.check")
+        resolved["stage_a"] = "mutated"
+        self.assertEqual(self.defaults["av.check"]["stage_a"], {"enabled": True})
+
+    def test_missing_section_key_raises(self) -> None:
+        """A non-empty config lacking the section key is an error, not a silent fallback to defaults."""
+        with self.assertRaises(ValueError) as ctx:
+            resolve_check_config({"other": 1}, self.defaults, section_key="av.check")
+        self.assertIn("av.check", str(ctx.exception))
+
+    def test_missing_required_key_raises(self) -> None:
+        """A non-empty section omitting a required key fails up front with the key named."""
+        with self.assertRaises(ValueError) as ctx:
+            resolve_check_config(
+                {"av.check": {"stage_a": {}}},
+                self.defaults,
+                section_key="av.check",
+                required_keys=("stage_a", "stage_b"),
+            )
+        self.assertIn("stage_b", str(ctx.exception))
+        self.assertNotIn("stage_a", str(ctx.exception).split(":")[-1])
+
+    def test_non_mapping_section_raises_value_error(self) -> None:
+        """A non-mapping section raises ValueError so the service layer maps it to 422, not 500."""
+        with self.assertRaises(ValueError) as ctx:
+            resolve_check_config({"av.check": ["not", "a", "dict"]}, self.defaults, section_key="av.check")
+        self.assertIn("must be a mapping", str(ctx.exception))
+
+    def test_section_key_none_treats_dicts_as_the_section(self) -> None:
+        """Without a section key the config itself is the section (the VLM preset_check shape)."""
+        defaults = {"model": {"endpoint": "default"}, "keyframe_width": 640}
+        self.assertEqual(resolve_check_config(None, defaults), defaults)
+        self.assertEqual(
+            resolve_check_config({"model": {"endpoint": "custom"}}, defaults, required_keys=("model",)),
+            {"model": {"endpoint": "custom"}},
+        )
+
+    def test_section_key_none_missing_required_key_raises(self) -> None:
+        """Required-key validation still applies when the config is the section itself."""
+        with self.assertRaises(ValueError) as ctx:
+            resolve_check_config({"keyframe_width": 800}, {"model": {}}, required_keys=("model",))
+        self.assertIn("model", str(ctx.exception))
 
 
 if __name__ == "__main__":

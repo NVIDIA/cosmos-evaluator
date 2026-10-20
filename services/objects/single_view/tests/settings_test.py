@@ -104,26 +104,21 @@ class TestSettings(unittest.TestCase):
 class TestStorageCredentialsFromEnv(unittest.TestCase):
     """Tests for storage credentials loaded from environment variables."""
 
-    def test_backward_compat_aws_access_key_id(self) -> None:
-        """Test AWS_ACCESS_KEY_ID env var (backward compat) sets storage_access_key field."""
-        with mock.patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "test_access_key_id"}, clear=True):
+    def test_all_storage_credentials_from_env(self) -> None:
+        """Test the COSMOS_EVALUATOR_STORAGE_* env vars populate the storage credential fields."""
+        env_vars = {
+            "COSMOS_EVALUATOR_STORAGE_ACCESS_KEY": "test_access_key_id",
+            "COSMOS_EVALUATOR_STORAGE_SECRET_KEY": "test_secret_access_key",
+            "COSMOS_EVALUATOR_STORAGE_SESSION_TOKEN": "test_session_token",
+        }
+        with mock.patch.dict(os.environ, env_vars, clear=True):
             s = Settings()
             self.assertEqual(s.storage_access_key, "test_access_key_id")
-
-    def test_backward_compat_aws_secret_access_key(self) -> None:
-        """Test AWS_SECRET_ACCESS_KEY env var (backward compat) sets storage_secret_key field."""
-        with mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "test_secret_access_key"}, clear=True):
-            s = Settings()
             self.assertEqual(s.storage_secret_key, "test_secret_access_key")
+            self.assertEqual(s.storage_session_token, "test_session_token")
 
-    def test_backward_compat_aws_default_region(self) -> None:
-        """Test AWS_DEFAULT_REGION env var (backward compat) sets storage_region field."""
-        with mock.patch.dict(os.environ, {"AWS_DEFAULT_REGION": "us-west-2"}, clear=True):
-            s = Settings()
-            self.assertEqual(s.storage_region, "us-west-2")
-
-    def test_backward_compat_all_aws_credentials_from_env(self) -> None:
-        """Test all AWS env vars (backward compat) populate storage_* fields."""
+    def test_ambient_aws_credentials_are_ignored(self) -> None:
+        """AWS_* variables must not configure the provider; boto3 reads them through its own chain when intended."""
         env_vars = {
             "AWS_ACCESS_KEY_ID": "test_access_key_id",
             "AWS_SECRET_ACCESS_KEY": "test_secret_access_key",
@@ -131,9 +126,8 @@ class TestStorageCredentialsFromEnv(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, env_vars, clear=True):
             s = Settings()
-            self.assertEqual(s.storage_access_key, "test_access_key_id")
-            self.assertEqual(s.storage_secret_key, "test_secret_access_key")
-            self.assertEqual(s.storage_region, "eu-central-1")
+            self.assertIsNone(s.storage_access_key)
+            self.assertIsNone(s.storage_secret_key)
 
     def test_storage_credentials_default_to_none(self) -> None:
         """Test storage credentials default to None when env vars not set."""
@@ -141,31 +135,31 @@ class TestStorageCredentialsFromEnv(unittest.TestCase):
             s = Settings()
             self.assertIsNone(s.storage_access_key)
             self.assertIsNone(s.storage_secret_key)
-            self.assertIsNone(s.storage_region)
+            self.assertIsNone(s.storage_session_token)
 
 
 class TestServicePrefixOverride(unittest.TestCase):
     """Tests for the auto-injected ``OBJECTS_*`` aliases on this service's Settings."""
 
     def test_service_prefix_overrides_input_storage_type(self) -> None:
-        """``OBJECTS_INPUT_STORAGE_TYPE`` retargets only single_view (not multi_view)."""
+        """``OBJECTS_INPUT_STORAGE_TYPE`` retargets only this service."""
         with mock.patch.dict(os.environ, {"OBJECTS_INPUT_STORAGE_TYPE": "local"}, clear=True):
             s = Settings()
         self.assertEqual(s.input_storage_type, "local")
         self.assertEqual(s.output_storage_type, "s3")
 
     def test_service_prefix_overrides_output_storage_type(self) -> None:
-        """``OBJECTS_OUTPUT_STORAGE_TYPE`` retargets only single_view (not multi_view)."""
+        """``OBJECTS_OUTPUT_STORAGE_TYPE`` retargets only this service."""
         with mock.patch.dict(os.environ, {"OBJECTS_OUTPUT_STORAGE_TYPE": "local"}, clear=True):
             s = Settings()
         self.assertEqual(s.input_storage_type, "s3")
         self.assertEqual(s.output_storage_type, "local")
 
-    def test_service_prefix_overrides_storage_bucket(self) -> None:
-        """``OBJECTS_STORAGE_BUCKET`` retargets only single_view (not multi_view)."""
-        with mock.patch.dict(os.environ, {"OBJECTS_STORAGE_BUCKET": "single-view-only"}, clear=True):
+    def test_service_prefix_overrides_storage_url(self) -> None:
+        """``OBJECTS_STORAGE_URL`` retargets only this service."""
+        with mock.patch.dict(os.environ, {"OBJECTS_STORAGE_URL": "s3://single-view-only"}, clear=True):
             s = Settings()
-        self.assertEqual(s.storage_bucket, "single-view-only")
+        self.assertEqual(s.storage_url, "s3://single-view-only")
 
     def test_service_prefix_takes_precedence_over_cosmos_evaluator_global(self) -> None:
         env = {
@@ -179,14 +173,14 @@ class TestServicePrefixOverride(unittest.TestCase):
 
 
 class TestStorageCredentialsFromEnvFile(unittest.TestCase):
-    """Tests for storage credentials loaded from .env files (AWS_* vars for backward compat)."""
+    """Tests for storage settings loaded from .env files."""
 
     def test_storage_credentials_from_env_file(self) -> None:
-        """Test storage credentials are loaded from .env file (AWS_* vars)."""
+        """Test storage settings are loaded from a .env file."""
         env_file_content = """
-AWS_ACCESS_KEY_ID=test_access_key_from_file
-AWS_SECRET_ACCESS_KEY=test_secret_from_file
-AWS_DEFAULT_REGION=ap-southeast-1
+COSMOS_EVALUATOR_STORAGE_ACCESS_KEY=test_access_key_from_file
+COSMOS_EVALUATOR_STORAGE_SECRET_KEY=test_secret_from_file
+COSMOS_EVALUATOR_STORAGE_URL=s3://bucket-from-file
 """
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f:
             f.write(env_file_content)
@@ -197,22 +191,22 @@ AWS_DEFAULT_REGION=ap-southeast-1
                 s = Settings(_env_file=env_file_path)
                 self.assertEqual(s.storage_access_key, "test_access_key_from_file")
                 self.assertEqual(s.storage_secret_key, "test_secret_from_file")
-                self.assertEqual(s.storage_region, "ap-southeast-1")
+                self.assertEqual(s.storage_url, "s3://bucket-from-file")
         finally:
             env_file_path.unlink()
 
     def test_env_vars_override_env_file(self) -> None:
         """Test environment variables take precedence over .env file values."""
         env_file_content = """
-AWS_ACCESS_KEY_ID=from_file
-AWS_SECRET_ACCESS_KEY=from_file
+COSMOS_EVALUATOR_STORAGE_ACCESS_KEY=from_file
+COSMOS_EVALUATOR_STORAGE_SECRET_KEY=from_file
 """
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f:
             f.write(env_file_content)
             env_file_path = Path(f.name)
 
         try:
-            with mock.patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "from_env"}, clear=True):
+            with mock.patch.dict(os.environ, {"COSMOS_EVALUATOR_STORAGE_ACCESS_KEY": "from_env"}, clear=True):
                 s = Settings(_env_file=env_file_path)
                 # Env var should override file
                 self.assertEqual(s.storage_access_key, "from_env")
@@ -224,12 +218,12 @@ AWS_SECRET_ACCESS_KEY=from_file
     def test_multiple_env_files(self) -> None:
         """Test loading from multiple .env files (later files override earlier)."""
         env_file1_content = """
-AWS_ACCESS_KEY_ID=from_file1
-AWS_SECRET_ACCESS_KEY=from_file1
+COSMOS_EVALUATOR_STORAGE_ACCESS_KEY=from_file1
+COSMOS_EVALUATOR_STORAGE_SECRET_KEY=from_file1
 """
         env_file2_content = """
-AWS_SECRET_ACCESS_KEY=from_file2
-AWS_DEFAULT_REGION=us-east-1
+COSMOS_EVALUATOR_STORAGE_SECRET_KEY=from_file2
+COSMOS_EVALUATOR_STORAGE_URL=s3://bucket-from-file2
 """
         with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f1:
             f1.write(env_file1_content)
@@ -247,7 +241,7 @@ AWS_DEFAULT_REGION=us-east-1
                 # Overridden by file2
                 self.assertEqual(s.storage_secret_key, "from_file2")
                 # From file2 only
-                self.assertEqual(s.storage_region, "us-east-1")
+                self.assertEqual(s.storage_url, "s3://bucket-from-file2")
         finally:
             env_file1_path.unlink()
             env_file2_path.unlink()

@@ -26,3 +26,9 @@ py_library(
     srcs = ["local.py"],
     visibility = ["//visibility:public"],
 )
+
+py_library(
+    name = "azure",
+    srcs = ["azure.py"],
+    visibility = ["//visibility:public"],
+)

@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 
 class S3Config(BaseModel):
@@ -72,6 +72,26 @@ class S3Config(BaseModel):
             "connection (no bytes received within this window) fails."
         ),
     )
+    # gt/ge bounds below are load-bearing, not decorative: a zero chunk size makes iter_chunked yield empty bytes
+    # forever, and a zero attempt budget makes _transfer_with_retry skip the transfer and report success.
+    download_chunk_size: int = Field(
+        1 << 20,
+        gt=0,
+        description=(
+            "Chunk size (bytes) for streaming HTTP(S) downloads to disk. Also raises aiohttp's StreamReader "
+            "high-water mark to twice this value, so a larger chunk both cuts per-chunk thread hops and keeps the "
+            "parser from being paused for most of the transfer. Worst-case buffering is max_concurrency * 2 * this."
+        ),
+    )
+    download_max_attempts: int = Field(
+        3, ge=1, description="Total attempts (initial + retries) per HTTP(S) download transfer"
+    )
+    download_retry_backoff_base: float = Field(
+        0.5, ge=0.0, description="Initial retry delay (s) for HTTP(S) download retries"
+    )
+    download_retry_backoff_factor: float = Field(
+        2.0, ge=0.0, description="Multiplier applied to the retry delay after each failed HTTP(S) download attempt"
+    )
 
     # Metadata settings
     default_content_type: str = Field("application/octet-stream", description="Default content type")
@@ -124,3 +144,73 @@ class S3Config(BaseModel):
             "max_concurrency": self.max_concurrency,
             "use_threads": True,
         }
+
+
+class AzureBlobConfig(BaseModel):
+    """Configuration for the Azure Blob Storage handler."""
+
+    # Required settings. ``container_name`` is Azure's equivalent of an S3 bucket and is named by the same path
+    # position in the storage URL.
+    container_name: str = Field(..., description="Azure Blob container name")
+    account_name: str = Field(..., description="Azure Storage account name")
+
+    # Credentials: exactly one of these is enough, and ``account_key`` is preferred because only it can mint fresh
+    # SAS URLs with a caller-chosen expiry. A ``sas_token`` alone still authenticates every data-plane call, but
+    # presigned URLs then reuse that token and inherit its fixed expiry.
+    account_key: SecretStr | None = Field(None, description="Azure Storage account key")
+    sas_token: SecretStr | None = Field(None, description="Pre-minted account or container SAS token")
+
+    # Connection settings
+    endpoint_url: str | None = Field(
+        None,
+        description=(
+            "Custom blob endpoint origin (e.g. 'http://127.0.0.1:10000' for Azurite, or a private-link host). The "
+            "account name is appended as the first path segment. None uses https://<account>.blob.core.windows.net."
+        ),
+    )
+
+    # Key prefix (prepended to all keys in storage operations)
+    key_prefix: str = Field("", description="Prefix prepended to all storage keys")
+
+    # Transfer settings. The Azure SDK splits large blobs into chunks internally and fans them out up to this many
+    # at a time, which is why this provider needs no equivalent of the S3 provider's hand-rolled ranged downloader.
+    max_concurrency: int = Field(10, gt=0, description="Maximum concurrent chunks per upload/download")
+
+    trusted_internal_hosts: frozenset[str] = Field(
+        default_factory=frozenset,
+        description=(
+            "Exact hostnames allowed to resolve to private/reserved IPs when fetching blob URLs (SSRF allowlist for "
+            "emulators and private endpoints, e.g. '127.0.0.1'). Empty disables the exemption."
+        ),
+    )
+
+    # Metadata settings
+    default_content_type: str = Field("application/octet-stream", description="Default content type")
+
+    class Config:
+        """Pydantic configuration."""
+
+        extra = "forbid"  # Don't allow extra fields
+
+    @model_validator(mode="after")
+    def _require_a_credential(self) -> Self:
+        """Rejects a config with no way to authenticate.
+
+        Anonymous access would only ever work for a public container, and failing at construction gives a far clearer
+        error than the 403 every subsequent operation would otherwise return.
+        """
+        if not self.account_key and not self.sas_token:
+            raise ValueError("Either account_key or sas_token is required for Azure Blob Storage")
+        return self
+
+    def get_credential(self) -> str:
+        """Gets the credential to hand the Azure SDK client.
+
+        ``BlobServiceClient`` accepts either an account key or a SAS token as a plain string in this position, so one
+        accessor covers both. The account key wins when both are set, since it additionally enables SAS minting.
+        """
+        if self.account_key:
+            return self.account_key.get_secret_value()
+        if self.sas_token:
+            return self.sas_token.get_secret_value()
+        raise ValueError("Azure config carries no credential; _require_a_credential should have rejected it")

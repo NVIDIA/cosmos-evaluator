@@ -13,21 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_multirun//:defs.bzl", "command")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//services:dpkg_status.bzl", "merged_dpkg_status")
 load("//services:image_layers.bzl", "py_image_layers")
 load("//services:local_ports.bzl", "LOCAL_PORTS")
 load(":version.bzl", "VERSION")
+
+# Read by //services/tests:apt_pins_test, which enforces that this manifest's snapshot pin is no older than the base
+# image's build date.
+exports_files(
+    ["packages.yaml"],
+    visibility = ["//services/tests:__pkg__"],
+)
 
 py_library(
     name = "models",
     srcs = ["models.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("pydantic")],
+    deps = ["@pypi//pydantic"],
 )
 
 py_library(
@@ -37,7 +44,9 @@ py_library(
     deps = [
         ":models",
         "//checks/objects/single_view:api",
+        "//checks/utils:video",
         "//services/framework:service_base",
+        "//utils:cancellation",
     ],
 )
 
@@ -47,8 +56,9 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "//services:settings_base",
-        "//utils:environment",
-        requirement("pydantic-settings"),
+        "//services/framework:worker_settings",
+        "@pypi//pydantic",
+        "@pypi//pydantic_settings",
     ],
 )
 
@@ -69,19 +79,16 @@ py_library(
         ":models",
         ":service",
         ":settings",
+        "//checks/objects/single_view:object_processor_static",
+        "//checks/utils:segformer",
         "//services:settings_base",
         "//services:utils",
-        "//services/framework:auth",
-        "//services/framework:concurrency",
-        "//services/framework:streaming",
+        "//services/framework:checker_app",
         "//services/framework/protocols:storage_provider",
-        "//services/framework/request_handlers:json_request_handler",
-        "//services/framework/response_formatters:json_response_formatter",
-        "//services/framework/response_formatters:streaming_response_formatter",
-        "//services/framework/storage_providers:factory",
-        "//utils:environment",
-        requirement("fastapi"),
-        requirement("uvicorn"),
+        "//utils:cancellation",
+        "@pypi//onnxruntime_gpu",
+        "@pypi//torch",
+        "@pypi//uvicorn",
     ],
 )
 
@@ -93,7 +100,6 @@ py_binary(
     deps = [":rest_api_common"],
 )
 
-# Public so consumer modules can include this in their local "run all services" multirun.
 command(
     name = "rest_api_command",
     command = ":rest_api",
@@ -104,8 +110,7 @@ command(
 # //utils:git_sha excluded from the deployed rest_api to avoid invalidating the cache for app_layer on every commit
 py_binary(
     name = "rest_api_deployment",
-    srcs = ["rest_api.py"],
-    main = "rest_api.py",
+    srcs = ["rest_api_deployment.py"],
     tags = ["manual"],
     visibility = ["//visibility:public"],
     deps = [":rest_api_common"],
@@ -156,6 +161,51 @@ chmod 1777 "$$CUDA_MPS_PIPE_DIRECTORY" "$$CUDA_MPS_LOG_DIRECTORY"
 if command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
   nvidia-cuda-mps-control -d \
     || echo "WARN: failed to start nvidia-cuda-mps-control daemon; continuing without MPS"
+
+  # Force the MPS server into existence before the app can claim any work. The line above starts only the *control
+  # daemon*; the server itself is created lazily on the first client connection, and every client arriving during
+  # that window is refused with CUDA_ERROR_MPS_SERVER_NOT_READY. That window is not hypothetical here: the vendored
+  # ffmpeg decodes H.264 only through h264_cuvid, so even reading a video's dimensions is a CUDA client, and a job
+  # claimed moments after startup fails on a perfectly good video.
+  #
+  # Three details are load-bearing. The probe runs as appuser rather than root, because MPS servers are per-user and
+  # a root-owned server is the wrong one for the app's own clients. The loop only keeps waiting while the outcome is
+  # an MPS-not-ready state or a timed-out attempt: anything else (success, or an unrelated ffmpeg error) stops it
+  # immediately, so a host without a usable GPU costs one probe instead of the whole budget. And each attempt is
+  # bounded as well as the loop, because a probe against a wedged MPS server or GPU can block for as long as the
+  # driver allows -- an unbounded one would let a single call outlive the budget entirely, which matters more here
+  # than it would elsewhere: the exec below never runs, so the container sits short of starting with nothing left to
+  # time it out. A timed-out attempt is counted as not-ready, which is what it nearly always means.
+  mps_probe="ffmpeg -hide_banner -loglevel error -init_hw_device cuda=gpu"
+  mps_probe="$$mps_probe -f lavfi -i color=c=black:s=16x16:d=0.04 -f null -"
+  mps_env="CUDA_MPS_PIPE_DIRECTORY='$$CUDA_MPS_PIPE_DIRECTORY' CUDA_MPS_LOG_DIRECTORY='$$CUDA_MPS_LOG_DIRECTORY'"
+  mps_budget=$${MPS_WARMUP_TIMEOUT_SECONDS:-30}
+  # Generous against a healthy device, where this is a CUDA context creation and a 0.04s encode, and still short
+  # enough that a hung attempt leaves most of the budget for a real one.
+  mps_attempt_budget=10
+  mps_deadline=$$((SECONDS + mps_budget))
+  mps_ready=0
+  while [ "$$SECONDS" -lt "$$mps_deadline" ]; do
+    # Kept as the left operand of && because `set -e` is in force: a bare assignment would abort the whole startup
+    # script the first time the probe exited non-zero, which is the normal case this loop exists to retry.
+    mps_error=$$(timeout "$$mps_attempt_budget" su appuser -c "$$mps_env $$mps_probe" 2>&1) \
+      && { mps_ready=1; break; }
+    # 124 is how `timeout` reports that it killed the probe; $$? here is the assignment's status, since && short-
+    # circuited before `break`.
+    if [ "$$?" -ne 124 ]; then
+      case "$$mps_error" in
+        *MPS_SERVER_NOT_READY*|*MPS_CONNECTION_FAILED*|*SYSTEM_NOT_READY*) ;;
+        *)
+          echo "WARN: MPS warm-up probe failed for an unrelated reason, not waiting: $$mps_error"
+          break
+          ;;
+      esac
+    fi
+    sleep 1
+  done
+  if [ "$$mps_ready" -eq 0 ] && [ "$$SECONDS" -ge "$$mps_deadline" ]; then
+    echo "WARN: MPS server still not ready after $${mps_budget}s; starting anyway"
+  fi
 else
   echo "WARN: nvidia-cuda-mps-control not found; skipping MPS startup"
 fi
@@ -187,24 +237,23 @@ py_image_layers(
     model_file_pattern = "model\\.safetensors",
 )
 
-# Merge overlay package metadata into the base image's /var/lib/dpkg/status. This ensures dpkg -l and security scanners
-# (e.g. nSpect) see all packages — both from the base image and from packages.yaml — in a single database.
-genrule(
+# Merge overlay package metadata into the base image's dpkg database. This ensures dpkg -l and security scanners
+# (e.g. nSpect) see all packages — both from the base image and from packages.yaml — in a single database, and attribute
+# each file installed from packages.yaml to its package.
+merged_dpkg_status(
     name = "dpkg_status_merged",
-    srcs = [
-        "@cuda_cudnn_image_linux_amd64",
-        "@objects_packages//:dpkg_status",
-    ],
-    outs = ["dpkg_status_merged.tar"],
-    cmd = "$(execpath //services:merge_dpkg_status) $(location @cuda_cudnn_image_linux_amd64//:cuda_cudnn_image_linux_amd64) $(location @objects_packages//:dpkg_status) $@",
-    tags = ["manual"],
-    tools = ["//services:merge_dpkg_status"],
+    apt_repo = "@objects_packages",
+    base_image = "@cuda_cudnn_image_linux_amd64//:cuda_cudnn_image_linux_amd64",
+    lock = "packages.lock.json",
 )
 
 # License layer adds the third party notices and license files to the container image
 pkg_tar(
     name = "license_layer",
-    srcs = ["//services/objects/single_view:THIRD-PARTY-NOTICES.txt"],
+    srcs = [
+        "//services/objects/single_view:THIRD-PARTY-NOTICES.txt",
+        "//third_party/ffmpeg:source_offer",
+    ],
     owner = "1001.1001",
     ownername = "appuser.appuser",
     package_dir = "/app",
@@ -232,6 +281,10 @@ oci_image(
         "PYTHONUNBUFFERED": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "CUDA_COMPAT_DISABLED": "1",
+        # NVDEC/NVENC exist only if the container runtime injects libnvcuvid/libnvidia-encode, which it gates on
+        # "video". The vendored ffmpeg carries no software H.264 codec, so without this the image cannot read H.264
+        # at all and every encode falls to the SVT-AV1 CPU tier.
+        "NVIDIA_DRIVER_CAPABILITIES": "compute,utility,video",
         # Bound glibc per-thread malloc arenas. The service offloads CPU-heavy work onto a thread pool, and each thread
         # otherwise gets its own arena (default 8 * ncpu) that retains freed memory, producing a steady RSS climb across
         # requests. Capping at 4 keeps freed memory consolidated so malloc_trim() can return it to the OS.

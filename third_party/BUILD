@@ -13,4 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# BUILD file required by Bazel
+load("@rules_python//python:py_library.bzl", "py_library")
+
+# Gazelle does not index this package: the overlays under third_party/*/ describe repos that only exist once bzlmod has
+# fetched them, so there is nothing here for it to resolve imports against. Targets in this package and its subpackages
+# are hand-written.
+# gazelle:python_extension disabled
+
+py_library(
+    name = "vendored_python",
+    srcs = ["vendored_python.py"],
+    visibility = ["//visibility:public"],
+)

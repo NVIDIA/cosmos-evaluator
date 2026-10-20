@@ -8,6 +8,7 @@ CWIP computes joint representations from paired camera and world images/videos a
 - [Get model checkpoints](#get-model-checkpoints)
 - [Quickstart (Bazel)](#quickstart-bazel)
 - [Programmatic usage (Python)](#programmatic-usage-python)
+- [Camera-only mode](#camera-only-mode)
 - [Bazel targets](#bazel-targets)
 - [Run tests](#run-tests)
 - [Test coverage](#test-coverage)
@@ -31,7 +32,7 @@ CWIP computes joint representations from paired camera and world images/videos a
 - Model checkpoint stored in HuggingFace format under `checks/utils/models/cwip/checkpoints/` (`config.json` + `model.safetensors`)
 
 Notes:
-- Bazel targets declare Python deps (e.g., `torch`, `einops`, `safetensors`, `detectron2` config, `numpy`, `torchcodec`, `torchinfo`). If running outside Bazel, ensure these are available.
+- Bazel targets declare Python deps (e.g., `torch`, `einops`, `safetensors`, `detectron2` config, `numpy`, `torchinfo`). If running outside Bazel, ensure these are available.
 
 ## Get model checkpoints
 
@@ -80,6 +81,22 @@ dazel run //checks/utils/models/cwip/tools:inference -- \
   --output_dir $(pwd)/tmp/cwip_output
 ```
 
+Run only the camera embedding + object-type path (no world encoder / similarity head) with `--camera_only_mode` — only a camera video is needed:
+
+```bash
+dazel run //checks/utils/models/cwip/tools:inference -- \
+  --model_path checks/utils/models/cwip/checkpoints \
+  --device cuda \
+  --camera_only_mode \
+  --camera_video_path $(pwd)/checks/sample_data/0d21d408-ceca-4af6-9c4b-4f6f78ee7459_1727936028200000_rgb.mp4 \
+  --output_dir $(pwd)/tmp/cwip_output \
+  --image_size 720,1280
+```
+
+Note: the two-branch path resizes the camera down to the world frame size, but camera-only has no world frame and otherwise runs at the camera's native resolution (e.g. the 1080×1920 sample), which is memory-heavy. Pass `--image_size H,W` (e.g. `720,1280`) to bound patch-former memory; alternatively lower `--batch_size`.
+
+See [`tools/README.md`](tools/README.md#inferencepy) for the full flag reference and the camera-only visualization subset.
+
 ## Programmatic usage (Python)
 
 ```python
@@ -113,10 +130,91 @@ model.create_inference_visualizations(
 
 API highlights (see `cwip.py` for full signatures):
 - `CWIPInference.from_hf_format(model_path, device)`: load model+config from a saved directory
-- `CWIPInference.forward(camera_image, world_image) -> dict`: returns global and spatial features and optional patch logits under keys:
+- `CWIPInference.forward(camera_image, world_image=None) -> dict`: returns global and spatial features and optional patch logits under keys:
   - `camera_global_features`, `world_global_features`, `camera_spatial_features`, `world_spatial_features`, `camera_spatial_features_list`, `world_spatial_features_list`, `patch_similarity_logits`, `patch_type_logits`
+  - When the model's config has `inference.camera_only_mode=True`, `world_image` may be `None`; the world encoder and similarity head are skipped and the world-derived outputs (`world_global_features`, `world_spatial_features_list`, `patch_similarity_logits`) are `None`.
 - `CWIPInference.encode_image(...)`: encode an image through the camera/world path
 - `CWIPInference.create_inference_visualizations(...)`: save tiled videos and patch visualizations
+
+## Camera-only mode
+
+Camera-only mode loads the full two-branch checkpoint but skips the world encoder and similarity head at
+forward time — zero world FLOPs. Only the camera encoder/aligner, camera global embedding, and
+object-type prediction path run. The checkpoint structure is unchanged; `camera_only_mode` is a runtime
+flag, not a separate model file.
+
+**Requirement:** the object-type path must be self-attention only (`patch_classifier.cross_attn_frequency=None`
+in the saved config). This is true for all `use_separate_necks=True` checkpoints. Attempting camera-only
+inference on a cross-attention type neck raises `ValueError` immediately at the first forward call.
+
+### Invocation methods
+
+**1. CLI** (`tools/inference.py`) — pass `--camera_only_mode`; `--world_video_path` is ignored and a
+black world tensor is synthesized for visualization tiling only:
+
+```bash
+dazel run //checks/utils/models/cwip/tools:inference -- \
+  --model_path checks/utils/models/cwip/checkpoints \
+  --device cuda \
+  --camera_only_mode \
+  --camera_video_path /path/to/camera.mp4 \
+  --output_dir $(pwd)/tmp/cwip_output \
+  --image_size 720,1280   # recommended: native camera res can be memory-heavy without a world frame to resize to
+```
+
+See `tools/README.md` for the full flag reference and visualization output subset.
+
+**2. `load_from_hf_format()` helper** — pass `camera_only_mode=True`; the flag is applied after loading so
+the full checkpoint (including world weights) is read normally:
+
+```python
+from checks.utils.models.cwip.tools.inference import load_from_hf_format
+
+model = load_from_hf_format(
+    model_path="checks/utils/models/cwip/checkpoints",
+    device="cuda",
+    camera_only_mode=True,
+)
+
+import torch
+camera = torch.randn(1, 3, 720, 1280, device="cuda", dtype=model.precision)
+with torch.no_grad():
+    out = model.forward(camera_image=camera, world_image=None)
+
+# world_global_features, world_spatial_features_list, patch_similarity_logits are all None
+print(out["patch_type_logits"].shape)   # (1, num_type_classes, H/P, W/P)
+```
+
+**3. `InferenceConfig` at construction** — set `camera_only_mode=True` directly in the config before
+passing to `CWIPInference`. This is the lowest-level entry point and is what the CLI and helper both use
+internally:
+
+```python
+from checks.utils.models.cwip.cwip import CWIPInference
+from checks.utils.models.cwip.modules.configs.defaults.model import InferenceConfig
+
+model = CWIPInference.from_hf_format("checks/utils/models/cwip/checkpoints", device="cuda")
+model.config.inference.camera_only_mode = True   # flip after load — equivalent to method 2
+
+# Or set at construction time via a custom ModelConfig:
+# config.inference = InferenceConfig(camera_only_mode=True)
+# model = CWIPInference(config)
+```
+
+### What changes in camera-only mode
+
+| Output key | Two-branch | Camera-only |
+|---|---|---|
+| `camera_global_features` | Tensor | Tensor |
+| `camera_spatial_features_list` | list[Tensor] | list[Tensor] |
+| `world_global_features` | Tensor | **None** |
+| `world_spatial_features_list` | list[Tensor] | **None** |
+| `patch_similarity_logits` | Tensor | **None** |
+| `patch_type_logits` | Tensor (if classifier present) | Tensor (if classifier present) |
+
+Visualization output is also reduced — `tiled_video`, `combined_patch_vis`, and `detailed_patch_type_vis`
+are written; similarity-branch outputs (`similarity_radial`, `detailed_patch_similarity_vis`,
+`class_percentage_radial`, `class_pixel_count_radial`) are not produced. See `tools/README.md` for details.
 
 ## Bazel targets
 
@@ -171,7 +269,7 @@ To run unit test coverage for the CWIP module:
     5. If `DAZEL_GPUS` is overridden in `user.dazelrc`, ensure it's set to `"all"` or a valid GPU specification
     6. Note: `DAZEL_GPUS = "all"` is set by default in `.dazelrc` (line 143), which should automatically invoke nvidia-container-toolkit runtime. However, if GPUs are still not accessible after restarting the container, the dazel Docker image may need to be rebuilt with CUDA support, or there may be an issue with the nvidia-container-toolkit configuration.
   - If GPU access is not working, set `--device cpu` (performance will be lower).
-- Video decoding uses `torchcodec`, which decodes via the system-installed FFmpeg (GPU/NVDEC when available, automatic CPU fallback otherwise); ensure a compatible FFmpeg is available in your env when running outside Bazel.
+- Video decoding goes through `checks/utils/video.py`, which shells out to `ffmpeg`/`ffprobe`. Under Bazel these resolve to the vendored LGPL build; when running outside Bazel, put *that* build on `PATH` rather than a host install. The codec ladder and its tests assume the vendored allow-list (see `third_party/ffmpeg/tar.sh`), and a distro ffmpeg carries a different codec set, so it can fail or silently pick another decoder.
 - Git LFS pointer instead of weights: if `model.safetensors` is only a small text pointer file, run `git lfs install` then `git lfs pull` to fetch the actual weights.
 
 ### Prerequisites
@@ -194,7 +292,7 @@ To run unit test coverage for the CWIP module:
    git add checks/utils/models/cwip/checkpoints/config.json checks/utils/models/cwip/checkpoints/model.safetensors
    git lfs ls-files | grep cwip   # confirm model.safetensors is tracked by LFS
    ```
-3. Commit and push as usual. Reviewers/CI fetch the new weights via `git lfs pull`.
+3. Commit and push as usual. Reviewers and automated builds fetch the new weights via `git lfs pull`.
 4. Verify the inference target loads the new weights:
    ```bash
    dazel run //checks/utils/models/cwip/tools:inference -- --device cuda --test_inference
@@ -202,5 +300,6 @@ To run unit test coverage for the CWIP module:
 
 ## See also
 
-- `checks/utils/models/cwip/tools/README.md` for CLI usage
-- `checks/utils/models/cwip/BUILD` for dependency declarations
+- [`docs/checks/objects.md`](../../../../docs/checks/objects.md) for how CWIP is used as the static processor in the Objects check
+- [`checks/utils/models/cwip/tools/README.md`](tools/README.md) for CLI usage
+- [`checks/utils/models/cwip/BUILD`](BUILD) for dependency declarations

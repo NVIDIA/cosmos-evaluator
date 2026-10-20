@@ -21,13 +21,17 @@ format_multirun(
     print_command = True,
     python = "@aspect_rules_lint//format:ruff",
     starlark = "@buildifier_prebuilt//:buildifier",
+    # `third_party/*/BUILD.*` appends the vendored-archive overlays to rules_lint's Starlark file list (which covers
+    # `BUILD` and `BUILD.bazel`, never `BUILD.<archive>`); it filters nothing. The shell expands it without `globstar`,
+    # so `*` spans one path segment and the pattern must track the one-directory-per-archive layout, and must keep
+    # matching something: an unmatched glob reaches buildifier as a literal path and fails.
     starlark_check_args = [
         "-mode=check",
-        "**/BUILD.*",
+        "third_party/*/BUILD.*",
     ],
     starlark_fix_args = [
         "-mode=fix",
-        "**/BUILD.*",
+        "third_party/*/BUILD.*",
     ],
     visibility = ["//visibility:public"],
 )

@@ -1,6 +1,6 @@
 # Hallucination Check
 
-This checker looks for hallucinated movement in an augmented video. It compares movement masks between original and augmented videos, and detects new hallucinated moving objects, or removed moving objects in the augmented video. It answers the questions *"Are there any new people, vehicles, or objects moving around the augmented video that weren't present in the original video, or whose motion was significantly altered by the augmentation?* and *Were any people, vehicles, or objects that were moving around in the original video that were removed from the augmented video?*.
+This checker looks for hallucinated movement in an augmented video. It compares movement masks between original and augmented videos and penalizes augmented dynamic pixels that are far from any dynamic region in the original. It is a pixel-motion consistency check rather than an object detector, and it does not identify motion that exists only in the original video.
 
 ## How it works
 
@@ -9,11 +9,12 @@ The hallucination check compares an augmented video against its paired original 
 The processing pipeline is:
 
 1. **Loading Videos**: Load the original and augmented videos.
-2. **Dynamic Mask Construction**: Compute dynamic masks frame-to-frame for each video stream.
-3. **Hallucinated Pixel Counting**: Count hallucinated dynamic pixels in regions that are moving in the augmented video.
-4. **Score Computation**: Compute a score:
+2. **Frame Alignment**: Compare the streams frame-by-frame over their shared length. If their frame counts differ, log the exact unmatched tail and ignore it for scoring.
+3. **Dynamic Mask Construction**: Compute dynamic masks frame-to-frame for each aligned video stream.
+4. **Hallucinated Pixel Counting**: Count augmented dynamic pixels farther than `dist_tol_px` from original dynamic regions.
+5. **Score Computation**: Compute a score:
    `score = max(0.0, 1.0 - total_hallucinated_dynamic_pixels / total_augmented_dynamic_pixels)`
-5. **Pass/Fail Decision**: Mark the clip as pass/fail using the configured `threshold`.
+6. **Pass/Fail Decision**: Mark the clip as pass/fail using the configured `threshold`.
 
 The implementation is split across:
 
@@ -33,7 +34,7 @@ The check requires a **paired set of videos**:
 * **Original video**: the baseline video used as the reference
 * **Augmented video**: the generated video being evaluated for motion hallucinations
 
-It is simplest to use remote URIs such as `s3://...` for video inputs when testing locally.
+It is simplest to use remote URIs such as `s3://...` for video inputs when testing locally. Supported remote schemes are `s3://`, `gs://`, `azure://`, `msc://`, and `https://`; unencrypted `http://` inputs are rejected.
 
 
 ## Configuration
@@ -84,10 +85,11 @@ The checker produces:
 
 * A **score** in the range `[0, 1]`.
 * A **pass/fail** result computed as `passed = (score >= threshold)`.
+* A **duration** in seconds covering input download, decoding, and processing.
 * A console summary with the score, threshold, pass/fail result, frame count, and pixel totals.
 * A JSON results file named `{clip_id}.hallucination.results.json` under `--output-dir` with the above information.
 
-The JSON results will look like this (score calculated as `total_hallucinated/total_augmented`):
+The JSON results will look like this (score calculated as `1 - total_hallucinated / total_augmented`):
 
 ```json
 {
@@ -97,11 +99,12 @@ The JSON results will look like this (score calculated as `total_hallucinated/to
   "score": 0.8255804747848313,
   "total_frames": 31,
   "total_hallucinated_dynamic_pixels": 15422,
-  "total_augmented_dynamic_pixels": 88419
+  "total_augmented_dynamic_pixels": 88419,
+  "duration_seconds": 2.418
 }
 ```
 
-Higher scores indicate better agreement between the original and augmented motion patterns. Lower scores indicate more dynamic disagreement, such as newly introduced motion or removed motion.
+Higher scores indicate better agreement between the original and augmented motion patterns. Lower scores indicate more augmented motion away from the original video's dynamic regions. When video lengths differ, `total_frames` is the number of aligned frames scored; unmatched tail frames are reported in a warning and ignored.
 
 ## Building and Running the Service Container
 

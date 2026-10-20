@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//database:version.bzl", "VERSION")
@@ -24,7 +23,7 @@ oci_load(
     name = "test_image_load",
     testonly = True,
     image = "//database:image_base",
-    repo_tags = ["database:" + VERSION],
+    repo_tags = ["database-postgres:" + VERSION],
     tags = ["manual"],
 )
 
@@ -33,7 +32,8 @@ py_test(
     srcs = ["api_client_test.py"],
     deps = [
         "//database:api_client",
-        requirement("httpx"),
+        "//database:api_models",
+        "@pypi//httpx",
     ],
 )
 
@@ -45,9 +45,9 @@ py_test(
 
 py_test(
     name = "image_test",
-    # Generic boot test (no dump restore) finishes in well under a minute; "long" (900s) leaves ample headroom
-    # for a cold image load + in-container apt install while still bounding the run.
-    timeout = "long",
+    # Each new container downloads PostgreSQL at boot, so the duration follows the network rather than the host. The
+    # per-boot waits in image_test.py bound a genuine hang, and together they exceed the "long" limit.
+    timeout = "eternal",
     srcs = ["image_test.py"],
     data = [":test_image_load"],
     tags = [
@@ -55,7 +55,8 @@ py_test(
         "no-coverage",
     ],
     deps = [
-        "//utils:bazel",
-        requirement("testcontainers"),
+        "//utils:container_images",
+        "@pypi//asyncpg",
+        "@pypi//testcontainers",
     ],
 )

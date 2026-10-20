@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//services:local_ports.bzl", "LOCAL_PORTS")
@@ -37,11 +36,11 @@ py_test(
     env = {"UVICORN_PORT": str(LOCAL_PORTS["hallucination"])},
     tags = [
         "exclusive",  # Run in isolation to avoid resource contention
-        "no-coverage",  # No meaningful Python coverage is collected so exclude from coverage CI job to improve runtime
+        "no-coverage",  # No meaningful Python coverage is collected so exclude it from coverage runs to improve runtime
     ],
     deps = [
-        "//utils:bazel",
-        requirement("testcontainers"),
+        "//utils:container_images",
+        "@pypi//testcontainers",
     ],
 )
 
@@ -49,6 +48,7 @@ py_test(
     name = "hallucination_service_test",
     srcs = ["hallucination_service_test.py"],
     deps = [
+        "//checks/hallucination:processor",
         "//services/hallucination:hallucination_service",
     ],
 )
@@ -57,11 +57,13 @@ py_test(
     name = "rest_api_test",
     srcs = ["rest_api_test.py"],
     deps = [
+        "//checks/hallucination:processor",
         "//services:utils",
-        "//services/framework:concurrency",
+        "//services/hallucination:models",
         "//services/hallucination:rest_api",
-        requirement("fastapi"),
-        requirement("httpx"),
+        "//services/hallucination:rest_api_common",
+        "@pypi//fastapi",
+        "@pypi//httpx",  # keep: runtime backend for starlette/fastapi TestClient, not a static import
     ],
 )
 
@@ -72,6 +74,6 @@ py_test(
         "//services:settings_base",
         "//services/hallucination:settings",
         "//utils:environment",
-        requirement("pydantic"),
+        "@pypi//pydantic",
     ],
 )

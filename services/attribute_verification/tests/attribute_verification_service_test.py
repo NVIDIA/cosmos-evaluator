@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 import unittest
 from unittest import mock
 
@@ -85,7 +86,7 @@ class TestAttributeVerificationService(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(result, expected_result)
         processor_cls.assert_called_once_with(params=default_config, config_dir=None, verbose="INFO")
-        processor_cls.return_value.process.assert_called_once_with("clip-1", "s3://bucket/augmented_video.mp4")
+        processor_cls.return_value.process.assert_called_once_with("clip-1", "s3://bucket/augmented_video.mp4", None)
 
     async def test_process_merges_request_config_over_default(self) -> None:
         """Request config should override/extend default config before processing."""
@@ -120,7 +121,21 @@ class TestAttributeVerificationService(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(result, expected_result)
         processor_cls.assert_called_once_with(params=merged_config, config_dir=None, verbose="INFO")
-        processor_cls.return_value.process.assert_called_once_with("clip-2", "s3://bucket/augmented_video.mp4")
+        processor_cls.return_value.process.assert_called_once_with("clip-2", "s3://bucket/augmented_video.mp4", None)
+
+    async def test_process_hands_the_cancel_event_to_the_processor(self) -> None:
+        """The processor watches this event during its VLM fan-out, so an abandoned job stops paying for calls."""
+        request = AttributeVerificationRequest(clip_id="clip-3", augmented_video_path="s3://bucket/aug.mp4")
+        cancel_event = threading.Event()
+
+        with (
+            mock.patch.object(AttributeVerificationService, "get_default_config", new=mock.AsyncMock(return_value={})),
+            mock.patch("services.attribute_verification.service.AttributeVerificationProcessor") as processor_cls,
+        ):
+            processor_cls.return_value.process = mock.AsyncMock()
+            await self.service.process(request, cancel_event)
+
+        processor_cls.return_value.process.assert_called_once_with("clip-3", "s3://bucket/aug.mp4", cancel_event)
 
 
 if __name__ == "__main__":

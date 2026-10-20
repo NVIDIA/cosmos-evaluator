@@ -47,6 +47,11 @@ logger = logging.getLogger(__name__)
 # Megatron (optional): TP linear layers
 # =============================================================================
 
+# megatron is an optional dependency used for multi-GPU tensor/context/frame parallelism (both training and the
+# multi-GPU inference paths in tools/inference.py); it is guarded by try/except (see HAS_MEGATRON below) and is not
+# pinned in requirements.in, so tell Gazelle not to resolve these imports to a build dependency.
+# gazelle:ignore megatron,megatron.core,megatron.core.model_parallel_config,megatron.core.tensor_parallel
+# gazelle:ignore megatron.core.tensor_parallel.random
 try:
     from megatron.core import parallel_state
     from megatron.core.model_parallel_config import ModelParallelConfig

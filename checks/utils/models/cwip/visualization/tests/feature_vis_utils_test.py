@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import tempfile
+import tracemalloc
 from typing import Any
 import unittest
 from unittest.mock import MagicMock, patch
@@ -24,8 +26,10 @@ import torch
 from checks.utils.models.cwip.visualization.basic_vis_utils import TilingOutputMode
 from checks.utils.models.cwip.visualization.feature_vis_utils import (
     _get_robust_pca_with_timing,
+    _label_frames,
     add_text_overlays,
     compute_spatial_cosine_similarity_heatmaps,
+    create_camera_only_tiled_video,
     create_tiled_video,
 )
 
@@ -305,7 +309,7 @@ class TestCreateTiledVideo(unittest.TestCase):
         )
         mock_tile.return_value = np.random.rand(H, W * 2, 3).astype(np.float32)
 
-        # Single tensor referenced twice mirrors the encoder's behaviour for ``layer_idx=[-1, -1]``: the same Python
+        # Single tensor referenced twice mirrors the encoder's behavior for ``layer_idx=[-1, -1]``: the same Python
         # object appended twice.
         same_tensor = torch.randn(num_frames, feat_dim, feat_h, feat_w)
         output_batch: dict[str, Any] = {
@@ -892,6 +896,79 @@ class TestAddTextOverlaysEdgeCases(unittest.TestCase):
         self.assertEqual(result.shape, frames.shape)
 
 
+def _overlay_frames(count: int = 6, height: int = 48, width: int = 64) -> np.ndarray:
+    return np.random.default_rng(0).random((count, height, width, 3)).astype(np.float32)
+
+
+class TestAddTextOverlaysChunked(unittest.TestCase):
+    """The chunked uint8 round trip keeps the output contract and a bounded peak allocation."""
+
+    def test_shape_and_dtype_are_preserved(self) -> None:
+        images = _overlay_frames()
+
+        out = add_text_overlays(images, {}, frame_offset=0, view_type="camera")
+
+        self.assertEqual(out.shape, images.shape)
+        self.assertEqual(out.dtype, np.float32)
+
+    def test_result_stays_in_unit_range(self) -> None:
+        out = add_text_overlays(_overlay_frames(), {"similarity_matrix": torch.eye(6)}, 0, "camera")
+
+        self.assertGreaterEqual(float(out.min()), 0.0)
+        self.assertLessEqual(float(out.max()), 1.0)
+
+    def test_every_frame_is_drawn_on(self) -> None:
+        """Frames reach OpenCV through a chunk-spanning index, so an off-by-one would leave a chunk unlabeled."""
+        images = _overlay_frames(count=9)
+
+        out = add_text_overlays(images, {}, frame_offset=0, view_type="camera")
+
+        for frame in range(images.shape[0]):
+            with self.subTest(frame=frame):
+                self.assertFalse(np.allclose(out[frame], images[frame]))
+
+    def test_input_is_not_mutated(self) -> None:
+        images = _overlay_frames()
+        before = images.copy()
+
+        add_text_overlays(images, {}, frame_offset=0, view_type="camera")
+
+        np.testing.assert_array_equal(images, before)
+
+    def test_single_frame(self) -> None:
+        out = add_text_overlays(_overlay_frames(count=1), {}, frame_offset=0, view_type="world")
+
+        self.assertEqual(out.shape[0], 1)
+
+    def test_zero_to_255_input_is_rescaled(self) -> None:
+        out = add_text_overlays(_overlay_frames() * 255.0, {}, frame_offset=0, view_type="camera")
+
+        self.assertLessEqual(float(out.max()), 1.0)
+
+    def test_frames_spanning_several_chunks_are_all_drawn_on(self) -> None:
+        """At 256x256x3 a chunk holds 42 frames, so 100 frames cover three chunks including a partial one."""
+        images = _overlay_frames(count=100, height=256, width=256)
+
+        out = add_text_overlays(images, {}, frame_offset=0, view_type="camera")
+
+        for frame in (0, 41, 42, 83, 84, 99):
+            with self.subTest(frame=frame):
+                self.assertFalse(np.allclose(out[frame], images[frame]))
+
+    def test_peak_allocation_stays_near_one_buffer(self) -> None:
+        """One float32 result plus uint8 chunks measures about 1.25x the input; a full-size temporary exceeds 2x."""
+        images = _overlay_frames(count=16, height=256, width=256)
+
+        tracemalloc.start()
+        try:
+            add_text_overlays(images, {}, frame_offset=0, view_type="camera")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        self.assertLess(peak, 1.6 * images.nbytes)
+
+
 class TestCreateTiledVideoEmptyFeatures(unittest.TestCase):
     """Test create_tiled_video with empty spatial features (covers L503-505)."""
 
@@ -919,6 +996,134 @@ class TestCreateTiledVideoEmptyFeatures(unittest.TestCase):
                 output_mode=TilingOutputMode.IMAGE,
             )
             self.assertIsNone(result)
+
+
+class TestLabelFrames(unittest.TestCase):
+    """Tests for the _label_frames helper used by the camera-only tiled video."""
+
+    def test_preserves_shape_and_range(self) -> None:
+        frames = np.random.rand(3, 40, 90, 3).astype(np.float32)
+        out = _label_frames(frames, "Backbone Feature")
+        self.assertEqual(out.shape, frames.shape)
+        self.assertEqual(out.dtype, np.float32)
+        self.assertGreaterEqual(out.min(), 0.0)
+        self.assertLessEqual(out.max(), 1.0)
+
+    def test_does_not_mutate_input(self) -> None:
+        frames = np.random.rand(2, 32, 64, 3).astype(np.float32)
+        original = frames.copy()
+        _label_frames(frames, "After-Alignment Feature")
+        np.testing.assert_array_equal(frames, original)
+
+
+class TestCreateCameraOnlyTiledVideo(unittest.TestCase):
+    """Tests for create_camera_only_tiled_video (camera-only tiled video)."""
+
+    def test_missing_camera_image(self) -> None:
+        output_batch: dict[str, Any] = {"camera_spatial_features_list": [torch.randn(2, 16, 8, 8)]}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_camera_only_tiled_video(output_batch, {}, 0, tmpdir)
+            self.assertEqual(os.listdir(tmpdir), [])  # early exit — no file written
+
+    def test_missing_camera_features_list(self) -> None:
+        data_batch = {"camera_image": torch.randn(2, 3, 64, 64)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_camera_only_tiled_video({}, data_batch, 0, tmpdir)
+            self.assertEqual(os.listdir(tmpdir), [])
+
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.basic_vis_utils.extract_frames_from_data_batch")
+    def test_extract_frames_returns_none(self, mock_extract: MagicMock) -> None:
+        mock_extract.return_value = None
+        output_batch: dict[str, Any] = {"camera_spatial_features_list": [torch.randn(2, 16, 8, 8)]}
+        data_batch = {"camera_image": torch.randn(2, 3, 64, 64)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_camera_only_tiled_video(output_batch, data_batch, 0, tmpdir)
+            self.assertEqual(os.listdir(tmpdir), [])
+
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.image_video_utils.write_video_with_ffmpeg")
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.image_video_utils.tiled_frames_generator")
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.basic_vis_utils.extract_frames_from_data_batch")
+    def test_two_layers_produces_2x2_camera_paired(
+        self, mock_extract: MagicMock, mock_gen: MagicMock, mock_write: MagicMock
+    ) -> None:
+        """Two distinct encoder layers (backbone + after-alignment) -> 2x2 with the camera reused per row."""
+        num_frames, feat_dim, feat_h, feat_w = 3, 16, 8, 8
+        H, W = 72, 128
+        mock_extract.return_value = (np.random.rand(num_frames, H, W, 3).astype(np.float32), None, 30.0)
+        mock_gen.return_value = iter([])
+
+        backbone = torch.randn(num_frames, feat_dim, feat_h, feat_w)
+        aligned = torch.randn(num_frames, feat_dim, feat_h, feat_w)
+        output_batch: dict[str, Any] = {"camera_spatial_features_list": [backbone, aligned]}
+        data_batch = {"camera_image": torch.randn(num_frames, 3, H, W)}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_camera_only_tiled_video(output_batch, data_batch, 0, tmpdir)
+
+        mock_gen.assert_called_once()
+        tiles, rows, cols = mock_gen.call_args.args[0], mock_gen.call_args.args[1], mock_gen.call_args.args[2]
+        self.assertEqual((rows, cols), (2, 2))
+        self.assertEqual(len(tiles), 4)
+        # Every panel is upscaled to the camera resolution *before* labeling (the "eature" clip fix).
+        for tile in tiles:
+            self.assertEqual(tile.shape[1:3], (H, W))
+        # Camera is the per-row reference: row-0 col-0 and row-1 col-0 are the same panel.
+        np.testing.assert_array_equal(tiles[0], tiles[2])
+        mock_write.assert_called_once()
+        _gen, _path, out_w, out_h, _fps = mock_write.call_args.args
+        self.assertEqual((out_w, out_h), (W * 2, H * 2))
+
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.image_video_utils.write_video_with_ffmpeg")
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.image_video_utils.tiled_frames_generator")
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.basic_vis_utils.extract_frames_from_data_batch")
+    def test_single_layer_falls_back_to_1x2(
+        self, mock_extract: MagicMock, mock_gen: MagicMock, mock_write: MagicMock
+    ) -> None:
+        """A single encoder layer (no distinct backbone) -> 1x2 [camera | after-alignment]."""
+        num_frames, feat_dim, feat_h, feat_w = 2, 16, 8, 8
+        H, W = 64, 96
+        mock_extract.return_value = (np.random.rand(num_frames, H, W, 3).astype(np.float32), None, 30.0)
+        mock_gen.return_value = iter([])
+
+        output_batch: dict[str, Any] = {
+            "camera_spatial_features_list": [torch.randn(num_frames, feat_dim, feat_h, feat_w)]
+        }
+        data_batch = {"camera_image": torch.randn(num_frames, 3, H, W)}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_camera_only_tiled_video(output_batch, data_batch, 0, tmpdir)
+
+        mock_gen.assert_called_once()
+        tiles, rows, cols = mock_gen.call_args.args[0], mock_gen.call_args.args[1], mock_gen.call_args.args[2]
+        self.assertEqual((rows, cols), (1, 2))
+        self.assertEqual(len(tiles), 2)
+        for tile in tiles:
+            self.assertEqual(tile.shape[1:3], (H, W))
+        mock_write.assert_called_once()
+        _gen, _path, out_w, out_h, _fps = mock_write.call_args.args
+        self.assertEqual((out_w, out_h), (W * 2, H))
+
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.image_video_utils.write_video_with_ffmpeg")
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.image_video_utils.tiled_frames_generator")
+    @patch("checks.utils.models.cwip.visualization.feature_vis_utils.basic_vis_utils.extract_frames_from_data_batch")
+    def test_same_object_twice_is_not_a_backbone(
+        self, mock_extract: MagicMock, mock_gen: MagicMock, mock_write: MagicMock
+    ) -> None:
+        """``layer_idx=[-1]`` returns the same tensor object twice; the ``is`` check must treat that as no backbone."""
+        num_frames, feat_dim, feat_h, feat_w = 2, 16, 8, 8
+        H, W = 64, 64
+        mock_extract.return_value = (np.random.rand(num_frames, H, W, 3).astype(np.float32), None, 30.0)
+        mock_gen.return_value = iter([])
+
+        same = torch.randn(num_frames, feat_dim, feat_h, feat_w)
+        output_batch: dict[str, Any] = {"camera_spatial_features_list": [same, same]}
+        data_batch = {"camera_image": torch.randn(num_frames, 3, H, W)}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_camera_only_tiled_video(output_batch, data_batch, 0, tmpdir)
+
+        rows, cols = mock_gen.call_args.args[1], mock_gen.call_args.args[2]
+        self.assertEqual((rows, cols), (1, 2))
 
 
 if __name__ == "__main__":

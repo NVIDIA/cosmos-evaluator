@@ -256,5 +256,152 @@ class TestSegHelper(unittest.TestCase):
             mock_setup.assert_called_once_with(model_device="cuda", verbose=False)
 
 
+class TestSegHelperWithSuppliedSession(unittest.TestCase):
+    """Reusing one ONNX session across jobs, which is how a replica avoids re-initializing CUDA per request.
+
+    Building a session initializes the CUDA execution provider, allocating a cuBLAS handle and a device arena. Doing
+    that once per job meant a pod claiming a batch ran several of them at once, which is how a healthy replica came
+    to fail ``cublasCreate``. These tests pin the two halves of the arrangement that make sharing correct.
+    """
+
+    @staticmethod
+    def _session() -> MagicMock:
+        session = MagicMock()
+        session.get_inputs.return_value = [MagicMock(name="input")]
+        session.get_outputs.return_value = [MagicMock(name="output")]
+        # A fresh binding per call, as onnxruntime does, so the test can tell sharing from copying.
+        session.io_binding.side_effect = lambda: MagicMock()
+        return session
+
+    def test_a_supplied_session_is_used_instead_of_building_one(self) -> None:
+        """No session built means no CUDA context established, which is the entire point of passing one in."""
+        session = self._session()
+
+        with (
+            patch("checks.objects.single_view.seg_helper.setup_model") as mock_setup,
+            patch("checks.objects.single_view.seg_helper.create_cityscapes_label_colormap", return_value=({}, {})),
+        ):
+            helper = SegHelper("cuda", session=session)
+
+        mock_setup.assert_not_called()
+        self.assertIs(helper.ort_session, session)
+
+    def test_each_helper_gets_its_own_binding(self) -> None:
+        """The session is shareable and the binding is not, and this is the line between them.
+
+        ``process_frame`` binds its inputs and then reads the outputs off the binding. Two jobs sharing one would
+        overwrite each other's inputs between the bind and the read, and the failure mode is not a crash -- it is
+        each job silently returning masks computed from the other's frame.
+        """
+        session = self._session()
+
+        with (
+            patch("checks.objects.single_view.seg_helper.setup_model"),
+            patch("checks.objects.single_view.seg_helper.create_cityscapes_label_colormap", return_value=({}, {})),
+        ):
+            first = SegHelper("cuda", session=session)
+            second = SegHelper("cuda", session=session)
+
+        self.assertIs(first.ort_session, second.ort_session)
+        self.assertIsNot(first.io_binding, second.io_binding)
+
+    def test_no_session_supplied_still_builds_one(self) -> None:
+        """The CLI path, which owns its session outright because it runs one clip in a process that then exits."""
+        with (
+            patch("checks.objects.single_view.seg_helper.setup_model") as mock_setup,
+            patch("checks.objects.single_view.seg_helper.create_cityscapes_label_colormap", return_value=({}, {})),
+        ):
+            mock_setup.return_value = (self._session(), MagicMock())
+            SegHelper("cuda")
+
+        mock_setup.assert_called_once_with(model_device="cuda", verbose=False)
+
+
+class TestSegHelperReleaseArenaMemory(unittest.TestCase):
+    """Returning the shared session's unused CUDA arena regions to the driver once a job has finished with them."""
+
+    def setUp(self) -> None:
+        self.session = MagicMock()
+        model_input = MagicMock()
+        model_input.name = "input"
+        model_output = MagicMock()
+        model_output.name = "output"
+        self.session.get_inputs.return_value = [model_input]
+        self.session.get_outputs.return_value = [model_output]
+        self.session.get_provider_options.return_value = {
+            "CUDAExecutionProvider": {"device_id": "1"},
+            "CPUExecutionProvider": {},
+        }
+        self.session.io_binding.side_effect = lambda: MagicMock()
+
+        with patch("checks.objects.single_view.seg_helper.create_cityscapes_label_colormap", return_value=({}, {})):
+            self.helper = SegHelper("cuda", session=self.session)
+
+    def _run_one_frame(self) -> None:
+        self.helper.io_binding.copy_outputs_to_cpu.return_value = [np.zeros((1, 4, 6))]
+        with patch("checks.objects.single_view.seg_helper.get_masks"):
+            self.helper.process_frame(torch.zeros(3, 4, 6))
+
+    def test_release_runs_one_shrinking_inference_on_the_sessions_cuda_device(self) -> None:
+        """The arena shrinks only at the end of a run that asks for it, on the device the CUDA provider is bound to."""
+        self._run_one_frame()
+
+        self.helper.release_arena_memory()
+
+        self.session.run.assert_called_once()
+        output_names, feed, run_options = self.session.run.call_args.args
+        self.assertEqual(output_names, ["output"])
+        self.assertEqual(list(feed), ["input"])
+        np.testing.assert_array_equal(feed["input"], np.zeros((3, 4, 6), dtype=np.float32))
+        self.assertEqual(feed["input"].dtype, np.float32)
+        self.assertEqual(run_options.get_run_config_entry("memory.enable_memory_arena_shrinkage"), "gpu:1")
+
+    def test_release_clears_this_helpers_bindings(self) -> None:
+        """The last frame's output stays bound on the device until cleared, which would keep its region reserved."""
+        self._run_one_frame()
+        binding = self.helper.io_binding
+        binding.clear_binding_outputs.reset_mock()
+        binding.clear_binding_inputs.reset_mock()
+
+        self.helper.release_arena_memory()
+
+        binding.clear_binding_outputs.assert_called_once_with()
+        binding.clear_binding_inputs.assert_called_once_with()
+
+    def test_release_without_an_inference_runs_nothing(self) -> None:
+        """A job whose masks all came from the cache allocated nothing in the arena, so there is nothing to release."""
+        self.helper.release_arena_memory()
+
+        self.session.run.assert_not_called()
+
+    def test_second_release_runs_nothing(self) -> None:
+        """The release inference frees its own working memory, so a repeat call without new frames has nothing to do."""
+        self._run_one_frame()
+
+        self.helper.release_arena_memory()
+        self.helper.release_arena_memory()
+
+        self.session.run.assert_called_once()
+
+    def test_release_on_a_session_without_the_cuda_provider_runs_nothing(self) -> None:
+        """A CPU session has no CUDA arena, and naming a GPU arena that does not exist would fail the run."""
+        self.session.get_provider_options.return_value = {"CPUExecutionProvider": {}}
+        self._run_one_frame()
+
+        self.helper.release_arena_memory()
+
+        self.session.run.assert_not_called()
+
+    def test_failed_release_is_logged_and_not_raised(self) -> None:
+        """The release runs on the job's error path too, where raising would replace the job's own exception."""
+        self.session.run.side_effect = RuntimeError("CUDA failure 2: out of memory")
+        self._run_one_frame()
+
+        with self.assertLogs("checks.objects.single_view.seg_helper", level="WARNING") as logs:
+            self.helper.release_arena_memory()
+
+        self.assertIn("Failed to release unused SegFormer arena memory", logs.output[0])
+
+
 if __name__ == "__main__":
     unittest.main()

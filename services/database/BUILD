@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_multirun//:defs.bzl", "command")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
@@ -32,8 +31,8 @@ py_library(
     deps = [
         "//services:settings_base",
         "//utils:environment",
-        requirement("pydantic"),
-        requirement("pydantic-settings"),
+        "@pypi//pydantic",
+        "@pypi//pydantic_settings",
     ],
 )
 
@@ -43,7 +42,7 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         ":settings",
-        requirement("fastapi"),
+        "@pypi//fastapi",
     ],
 )
 
@@ -53,26 +52,26 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         ":settings",
-        requirement("asyncpg"),
+        "//services/database/queries:orchestration",
+        "@pypi//asyncpg",
     ],
 )
 
 py_library(
     name = "app",
-    srcs = [
-        "app.py",
-        "routers/arbitrator.py",
-    ],
+    srcs = ["app.py"],
     visibility = ["//visibility:public"],
     deps = [
         ":auth",
         ":service",
         ":settings",
         "//services:utils",
+        "//services/database/routers:arbitrator",
+        "//services/database/routers:checker_work",
         "//services/framework/response_formatters:json_response_formatter",
         "//utils:environment",
-        requirement("fastapi"),
-        requirement("pydantic"),
+        "@pypi//fastapi",
+        "@pypi//pydantic",
     ],
 )
 
@@ -84,14 +83,12 @@ genrule(
     visibility = ["//visibility:public"],
 )
 
-py_binary(
-    name = "rest_api",
-    srcs = ["rest_api.py"],
-    data = [
-        ":generate_version_txt",
-        "//utils:git_sha",
-    ],
-    main = "rest_api.py",
+# FastAPI app + uvicorn entry point (main). git_sha-free library shared by both binaries below so the deployment
+# binary can reach main() without dragging //utils:git_sha into its runfiles.
+py_library(
+    name = "rest_api_common",
+    srcs = ["rest_api_common.py"],
+    data = [":generate_version_txt"],
     visibility = ["//services/database/tests:__pkg__"],
     deps = [
         ":app",
@@ -100,8 +97,16 @@ py_binary(
         "//services:settings_base",
         "//services:utils",
         "//utils:environment",
-        requirement("uvicorn"),
+        "@pypi//uvicorn",
     ],
+)
+
+py_binary(
+    name = "rest_api",
+    srcs = ["rest_api.py"],
+    data = ["//utils:git_sha"],
+    visibility = ["//services/database/tests:__pkg__"],
+    deps = [":rest_api_common"],
 )
 
 # Run the Rest API command with the local port environment variable set.
@@ -117,19 +122,10 @@ command(
 # //services:git_sha_layer.
 py_binary(
     name = "rest_api_deployment",
-    srcs = ["rest_api.py"],
-    data = [":generate_version_txt"],
-    main = "rest_api.py",
+    srcs = ["rest_api_deployment.py"],
     tags = ["manual"],
-    deps = [
-        ":app",
-        ":settings",
-        "//database:db_config",
-        "//services:settings_base",
-        "//services:utils",
-        "//utils:environment",
-        requirement("uvicorn"),
-    ],
+    visibility = ["//:__subpackages__"],
+    deps = [":rest_api_common"],
 )
 
 # ======================================

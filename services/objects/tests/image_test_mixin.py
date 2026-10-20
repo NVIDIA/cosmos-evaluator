@@ -24,8 +24,6 @@ and SERVICE_NAME.
 import json
 import logging
 import os
-import re
-import subprocess
 import time
 from typing import Any
 import urllib.error
@@ -35,59 +33,9 @@ from docker.types import DeviceRequest
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from utils.bazel import get_runfiles_path
+from utils.container_images import load_image
 
 logger = logging.getLogger(__name__)
-
-
-def load_image(loader_script_path: str) -> str:
-    """Load an OCI image into Docker using the given loader script.
-
-    The oci_load rule in rules_oci 2.x creates a shell script that pipes
-    a tar stream to docker load. The image tag is parsed directly from the
-    script's stdout ("Loaded image: <tag>") rather than reconstructing it
-    from version.txt, since version.txt is not available in the test's
-    runfiles (the oci_load/oci_image rules don't propagate Python runfiles).
-
-    Args:
-        loader_script_path: Runfiles-relative path to the oci_load shell script
-            (e.g. "services/objects/single_view/image_load.sh").
-
-    Returns:
-        The name/tag of the loaded image.
-
-    Raises:
-        FileNotFoundError: If the loader script cannot be found.
-        subprocess.CalledProcessError: If loading fails.
-        ValueError: If the image tag cannot be parsed from the script output.
-    """
-    loader_script = get_runfiles_path(loader_script_path)
-
-    if not loader_script or not os.path.isfile(loader_script):
-        raise FileNotFoundError(
-            f"Could not find {loader_script_path}. Make sure the test depends on the corresponding oci_load target."
-        )
-
-    logger.info("Loading image using script: %s", loader_script)
-
-    result = subprocess.run(
-        ["bash", loader_script],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-    logger.info("Image load output: %s", result.stdout)
-    if result.stderr:
-        logger.warning("Image load stderr: %s", result.stderr)
-
-    match = re.search(r"Loaded image:\s*(\S+)", result.stdout)
-    if not match:
-        raise ValueError(f"Could not parse image tag from output: {result.stdout}")
-
-    image_tag = match.group(1)
-    logger.info("Parsed image tag: %s", image_tag)
-    return image_tag
 
 
 def get_uvicorn_port() -> int:
@@ -164,7 +112,7 @@ class ImageTestMixin:
         """Stops the shared container.
 
         The loaded Docker image is intentionally kept to preserve layer cache for
-        subsequent runs. The CI after_script handles cleanup via docker image prune.
+        subsequent runs. Cleanup is left to the caller's `docker image prune`.
         """
         if hasattr(cls, "container") and cls.container:
             cls.container.stop()
@@ -233,17 +181,24 @@ class ImageTestMixin:
 
         self.fail("OpenAPI endpoint did not respond")  # type: ignore[attr-defined]
 
-    def test_third_party_notices_exists(self) -> None:
-        """Tests that THIRD-PARTY-NOTICES.txt is present in the container image."""
-        if not self.HAS_THIRD_PARTY_NOTICES:
-            self.skipTest("Image does not include THIRD-PARTY-NOTICES.txt")  # type: ignore[attr-defined]
+    def test_third_party_notices_matches_expectation(self) -> None:
+        """Tests THIRD-PARTY-NOTICES.txt presence matches the image's HAS_THIRD_PARTY_NOTICES flag.
 
+        Rather than skipping images that intentionally omit the notices, assert the file's presence
+        or absence so a drift in either direction (missing when expected, or newly bundled) fails.
+        """
         result = self.container.get_wrapped_container().exec_run("test -f /app/THIRD-PARTY-NOTICES.txt")
-        self.assertEqual(  # type: ignore[attr-defined]
-            result.exit_code,
-            0,
-            "THIRD-PARTY-NOTICES.txt not found at /app/THIRD-PARTY-NOTICES.txt in the container image",
-        )
+        present = result.exit_code == 0
+        if self.HAS_THIRD_PARTY_NOTICES:
+            self.assertTrue(  # type: ignore[attr-defined]
+                present,
+                "THIRD-PARTY-NOTICES.txt not found at /app/THIRD-PARTY-NOTICES.txt in the container image",
+            )
+        else:
+            self.assertFalse(  # type: ignore[attr-defined]
+                present,
+                "THIRD-PARTY-NOTICES.txt unexpectedly present; set HAS_THIRD_PARTY_NOTICES=True if it is now bundled",
+            )
 
     def test_container_stays_running(self) -> None:
         """Tests that the container stays running without crashing."""

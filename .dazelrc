@@ -64,10 +64,10 @@ PROJECT_DAZEL_CACHE_NAMESPACE = globals().get("PROJECT_DAZEL_CACHE_NAMESPACE", "
 _cosmos_eval_root = globals().get("PROJECT_COSMOS_EVAL_ROOT", _workspace_root)
 
 # Optional suffix appended to the dazel container name and the bazel user-output cache directory. Used to scope
-# concurrent CI jobs on the same host (each job gets its own container + bazel-output dir while sharing the disk-cache
-# and repository-cache). Defaults to empty (no suffix); consumers can either set it via globals() before exec'ing this
-# file, or by exporting the PROJECT_DAZEL_INSTANCE_SUFFIX env var. The env var name is intentionally generic so any CI
-# system can plug its own concurrent-job ID into it (e.g. GitLab's $CI_CONCURRENT_ID, GitHub Actions' $GITHUB_RUN_ID).
+# concurrent jobs on the same host (each job gets its own container + bazel-output dir while sharing the disk-cache and
+# repository-cache). Defaults to empty (no suffix); consumers can either set it via globals() before exec'ing this file,
+# or by exporting the PROJECT_DAZEL_INSTANCE_SUFFIX env var. The env var name is intentionally generic so any build
+# system can plug its own concurrent-job identifier into it.
 PROJECT_DAZEL_INSTANCE_SUFFIX = globals().get(
     "PROJECT_DAZEL_INSTANCE_SUFFIX",
     os.environ.get("PROJECT_DAZEL_INSTANCE_SUFFIX", ""),
@@ -235,6 +235,9 @@ for _key, _val in _cosmos_evaluator_env.items():
 # Forward host env vars matching known prefixes into the container
 _FORWARD_PREFIXES = (
     "COSMOS_EVALUATOR_",
+    # The physical plausibility checker resolves its attention bundle from a gated Hugging Face repository during
+    # startup, so HF_TOKEN has to reach the container for its image test (and any local CLI run) to get past auth.
+    "HF_",
 )
 for _key, _val in os.environ.items():
     if not _key.startswith(_FORWARD_PREFIXES):
@@ -250,12 +253,12 @@ DAZEL_NETWORK = "host"
 # ----------------------------------------------------------------------------------------------------------------------
 # Run dependencies: generic local Postgres sidecar (empty DB, no bundled dump).
 #
-# Auto-launched only when cosmos_eval is the *active* workspace - i.e. dazel is invoked from cosmos_eval/, so
-# `_workspace_root == _cosmos_eval_root`. When this file is exec'd as a baseline from a different workspace root the
-# two paths differ, so cosmos-eval-local-db is not added to that workspace's run-deps. Additionally gated on
-# credentials being present in the host env or ~/.cosmos_evaluator/.env and on the database-postgres:<VERSION> image
-# already being loaded (bootstrapped by tools/env_setup.sh). The generic image entrypoint (startup.sh) takes POSTGRES_*
-# contract directly; with no BACKUP_FILE it comes up as an empty DB carrying only the base orchestration schema.
+# Auto-launched only when cosmos_eval is the *active* workspace. When this file is exec'd as a baseline from a different
+# workspace root the two paths differ, so cosmos-eval-local-db is not added to that workspace's run-deps. Additionally,
+# gated on credentials being present in the host env or ~/.cosmos_evaluator/.env and on the database-postgres:<VERSION>
+# image already being loaded (bootstrapped by tools/env_setup.sh). The generic image entrypoint (startup.sh) takes
+# POSTGRES_* contract directly; with no BACKUP_FILE it comes up as an empty DB carrying only the base orchestration
+# schema.
 #
 #   To temporarily disable the dep without unsetting credentials:
 #     docker stop cosmos-eval-local-db
@@ -355,12 +358,12 @@ groups = [":".join([g[0], g[2]]) for g in groups if " " not in g[0]]
 groups = " ".join(groups)
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Custom FFmpeg 8.1.2 LGPL build (NVENC/CUVID + OpenH264). The tarball is consumed by the baseline Dockerfile via
+# Custom FFmpeg 9.0.1 LGPL build (NVENC/CUVID + SVT-AV1). The tarball is consumed by the baseline Dockerfile via
 # `COPY --from=ffmpeg ...`, which requires Docker's `--build-context` flag to point at the directory holding the
-# tarball. See cosmos_eval/third_party/ffmpeg/tar.sh to rebuild.
+# tarball. See third_party/ffmpeg/tar.sh to rebuild.
 # ----------------------------------------------------------------------------------------------------------------------
 _ffmpeg_dir = os.path.join(_cosmos_eval_root, "third_party/ffmpeg")
-_ffmpeg_tarball = os.path.join(_ffmpeg_dir, "ffmpeg-8.1.2-lgpl-nvenc-openh264-linux-amd64.tar.gz")
+_ffmpeg_tarball = os.path.join(_ffmpeg_dir, "ffmpeg-9.0.1-lgpl-nvenc-svtav1-linux-amd64.tar.gz")
 
 # ----------------------------------------------------------------------------------------------------------------------
 # Image build args.

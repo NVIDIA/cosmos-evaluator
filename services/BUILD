@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_multirun//:defs.bzl", "multirun")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:py_binary.bzl", "py_binary")
@@ -21,11 +20,14 @@ load("@rules_python//python:py_library.bzl", "py_library")
 load(":image_layers.bzl", "gpu_core_layer")
 
 exports_files(
-    ["image_layers.bzl"],
+    [
+        "dpkg_status.bzl",
+        "image_layers.bzl",
+    ],
     visibility = ["//visibility:public"],
 )
 
-# Runs all cosmos_eval checker REST API services concurrently on the local machine
+# Runs all checker REST API services concurrently on the local machine
 multirun(
     name = "rest_apis",
     commands = [
@@ -34,6 +36,7 @@ multirun(
         "//services/database:rest_api_command",
         "//services/hallucination:rest_api_command",
         "//services/objects/single_view:rest_api_command",
+        "//services/physical_plausibility:rest_api_command",
     ],
     jobs = 0,  # 0 means run all targets concurrently
 )
@@ -80,8 +83,8 @@ pkg_tar(
     visibility = ["//visibility:public"],
 )
 
-# Pre-built LGPL FFmpeg 8.1.2 with NVENC/CUVID hardware acceleration and OpenH264. Provides both CLI tools
-# (ffmpeg, ffprobe) and shared libraries (libavutil, libavcodec, libopenh264, etc.) as an OCI image layer tar.
+# Pre-built LGPL FFmpeg 9.0.1 with NVENC/CUVID hardware acceleration and SVT-AV1. Provides both CLI tools
+# (ffmpeg, ffprobe) and shared libraries (libavutil, libavcodec, libSvtAv1Enc, etc.) as an OCI image layer tar.
 # See //third_party/ffmpeg/tar.sh to rebuild.
 alias(
     name = "ffmpeg_layer",
@@ -95,8 +98,11 @@ py_library(
     srcs = ["settings_base.py"],
     visibility = ["//visibility:public"],
     deps = [
+        "//checks/utils:video_codec",
         "//utils:environment",
-        requirement("pydantic-settings"),
+        "//utils:storage_url",
+        "@pypi//pydantic",
+        "@pypi//pydantic_settings",
     ],
 )
 
@@ -104,7 +110,7 @@ py_library(
     name = "utils",
     srcs = ["utils.py"],
     visibility = ["//visibility:public"],
-    deps = ["@cosmos_eval//utils:bazel"],
+    deps = ["//utils:bazel"],
 )
 
 py_binary(
@@ -114,13 +120,21 @@ py_binary(
     visibility = ["//visibility:public"],
 )
 
+py_library(
+    name = "apt_pins",
+    srcs = ["apt_pins.py"],
+    visibility = ["//visibility:public"],
+)
+
 # Anchor binary whose only purpose is to pull in torch's transitive closure (torch + triton + nvidia_*_cu12), the exact
-# byte-identical GPU core shared by every GPU image. Never executed; see gpu_core_deps.py.
+# byte-identical GPU core shared by every GPU image. Not run in production; gpu_core_deps.py statically imports torch so
+# this closure lands in runfiles for gpu_core_layer to package (and so Gazelle keeps @pypi//torch here automatically).
 py_binary(
     name = "gpu_core_deps",
     srcs = ["gpu_core_deps.py"],
     tags = ["manual"],
-    deps = [requirement("torch")],
+    visibility = ["//:__subpackages__"],
+    deps = ["@pypi//torch"],
 )
 
 # Shared GPU core OCI layer (~6.4 GiB torch/triton/CUDA closure), built once here and reused across every GPU image

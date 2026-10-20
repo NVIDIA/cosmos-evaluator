@@ -94,6 +94,9 @@ class SceneRasterizer:
         self._depth_tolerance = depth_tolerance
         self._image_width = image_width
         self._image_height = image_height
+        # Retained so in_frame_fraction() can re-project lazily (see that method).
+        self._camera_to_world_pose = camera_to_world_pose
+        self._camera_model = camera_model
 
         # Cached projection results (populated by _project())
         self._visibility_masks: dict[str, np.ndarray] = {}
@@ -102,6 +105,11 @@ class SceneRasterizer:
         self._bboxes: dict[str, tuple[int, int, int, int] | None] = {}
         self._projection_metadata: dict[str, dict[str, int]] = {}
         self._scene_depth_buffer: np.ndarray = np.array([])
+        # Memoized in_frame_fraction() results — computed on demand, not by _project().
+        self._in_frame_fractions: dict[str, float] = {}
+        # Memoized get_visible_spine_mask() results — also on demand. ``None`` records "this geometry has no
+        # centerline", which is the common case, so the miss is cached as cheaply as the hit.
+        self._visible_spine_masks: dict[tuple[str, float], np.ndarray | None] = {}
 
         # Compute visibility masks immediately
         self._project(camera_to_world_pose, camera_model, image_width, image_height)
@@ -360,6 +368,36 @@ class SceneRasterizer:
         visible_pixels = np.sum(vis_mask)
         return float(visible_pixels) / float(total_pixels)
 
+    def bottom_occluded_frac(self, object_id: str) -> float:
+        """Fraction of the object's projected height, measured up from its ground-contact bottom, with no
+        visible pixels — i.e. how far up the cuboid is occluded by nearer objects.
+
+        High values mean only the TOP of the cuboid pokes out (a nearer object occludes its base), so the
+        object is "top-only" visible. This differs from ``get_visibility_ratio`` (a pure area fraction):
+        side or scattered occlusion can lower the visibility ratio without lifting the visible bottom,
+        whereas this metric isolates bottom-up occlusion specifically.
+
+        Args:
+            object_id: The ID of the object.
+
+        Returns:
+            Float in range [0.0, 1.0]. Returns 0.0 if the object has no projected pixels and 1.0 if it is
+            fully occluded (no visible pixels).
+
+        Raises:
+            KeyError: If object_id is not in the collection.
+        """
+        proj_rows = np.where(self.get_projected_mask(object_id).any(axis=1))[0]
+        if proj_rows.size == 0:
+            return 0.0
+        proj_top, proj_bottom = int(proj_rows.min()), int(proj_rows.max())
+        height = proj_bottom - proj_top + 1
+        vis_rows = np.where(self.get_visibility_mask(object_id).any(axis=1))[0]
+        if vis_rows.size == 0:
+            return 1.0
+        visible_bottom = int(vis_rows.max())
+        return max(0.0, min(1.0, (proj_bottom - visible_bottom) / height))
+
     def get_projection_metadata(self, object_id: str) -> dict[str, int]:
         """
         Get projection metadata for a specific object.
@@ -382,6 +420,154 @@ class SceneRasterizer:
         if object_id not in self._projection_metadata:
             raise KeyError(f"Object ID '{object_id}' not found in the collection.")
         return self._projection_metadata[object_id]
+
+    def in_frame_fraction(self, object_id: str) -> float:
+        """
+        Fraction of the object's projected bounding box that lies inside the image.
+
+        Unlike every other accessor on this class, this value is **occlusion-free**. It is computed from the
+        object's own projected geometry (see :meth:`checks.utils.cuboid.Cuboid.compute_in_frame_fraction`) and
+        ignores the scene depth buffer entirely: it answers "is this cuboid truncated by the image edge?", not
+        "how much of it can be seen?". A cuboid completely hidden behind a nearer object still reports ``1.0``
+        so long as its projection falls inside the frame. For occlusion-aware measures use
+        :meth:`get_visibility_ratio`, :meth:`bottom_occluded_frac`, or :meth:`get_projection_metadata`.
+
+        Computed on first request and memoized, so callers that never gate on frame truncation pay nothing and
+        the consumers that do (correspondence scoring and the traffic-light state check) share one projection.
+
+        Args:
+            object_id: The ID of the object.
+
+        Returns:
+            ``1.0`` when the projection lies fully inside the frame, a smaller value when the frame edge
+            truncates it, and ``0.0`` when it does not project at all. Geometries with no meaningful
+            frame-edge concept (e.g. polylines and surfaces, which inherit the ``RDSGeometry`` default) and
+            objects carrying no geometry both report ``1.0``, so they are never gated.
+
+        Raises:
+            KeyError: If object_id is not in the collection.
+        """
+        cached = self._in_frame_fractions.get(object_id)
+        if cached is not None:
+            return cached
+
+        if object_id not in self._objects:
+            raise KeyError(f"Object ID '{object_id}' not found in the collection.")
+
+        geometry = self._objects[object_id].get("geometry")
+        fraction = (
+            geometry.in_frame_fraction(
+                self._camera_to_world_pose, self._camera_model, self._image_width, self._image_height
+            )
+            if isinstance(geometry, RDSGeometry)
+            else 1.0
+        )
+        self._in_frame_fractions[object_id] = fraction
+        return fraction
+
+    def get_visible_spine_mask(self, object_id: str, min_ribbon_width_px: float = 0.0) -> np.ndarray | None:
+        """
+        Get the occlusion-aware mask of the object's projected centerline.
+
+        The spine counterpart of :meth:`get_visibility_mask`: it traces
+        :meth:`checks.utils.rds_geometry.RDSGeometry.get_projected_spine_mask` and then hides the pixels a
+        nearer object covers, using the same scene depth buffer and tolerance as the area masks. Only geometry
+        with a meaningful centerline (today, :class:`checks.utils.polyline.Polyline`) returns a mask; cuboids
+        and surfaces return ``None``, and callers fall back to an area-based metric for those.
+
+        Occlusion is tested against ``min(spine depth, this object's own ribbon depth)``. The spine and the
+        ribbon are two rasterizations of one surface whose interpolated depths agree only to within rounding,
+        and the object's ribbon is itself in the scene depth buffer — so without the ``min`` a spine pixel a
+        hair behind its own ribbon would read as self-occluded. Taking the nearer of the two removes that
+        without weakening real occlusion: a genuine occluder sits far in front of both.
+
+        Computed on first request and memoized, so a frame that scores no polyline class pays nothing.
+
+        Args:
+            object_id: The ID of the object.
+            min_ribbon_width_px: Drop traced centerline samples whose local geometry projects narrower than
+                this many pixels. Shortens only what is scored; the object's area mask and its contribution to
+                the scene depth buffer are unchanged, so it still occludes whatever it did before.
+
+        Returns:
+            Boolean mask of shape (image_height, image_width) with the unoccluded centerline pixels set, or
+            ``None`` when the object's geometry has no centerline (or carries no geometry at all).
+
+        Raises:
+            KeyError: If object_id is not in the collection.
+        """
+        cache_key = (object_id, min_ribbon_width_px)
+        if cache_key in self._visible_spine_masks:
+            return self._visible_spine_masks[cache_key]
+
+        if object_id not in self._objects:
+            raise KeyError(f"Object ID '{object_id}' not found in the collection.")
+
+        geometry = self._objects[object_id].get("geometry")
+        spine = (
+            geometry.get_projected_spine_mask(
+                self._camera_to_world_pose,
+                self._camera_model,
+                self._image_width,
+                self._image_height,
+                min_ribbon_width_px,
+            )
+            if isinstance(geometry, RDSGeometry)
+            else None
+        )
+        if spine is None:
+            self._visible_spine_masks[cache_key] = None
+            return None
+
+        spine_mask, spine_depth = spine
+        own_depth = self._depth_masks.get(object_id)
+        effective_depth = spine_depth if own_depth is None else np.minimum(spine_depth, own_depth)
+
+        # Compare only on the traced pixels: everywhere else both depths are inf, and inf - inf would be a NaN
+        # (with a RuntimeWarning) for no gain.
+        ys, xs = np.nonzero(spine_mask)
+        visible_spine = np.zeros_like(spine_mask)
+        if ys.size > 0:
+            is_front = (effective_depth[ys, xs] - self._scene_depth_buffer[ys, xs]) <= self._depth_tolerance
+            visible_spine[ys[is_front], xs[is_front]] = True
+
+        self._visible_spine_masks[cache_key] = visible_spine
+        return visible_spine
+
+    def get_projection_bbox(self, object_id: str) -> tuple[int, int, int, int] | None:
+        """Get the object's projected image-space bbox as ``(min_x, min_y, max_x, max_y)``.
+
+        This is the full projected extent (pre-occlusion), suitable for matching the object's image
+        footprint against detections. Returns ``None`` when the object does not project into the image this
+        frame (off-screen / behind the camera) or is not in the collection.
+        """
+        return self._bboxes.get(object_id)
+
+    def get_projected_spine_polylines(self, object_id: str) -> list[np.ndarray]:
+        """
+        Get the object's projected centerline as image-space polylines, pre-occlusion.
+
+        The point-list counterpart of :meth:`get_visible_spine_mask`, and the spine analogue of
+        :meth:`get_projection_bbox`: like the bbox it reports the object's full projected footprint with no
+        depth test, because a consumer matching a detection against the object has to allow the detection to
+        land anywhere on it. Geometry with no centerline (cuboids, surfaces) returns ``[]``.
+
+        Args:
+            object_id: The ID of the object.
+
+        Returns:
+            A list of ``(N, 2)`` float arrays of image-space points, empty when the object carries no
+            centerline geometry.
+
+        Raises:
+            KeyError: If object_id is not in the collection.
+        """
+        if object_id not in self._objects:
+            raise KeyError(f"Object ID '{object_id}' not found in the collection.")
+        geometry = self._objects[object_id].get("geometry")
+        if not isinstance(geometry, RDSGeometry):
+            return []
+        return geometry.get_projected_spine_polylines(self._camera_to_world_pose, self._camera_model)
 
     def get_visible_pixel_count(self, object_id: str) -> int:
         """

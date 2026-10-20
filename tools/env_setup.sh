@@ -16,16 +16,16 @@
 
 # Cosmos Evaluator build-environment setup.
 #
-# Sourced from a developer shell or CI job to install host requirements (Python, Docker, git, NVIDIA driver/toolkit),
-# set up the dazel CLI + tab completion, and verify the dazel container can access the GPU.
+# Sourced from a developer shell or automated build to install host requirements (Python, Docker, git, NVIDIA
+# driver/toolkit), set up the dazel CLI + tab completion, and verify the dazel container can access the GPU.
 #
 # Supports both bash and zsh shells.
 #
 # Environment variables (optional):
 #   COSMOS_EVAL_NO_BANNER  When set to a non-empty value, suppresses the trailing "Cosmos Evaluator build environment
 #                          configured" help banner. The host-requirement check messages and warnings/errors are still
-#                          printed. Useful for CI, quiet sourcing, or when this script is sourced from another setup
-#                          script that prints its own banner.
+#                          printed. Useful for automated builds, quiet sourcing, or when this script is sourced from
+#                          another setup script that prints its own banner.
 
 GREEN='\033[1;32m'
 YELLOW='\033[1;33m'
@@ -310,10 +310,13 @@ function _nvidia_container_runtime_check() {
     #
     # When such a stale container is detected we remove it automatically so that dazel can recreate a fresh one with
     # healthy GPU access on the next invocation. A hard error is only raised if the removal itself fails. Only the
-    # container this environment would use is inspected/removed, so concurrent CI jobs do not interfere with each other.
+    # container this environment would use is inspected/removed, so concurrent builds do not interfere with each other.
     #
-    # The container name to inspect can be passed as the first argument.
-    local container_name="${1:-cosmos-eval}"
+    # The container name to inspect can be passed as the first argument. It defaults to the name .dazelrc derives for
+    # this module, suffix included: PROJECT_DAZEL_INSTANCE_SUFFIX scopes concurrent instances to their own container
+    # (`cosmos-eval-0`, `cosmos-eval-1`, ...). Drop it and the `docker ps` lookup below matches nothing whenever a
+    # suffix is set, so the check reports success while leaving a stale container in place for the next invocation.
+    local container_name="${1:-cosmos-eval${PROJECT_DAZEL_INSTANCE_SUFFIX:+-$PROJECT_DAZEL_INSTANCE_SUFFIX}}"
 
     if ! command -v docker &> /dev/null; then
         return
@@ -325,8 +328,12 @@ function _nvidia_container_runtime_check() {
         return
     fi
 
-    if ! docker ps --filter "name=^${container_name}$" --format '{{.Names}}' 2>/dev/null |
-            grep -qx "$container_name"; then
+    # `grep -qxF` compares the name as a literal whole line, rather than through docker's `name=` filter or a bare grep
+    # pattern - both of which are regexes over an interpolated name. A `.` is legal in a container name, so a suffixed
+    # `cosmos-eval-1.2` would otherwise match a running `cosmos-eval-1x2`, and the checks below would then run on a name
+    # that doesn't exist: `docker exec` fails, `docker rm -f` exits 0 regardless, and we report having removed a stale
+    # container while never inspecting ours.
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qxF "$container_name"; then
         # No running container yet; dazel will create a fresh one on first invocation, which will see the GPU correctly.
         return
     fi
@@ -436,9 +443,9 @@ function _cosmos_eval_local_db_image_check() {
     fi
 
     echo -e "${YELLOW}Loading cosmos-eval-local-db image database-postgres:$db_version (one-time per version bump)...${NC}"
-    # Stream dazel/bazel/docker output live to stderr so cold-start progress is visible in interactive shells and CI
-    # logs (otherwise users stare at "Loading..." for minutes wondering if it's hung).
-    if dazel run //database:image_load >&2; then
+    # Stream dazel/bazel/docker output live to stderr so cold-start progress is visible in interactive shells and in
+    # captured build logs (otherwise users stare at "Loading..." for minutes wondering if it's hung).
+    if DAZEL_GPUS="" dazel run //database:image_load >&2; then
         echo -e "${GREEN}\u2714 Loaded database-postgres:$db_version.${NC}"
     else
         echo -e "${YELLOW}WARNING: Failed to load database-postgres:$db_version. Run 'dazel run //database:image_load' manually to enable the local DB.${NC}"

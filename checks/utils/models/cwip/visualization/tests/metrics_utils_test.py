@@ -23,10 +23,44 @@ from checks.utils.models.cwip.modules.class_mapping import (
     SimilarityClassMappingV1,
 )
 from checks.utils.models.cwip.visualization.metrics_utils import (
+    apply_logits_activation,
     compute_patch_predictions_and_percentages,
     get_class_name_from_mapping,
     get_class_names_from_mapping,
 )
+
+
+class TestApplyLogitsActivation(unittest.TestCase):
+    """Tests for apply_logits_activation function."""
+
+    def test_sigmoid(self) -> None:
+        """Test sigmoid activation."""
+        logits = torch.randn(2, 5, 8, 8)
+        result = apply_logits_activation(logits, activation="sigmoid")
+        self.assertEqual(result.shape, logits.shape)
+        self.assertTrue(torch.all(result >= 0.0))
+        self.assertTrue(torch.all(result <= 1.0))
+
+    def test_softmax(self) -> None:
+        """Test softmax activation."""
+        logits = torch.randn(2, 5, 8, 8)
+        result = apply_logits_activation(logits, activation="softmax")
+        self.assertEqual(result.shape, logits.shape)
+        # Softmax should sum to 1 along class dimension
+        sums = result.sum(dim=1)
+        self.assertTrue(torch.allclose(sums, torch.ones_like(sums), atol=1e-5))
+
+    def test_invalid_activation(self) -> None:
+        """Test invalid activation raises ValueError."""
+        logits = torch.randn(2, 5, 8, 8)
+        with self.assertRaises(ValueError):
+            apply_logits_activation(logits, activation="relu")
+
+    def test_2d_logits(self) -> None:
+        """Test activation with 2D logits (B, C)."""
+        logits = torch.randn(4, 5)
+        result = apply_logits_activation(logits, activation="sigmoid")
+        self.assertEqual(result.shape, (4, 5))
 
 
 class TestComputePatchPredictionsAndPercentages(unittest.TestCase):

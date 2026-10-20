@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
@@ -29,10 +28,9 @@ py_test(
     name = "attention_test",
     srcs = ["attention_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules",
-        requirement("torch"),
-        requirement("einops"),
-        requirement("timm"),
+        "//checks/utils/models/cwip/modules:attention",
+        "//checks/utils/models/cwip/modules:parallelism",
+        "@pypi//torch",
     ],
 )
 
@@ -40,9 +38,8 @@ py_test(
     name = "parallelism_test",
     srcs = ["parallelism_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules",
-        requirement("torch"),
-        requirement("einops"),
+        "//checks/utils/models/cwip/modules:parallelism",
+        "@pypi//torch",
     ],
 )
 
@@ -50,8 +47,8 @@ py_test(
     name = "parallelism_extended_test",
     srcs = ["parallelism_extended_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules",
-        requirement("torch"),
+        "//checks/utils/models/cwip/modules:parallelism",
+        "@pypi//torch",
     ],
 )
 
@@ -59,11 +56,12 @@ py_test(
     name = "parallel_pe_test",
     srcs = ["parallel_pe_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules",
-        "//checks/utils/models/cwip/modules/configs/defaults:configs",
-        requirement("torch"),
-        requirement("einops"),
-        requirement("timm"),
+        "//checks/utils/models/cwip/modules:parallel_pe",
+        "//checks/utils/models/cwip/modules:parallelism",
+        "//checks/utils/models/cwip/modules/configs/defaults:pe_configs",
+        "@perception_models//:vision_encoder",
+        "@pypi//attrs",
+        "@pypi//torch",
     ],
 )
 
@@ -71,11 +69,10 @@ py_test(
     name = "parallel_patchformer_test",
     srcs = ["parallel_patchformer_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules",
-        "//checks/utils/models/cwip/visualization:world_model_utils",
-        requirement("torch"),
-        requirement("einops"),
-        requirement("timm"),
+        "//checks/utils/models/cwip/modules:class_mapping",
+        "//checks/utils/models/cwip/modules:parallel_patchformer",
+        "//checks/utils/models/cwip/modules:parallelism",
+        "@pypi//torch",
     ],
 )
 
@@ -84,11 +81,21 @@ py_test(
     srcs = ["hf_integration_test.py"],
     deps = [
         "//checks/utils/models/cwip/modules:hf_integration",
-        "//checks/utils/models/cwip/modules/configs/defaults:configs",
+        "//checks/utils/models/cwip/modules/configs/defaults:model",
         "@perception_models//:vision_encoder",
-        requirement("huggingface_hub"),
-        requirement("omegaconf"),
-        requirement("torch"),
-        requirement("transformers"),
+        "@pypi//huggingface_hub",
+        "@pypi//omegaconf",
+        "@pypi//torch",
+        "@pypi//transformers",
+    ],
+)
+
+py_test(
+    name = "presence_test",
+    srcs = ["presence_test.py"],
+    deps = [
+        "//checks/utils/models/cwip/modules:presence",
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "@pypi//torch",
     ],
 )

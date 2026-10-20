@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("//services:local_ports.bzl", "LOCAL_PORTS")
@@ -36,29 +35,28 @@ py_test(
     env = {"UVICORN_PORT": str(LOCAL_PORTS["arbitrator"])},
     tags = [
         "exclusive",  # Run in isolation to avoid resource contention
-        "no-coverage",  # No meaningful Python coverage is collected, so exclude from the coverage CI job
+        "no-coverage",  # No meaningful Python coverage is collected, so exclude it from coverage runs
     ],
     deps = [
-        "//utils:bazel",
-        requirement("testcontainers"),
+        "//utils:container_images",
+        "@pypi//testcontainers",
     ],
 )
 
 py_test(
     name = "checker_queue_test",
     srcs = ["checker_queue_test.py"],
-    deps = [
-        "//services/arbitrator:checker_queue",
-        requirement("pytest"),
-    ],
+    deps = ["//services/arbitrator:checker_queue"],
 )
 
-py_test(
-    name = "checker_gate_test",
-    srcs = ["checker_gate_test.py"],
+py_library(
+    name = "waiting_room_test_helpers",
+    testonly = True,
+    srcs = ["waiting_room_test_helpers.py"],
+    visibility = ["//visibility:public"],
     deps = [
+        "//services/arbitrator:checker_queue",
         "//services/arbitrator:waiting_room_queue",
-        requirement("pytest"),
     ],
 )
 
@@ -66,30 +64,50 @@ py_test(
     name = "waiting_room_queue_test",
     srcs = ["waiting_room_queue_test.py"],
     deps = [
+        ":waiting_room_test_helpers",
         "//services/arbitrator:checker_queue",
         "//services/arbitrator:waiting_room_queue",
-        "//services/arbitrator/records:checker_execution_record",
-        "//services/arbitrator/records:execution_record",
-        requirement("httpx"),
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
     ],
 )
 
-py_library(
-    name = "streaming_test_helpers",
-    testonly = True,
-    srcs = ["streaming_test_helpers.py"],
-    visibility = ["//visibility:public"],
+py_test(
+    name = "durable_dispatch_test",
+    srcs = ["durable_dispatch_test.py"],
+    deps = [
+        ":waiting_room_test_helpers",
+        "//database:api_models",
+        "//services/arbitrator:checker_queue",
+        "//services/arbitrator:waiting_room_queue",
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
+    ],
 )
 
 py_test(
-    name = "streaming_dispatcher_test",
-    srcs = ["streaming_dispatcher_test.py"],
+    name = "execution_adoption_test",
+    srcs = ["execution_adoption_test.py"],
     deps = [
-        ":streaming_test_helpers",
+        ":waiting_room_test_helpers",
+        "//database:api_models",
+        "//services/arbitrator:checker_queue",
+        "//services/arbitrator:dependency_graph",
         "//services/arbitrator:rest_api_common",
-        requirement("httpx"),
+        "//services/arbitrator:settings",
+        "//services/arbitrator:waiting_room_queue",
+    ],
+)
+
+py_test(
+    name = "graceful_shutdown_test",
+    srcs = ["graceful_shutdown_test.py"],
+    deps = [
+        "//services/arbitrator:dependency_graph",
+        "//services/arbitrator:rest_api_common",
+        "//services/arbitrator:settings",
+        "//services/arbitrator:waiting_room_queue",
+        "@pypi//fastapi",
     ],
 )
 
@@ -101,8 +119,9 @@ py_test(
         "//services/arbitrator:dependency_graph",
         "//services/arbitrator:rest_api_common",
         "//services/arbitrator:settings",
-        requirement("fastapi"),
-        requirement("httpx"),
+        "//services/arbitrator/models:contract",
+        "//services/arbitrator/records:execution_record",
+        "@pypi//fastapi",
     ],
 )
 
@@ -111,12 +130,21 @@ py_test(
     srcs = ["rest_api_app_test.py"],
     deps = [
         "//database:api_client",
+        "//database:api_models",
+        "//database:statuses",
         "//services/arbitrator:dependency_graph",
         "//services/arbitrator:rest_api_common",
         "//services/arbitrator:settings",
-        requirement("fastapi"),
-        requirement("httpx"),
+        "//services/arbitrator:waiting_room_queue",
+        "@pypi//fastapi",
+        "@pypi//httpx",
     ],
+)
+
+py_test(
+    name = "rest_api_test",
+    srcs = ["rest_api_test.py"],
+    deps = ["//services/arbitrator:rest_api"],
 )
 
 py_test(
@@ -125,7 +153,6 @@ py_test(
     deps = [
         "//services/arbitrator:checker_queue",
         "//services/arbitrator:dependency_graph",
-        requirement("pytest"),
     ],
 )
 
@@ -137,7 +164,6 @@ py_test(
         "//services/arbitrator:dependency_graph",
         "//services/arbitrator:settings",
         "//utils:environment",
-        requirement("pydantic"),
-        requirement("pyyaml"),
+        "@pypi//pydantic",
     ],
 )

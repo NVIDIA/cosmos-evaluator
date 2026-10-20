@@ -57,6 +57,11 @@ class InferenceConfig:
     patch_classifier_activation: str = "sigmoid"
     # If True, replace input world frames with all black (for ablation / camera-only evaluation)
     blacken_input_world_frames: bool = False
+    # If True, load the full two-branch checkpoint but skip world encoding and the
+    # similarity head at forward time. Only the camera encoder/aligner, camera global
+    # embedding, and object-type prediction path run. Unlike ``blacken_input_world_frames``,
+    # the world branch is not executed at all (no world FLOPs / activations).
+    camera_only_mode: bool = False
 
 
 @attrs.define(slots=False)
@@ -84,7 +89,7 @@ class ModelConfig:
     object_type_class_mapping: str | None = None
     # When True, the encoder forward pass returns the **pre-alignment** (frozen-backbone) feature in addition to the
     # alignment-final feature for every stream that has ``num_alignment_layers > 0``. This populates row 2 of the
-    # debug 3x3 tiled feature visualisation (camera/world backbone features). Costs zero extra compute (the
+    # debug 3x3 tiled feature visualization (camera/world backbone features). Costs zero extra compute (the
     # pre-alignment activation is computed unconditionally; this only retains a reference to it) and one extra
     # ``(B, D, H', W')`` tensor of memory per stream (small, but during training it stays in the autograd graph).
     # Off by default to preserve existing memory profiles; flip on when you want backbone tiles in viz for

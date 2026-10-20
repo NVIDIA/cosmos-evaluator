@@ -33,5 +33,5 @@ preview = true
 
 [tool.ruff.lint.isort]
 force-sort-within-sections = true
-known-first-party = ["checks", "database", "docs", "services", "tools", "utils"]
+known-first-party = ["checks", "database", "docs", "kpi", "services", "tools", "utils"]
 known-third-party = ["third_party"]

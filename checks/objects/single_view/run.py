@@ -30,7 +30,6 @@ from typing import Any
 from checks.objects.single_view.api import run_object_processors
 from checks.utils.cli_common import validate_paths
 from checks.utils.config_manager import ConfigManager
-from checks.utils.perturbation_schema import PerturbationSpec, load_perturbation_file
 
 logger = logging.getLogger(__name__)
 
@@ -62,13 +61,10 @@ def parse_args() -> argparse.Namespace:
         help="Configuration file name (without .yaml extension)",
     )
     parser.add_argument(
-        "--trial", type=int, default=None, help="Trial mode: process only up to N frames (useful for debugging)"
-    )
-    parser.add_argument(
-        "--target_fps",
-        type=float,
-        default=30.0,
-        help="Target FPS of object/pose timeline (defaults to 30). Video frames will be mapped to this FPS.",
+        "--trial",
+        type=int,
+        default=None,
+        help="Trial mode: evaluate only the first N steps of the 10 fps object-check timeline (for debugging)",
     )
     parser.add_argument(
         "--model_device", type=str, choices=["cuda", "cpu"], default="cuda", help="Device to run the model on"
@@ -90,16 +86,10 @@ def parse_args() -> argparse.Namespace:
         "--world_video_path",
         type=str,
         default=None,
-        help="Path to the world video file for CWIP static processing. If omitted, static processing is skipped.",
-    )
-    parser.add_argument(
-        "--perturbation_spec",
-        type=str,
-        default=None,
-        help=(
-            "Path to a YAML perturbation spec file. If provided, the specified world model perturbations "
-            "are applied before processing."
-        ),
+        help="Path to the world video file for CWIP static processing. If omitted, the static (CWIP) check runs "
+        "camera-only on the camera stream alone: CWIP runs without a world-model reference and the per-class presence "
+        "mask is derived from the type head, tuned via the av.objects_single_view.presence.type_mask config block. To "
+        "run camera-only, omit this flag.",
     )
 
     return parser.parse_args()
@@ -129,11 +119,10 @@ def load_config(config_name: str = "cosmos_evaluator") -> dict[str, Any] | None:
 
 def validate_args(args: argparse.Namespace) -> bool:
     """Validate command line arguments."""
+    # A missing --world_video_path is valid: the static check then runs camera-only. Only a *provided* path that does
+    # not exist is an error.
     if args.world_video_path is not None and not Path(args.world_video_path).exists():
         logger.error("World video file does not exist: %s", args.world_video_path)
-        return False
-    if args.perturbation_spec is not None and not Path(args.perturbation_spec).exists():
-        logger.error("Perturbation spec file does not exist: %s", args.perturbation_spec)
         return False
     return True
 
@@ -212,8 +201,11 @@ def main() -> None:
     }
     world_video_path: str | None = args.world_video_path
 
-    if world_video_path is None:
-        logger.warning("No world video path provided — static object processing (CWIP) will be skipped.")
+    # The static (CWIP) check always runs. It runs camera-only when no world-model reference is available, i.e. when
+    # --world_video_path was omitted.
+    camera_only = world_video_path is None
+    if camera_only:
+        logger.info("Camera-only static mode: CWIP will run on the camera video alone (no world-model reference).")
 
     # Validate input paths exist and ensure output dir exists
     if not validate_paths(
@@ -226,17 +218,6 @@ def main() -> None:
         sys.exit(1)
 
     mask_cache_dir = _resolve_mask_cache_dir(args.no_cache, inputs["clip_id"])
-
-    perturbation_spec: PerturbationSpec | None = None
-    if args.perturbation_spec is not None:
-        perturbation_spec = load_perturbation_file(args.perturbation_spec)
-        if perturbation_spec.clip_id != inputs["clip_id"]:
-            logger.error(
-                "Perturbation spec clip_id '%s' does not match --clip_id '%s'",
-                perturbation_spec.clip_id,
-                inputs["clip_id"],
-            )
-            sys.exit(1)
 
     # Import and run the actual processing
     try:
@@ -251,7 +232,10 @@ def main() -> None:
         print(f"  - Clip ID: {inputs['clip_id']}")
         print(f"  - Camera name: {args.camera_name}")
         print(f"  - Video path: {inputs['video_path']}")
-        print(f"  - World video path: {world_video_path or 'N/A (static processing skipped)'}")
+        if camera_only:
+            print("  - World video path: N/A (camera-only static mode)")
+        else:
+            print(f"  - World video path: {world_video_path}")
         print(f"  - Output directory: {args.output_dir}")
         print(f"  - Log level: {args.verbose}")
         if args.trial is not None:
@@ -260,13 +244,6 @@ def main() -> None:
             print(f"  - Inference cache dir: {mask_cache_dir}")
         else:
             print("  - Inference cache: disabled (--no_cache)")
-        if perturbation_spec is not None:
-            print(
-                f"  - Perturbation spec: {args.perturbation_spec} "
-                f"({len(perturbation_spec.perturbations)} perturbation(s))"
-            )
-        else:
-            print("  - Perturbation spec: none")
 
         # Process the clip using the unified run() function
         print("\nStarting object processing...")
@@ -281,9 +258,7 @@ def main() -> None:
             model_device=args.model_device,
             verbose=args.verbose,
             trial_frames=args.trial,
-            target_fps=args.target_fps,
             mask_cache_dir=mask_cache_dir,
-            perturbation_spec=perturbation_spec,
         )
 
         # Display results for both processors

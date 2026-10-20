@@ -82,29 +82,35 @@ def _normalize_video_frames(video_frames: np.ndarray) -> np.ndarray:
     Handles [0, 1], [-1, 1], and arbitrary ranges (e.g. ImageNet-normalized) so visualization is never all black due to
     wrong assumed range.
 
+    Non-float64 input is normalized in float32. The frames are float32 model tensors, so float64 adds no precision, and
+    at 93 frames of 720x1280x3 each float64 intermediate is a 2 GB allocation made inside a single numpy call.
+
     Args:
         video_frames: Video frames as numpy array (T, H, W, C)
 
     Returns:
-        Normalized video frames in [0, 1] range
+        Normalized video frames in [0, 1] range, in the input dtype. Always a new array: the input may share storage
+        with a caller-owned tensor, and callers write into the result.
     """
     vmin = float(np.min(video_frames))
     vmax = float(np.max(video_frames))
 
+    work_dtype: type[np.floating[Any]] = np.float64 if video_frames.dtype == np.float64 else np.float32
+
     if vmin >= 0 and vmax <= 1.0:
-        # Already in [0, 1]
-        return np.clip(video_frames.astype(np.float64), 0, 1).astype(video_frames.dtype)
+        # Already in [0, 1], so clipping cannot change a value.
+        return video_frames.copy()
     if vmin >= -1.1 and vmax <= 1.1:
         # Likely [-1, 1]
-        out = (video_frames.astype(np.float64) + 1) / 2
+        out = (video_frames.astype(work_dtype) + 1) / 2
         return np.clip(out, 0, 1).astype(video_frames.dtype)
 
     # Arbitrary range (e.g. ImageNet): min-max scale to [0, 1] so image is visible
     span = vmax - vmin
     if span < 1e-9:
-        out = np.full_like(video_frames, 0.5, dtype=np.float64)
+        out = np.full_like(video_frames, 0.5, dtype=work_dtype)
         return np.clip(out, 0, 1).astype(video_frames.dtype)
-    out = (video_frames.astype(np.float64) - vmin) / span
+    out = (video_frames.astype(work_dtype) - vmin) / span
     return np.clip(out, 0, 1).astype(video_frames.dtype)
 
 
@@ -275,7 +281,7 @@ def tile_and_save_media(
         return feat_vis[frame_indices]
 
     if use_3x2_layout:
-        # 3x2 layout retains its legacy behaviour: camera_patch_features in the bottom-left.
+        # 3x2 layout retains its legacy behavior: camera_patch_features in the bottom-left.
         patch_camera_subset = _tile_or_na(camera_patch_features, "Patch Features")
 
     if use_3x3_layout:

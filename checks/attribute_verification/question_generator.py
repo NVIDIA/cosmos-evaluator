@@ -24,8 +24,80 @@ import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from openai.types.chat.completion_create_params import ResponseFormatJSONSchema
+from pydantic import BaseModel, Field
 
 from checks.attribute_verification.common import validate_and_cast_config_params
+
+
+def _format_variable_label(variable_name: str) -> str:
+    """Convert a config variable name into a readable label for prompting."""
+    return variable_name.replace("_", " ").strip()
+
+
+def _canonicalize(text: str) -> str:
+    """Normalize an option value for comparison."""
+    return str(text).strip().lower()
+
+
+_CONFUSING_COLOR_DISTRACTORS = {
+    "beige": {"brown", "white", "yellow", "orange"},
+    "black": {"brown", "grey", "blue"},
+    "blue": {"black", "green", "purple"},
+    "brown": {"beige", "green", "orange", "yellow", "camouflage"},
+    "camouflage": {"brown", "green", "grey"},
+    "green": {"blue", "brown", "camouflage", "yellow"},
+    "grey": {"black", "white", "blue"},
+    "orange": {"beige", "brown", "red", "yellow"},
+    "pink": {"beige", "purple", "red"},
+    "purple": {"blue", "pink", "red"},
+    "red": {"brown", "orange", "pink", "purple"},
+    "white": {"beige", "grey", "yellow"},
+    "yellow": {"beige", "brown", "green", "orange", "white"},
+}
+
+_CONFUSING_VALUE_PAIRS = {
+    "bottom_type": {"dress": {"skirt"}, "skirt": {"dress"}},
+}
+
+
+def _is_confusing_option(variable_name: str, selected_value: str, selected_allowed: str, candidate: str) -> bool:
+    """Return whether a distractor is too close to the selected answer."""
+    candidate_norm = _canonicalize(candidate)
+    selected_norm = _canonicalize(selected_allowed)
+    original_norm = _canonicalize(selected_value)
+
+    if candidate_norm == selected_norm:
+        return False
+    if candidate_norm and original_norm and (candidate_norm in original_norm or original_norm in candidate_norm):
+        return True
+    if variable_name.endswith(("_color", " color")):
+        return candidate_norm in _CONFUSING_COLOR_DISTRACTORS.get(selected_norm, set())
+    return candidate_norm in _CONFUSING_VALUE_PAIRS.get(variable_name, {}).get(selected_norm, set())
+
+
+def _resolve_api_key(configured_env: str | None, role_env: str) -> str:
+    """Resolve endpoint credentials while preserving the legacy autograder variable."""
+    for env_name in (configured_env, role_env, "BUILD_NVIDIA_API_KEY"):
+        if env_name and (api_key := os.environ.get(env_name)):
+            return api_key
+    return "not-used"
+
+
+class GeneratedQuestion(BaseModel):
+    """One multiple-choice verification question, as it travels from the LLM that wrote it to the VLM that answers it.
+
+    The payload the generator produces and the processor consumes, so neither side has to agree on the keys of a bare
+    dict. Mirrors :attr:`LLMQuestionGenerator._QUESTION_SCHEMA`, and is built at the one point where model output stops
+    being arbitrary JSON: the end of :meth:`LLMQuestionGenerator.generate_question`. A response that does not fit is a
+    retryable failure there rather than a ``KeyError`` in the verifier.
+    """
+
+    variable: str = Field(..., description="Name of the variable being verified")
+    value: str = Field(..., description="The selected value to verify")
+    question: str = Field(..., description="The multiple choice question text")
+    options: dict[str, str] = Field(..., description="Answer options keyed by letter (A-D)")
+    correct_answer: str = Field(..., description="Letter of the option matching ``value``")
+    request_reasoning: bool = Field(False, description="Whether the VLM should return a brief explanation")
 
 
 class LLMQuestionGenerator:
@@ -89,6 +161,8 @@ class LLMQuestionGenerator:
         endpoint: str,
         model: str,
         logger: logging.Logger,
+        api_key_env: str | None = None,
+        generate_options: bool = False,
     ):
         # Validate and cast parameters to ensure correct types
         params = {
@@ -118,16 +192,16 @@ class LLMQuestionGenerator:
         self.stream = validated_params["stream"]
         self.endpoint = validated_params["endpoint"]
         self.model = validated_params["model"]
+        self.generate_options = bool(generate_options)
 
-        # Check for API key in environment
-        api_key = os.environ.get("BUILD_NVIDIA_API_KEY")
-        if not api_key:
-            logger.warning("BUILD_NVIDIA_API_KEY is not set, using 'not-used' as placeholder")
-            api_key = "not-used"
+        api_key = _resolve_api_key(api_key_env, "LLM_API_KEY")
+        if api_key == "not-used":
+            logger.warning("No LLM API key is set, using 'not-used' as placeholder")
 
         self.client = AsyncOpenAI(
             base_url=endpoint,
             api_key=api_key,
+            timeout=7200,
         )
 
         self.logger = logger
@@ -140,6 +214,8 @@ class LLMQuestionGenerator:
         endpoint: str,
         model: str,
         logger: logging.Logger,
+        api_key_env: str | None = None,
+        generate_options: bool = False,
     ) -> "LLMQuestionGenerator":
         """
         Create LLMQuestionGenerator instance from configuration dictionary with type validation.
@@ -182,6 +258,8 @@ class LLMQuestionGenerator:
             endpoint=validated_params["endpoint"],
             model=validated_params["model"],
             logger=logger,
+            api_key_env=api_key_env,
+            generate_options=generate_options,
         )
 
     def _sanitize_model_output(self, text: str) -> str:
@@ -300,36 +378,134 @@ class LLMQuestionGenerator:
         Returns:
             str: The formatted user prompt
         """
+        variable_label = _format_variable_label(variable_name)
+        if not all_options:
+            return f"""Generate a verification question for the following attribute:
+
+Variable: {variable_name}
+Readable label: {variable_label}
+Correct value: {selected_value}
+
+Create ONE multiple choice question that verifies whether '{selected_value}' is visible in the video frames.
+
+Requirements:
+1. The question MUST explicitly name the attribute (use the readable label). No vague wording like "What is shown?".
+2. Provide 3-4 total options. Exactly ONE option must be the correct value '{selected_value}'.
+3. Invent the OTHER options yourself: plausible but clearly WRONG, visually distinct alternatives for this attribute. Do NOT use near-synonyms, paraphrases, parent/child labels, or overlapping categories of the correct value.
+4. Keep options short and mutually exclusive.
+5. Format the correct answer as a single letter (A, B, C, or D).
+
+Output MUST be a single JSON object with the following structure:
+{{
+    "variable": "{variable_name}",
+    "value": "{selected_value}",
+    "question": "Question text?",
+    "options": {{"A": "option1", "B": "option2", "C": "option3", "D": "option4"}},
+    "correct_answer": "B"
+}}
+
+Do NOT include any explanatory text, markdown fences, or comments. Output ONLY the JSON object."""  # noqa: E501
+
         return f"""Generate a verification question for the following variable:
-            Variable: {variable_name}
-            Selected value: {selected_value}
-            All possible values: {all_options}
 
-            Create ONE multiple choice question that verifies if the selected value is present in the video frame.
+Variable: {variable_name}
+Readable label: {variable_label}
+Selected value: {selected_value}
+All possible values: {all_options}
 
-            Requirements:
-            1. The question must have 2-4 answer options (A, B, C, D)
-            2. Each option must be taken from this list of all possible values: {all_options}.
-                Options not in the list are not allowed.
-            3. The selected value '{selected_value}' MUST be one of the options
-            4. The question should be simple and direct
-            5. Options should include other possible values from the list above
-            6. Format the correct answer as a single letter (A, B, C, or D)
+Create ONE multiple choice question that verifies whether the selected value is present in the image.
 
-            Output MUST be a single JSON object with the following structure:
-            {{
-                "variable": "{variable_name}",
-                "value": "{selected_value}",
-                "question": "Question text?",
-                "options": {{"A": "option1", "B": "option2", etc.}},
-                "correct_answer": "B"
-            }}
+Requirements:
+1. The question must have 2-4 answer options (A, B, C, D)
+2. The selected value '{selected_value}' MUST be one of the options
+3. The question should be simple and direct
+4. Options should include other possible values from the list above
+5. Format the correct answer as a single letter (A, B, C, or D)
+6. CRITICAL: The question text MUST explicitly name the variable or attribute being asked about. Use the readable label above when helpful. Do NOT use vague wording like "What is shown?" or "Which option is correct?"
+7. Keep the wording domain-agnostic. Do not assume the variable refers to clothing, color, weather, or any other specific use case unless that meaning is already explicit in the variable name or options.
+8. Distractor options must be visually and semantically distinct from the selected value. Do NOT include near-synonyms, parent/child labels, or overlapping color families as distractors. For example, if the selected value is "olive brown", do not offer both "olive" and "brown"; choose one correct option and use clearly different colors as distractors. For garment types, avoid ambiguous pairs such as "dress" and "skirt" in the same question when one is the correct answer.
 
-            Do NOT include any explanatory text, markdown fences, or comments. Output ONLY the JSON object."""
+Output MUST be a single JSON object with the following structure:
+{{
+    "variable": "{variable_name}",
+    "value": "{selected_value}",
+    "question": "Question text?",
+    "options": {{"A": "option1", "B": "option2", "C": "option3", "D": "option4"}},
+    "correct_answer": "B"
+}}
+
+Do NOT include any explanatory text, markdown fences, or comments. Output ONLY the JSON object."""  # noqa: E501
+
+    @staticmethod
+    def _resolve_selected_to_allowed(selected_value: str, all_options: list[str]) -> str:
+        """Resolve a fine-grained selected value to its configured base option."""
+        if not all_options:
+            return selected_value
+        selected_norm = _canonicalize(selected_value)
+        allowed = {_canonicalize(option): str(option) for option in all_options}
+        if selected_norm in allowed:
+            return allowed[selected_norm]
+        for normalized, raw in allowed.items():
+            if normalized and (normalized in selected_norm or selected_norm in normalized):
+                return raw
+        return selected_value
+
+    def _repair_question_options(
+        self,
+        question: dict[str, Any],
+        variable_name: str,
+        selected_value: str,
+        all_options: list[str],
+    ) -> dict[str, Any]:
+        """Constrain, deduplicate, and relabel a model-generated option set."""
+        repaired = dict(question)
+        raw_options = repaired.get("options")
+        options = raw_options if isinstance(raw_options, dict) else {}
+        allowed_values = [str(value) for value in all_options]
+        allowed_norm = {_canonicalize(value) for value in allowed_values}
+        selected_allowed = self._resolve_selected_to_allowed(selected_value, allowed_values)
+        selected_norm = _canonicalize(selected_allowed)
+
+        kept_values: list[str] = []
+        for _, value in sorted(options.items()):
+            candidate = str(value).strip()
+            kept_norm = {_canonicalize(item) for item in kept_values}
+            if not candidate or _canonicalize(candidate) in kept_norm:
+                continue
+            if allowed_norm and _canonicalize(candidate) not in allowed_norm:
+                continue
+            if _is_confusing_option(variable_name, selected_value, selected_allowed, candidate):
+                continue
+            kept_values.append(candidate)
+
+        if selected_norm not in {_canonicalize(item) for item in kept_values}:
+            kept_values.insert(0, selected_allowed)
+
+        for candidate in allowed_values:
+            if _canonicalize(candidate) in {_canonicalize(item) for item in kept_values}:
+                continue
+            if _is_confusing_option(variable_name, selected_value, selected_allowed, candidate):
+                continue
+            kept_values.append(candidate)
+            if len(kept_values) >= 4:
+                break
+
+        if len(kept_values) < 2:
+            kept_values.append("other")
+
+        final_options = dict(zip(("A", "B", "C", "D"), kept_values[:4], strict=False))
+        correct_answer = next(
+            (letter for letter, value in final_options.items() if _canonicalize(value) == selected_norm),
+            "A",
+        )
+        repaired["value"] = selected_allowed
+        repaired["options"] = final_options
+        repaired["correct_answer"] = correct_answer
+        return repaired
 
     async def generate_question(
         self, variable_name: str, selected_value: str, all_options: list[str]
-    ) -> dict[str, Any]:
+    ) -> GeneratedQuestion:
         """
         Generate a verification question for a single variable.
 
@@ -339,14 +515,15 @@ class LLMQuestionGenerator:
             all_options: All possible values for this variable
 
         Returns:
-            Dict[str, Any]: Question dictionary
+            GeneratedQuestion: The validated question payload
 
         Raises:
             RuntimeError: If question generation fails
         """
         self.logger.debug("Generating question for variable '%s' with value '%s'", variable_name, selected_value)
         retries_remaining = self.max_retries
-        user_prompt = self._create_user_prompt(variable_name, selected_value, all_options)
+        option_pool = [] if self.generate_options else all_options
+        user_prompt = self._create_user_prompt(variable_name, selected_value, option_pool)
 
         while retries_remaining >= 0:
             try:
@@ -420,18 +597,22 @@ class LLMQuestionGenerator:
                     # Parse the result
                     question = self._parse_llm_response(result)
 
+                question = self._repair_question_options(question, variable_name, selected_value, option_pool)
                 self.logger.info("Successfully generated question for '%s'", variable_name)
                 self.logger.debug("Generated question: %s", question)
-                return question
-            # Retryable errors only
-            except (
-                ValueError,
-                json.JSONDecodeError,
-                openai.APITimeoutError,
-                openai.ConflictError,
-                openai.InternalServerError,
-                openai.UnprocessableEntityError,
-            ) as e:
+                # Validated inside the retry block on purpose: a response missing a field or carrying the wrong type
+                # is worth another attempt, the same as one that would not parse at all.
+                return GeneratedQuestion.model_validate(question)
+            except Exception as e:
+                if isinstance(
+                    e,
+                    (
+                        openai.NotFoundError,
+                        openai.AuthenticationError,
+                        openai.PermissionDeniedError,
+                    ),
+                ) or (isinstance(e, openai.APIConnectionError) and not isinstance(e, openai.APITimeoutError)):
+                    raise
                 self.logger.exception("Failed to generate question for '%s' with LLM", variable_name)
 
                 if retries_remaining > 0:
@@ -451,11 +632,12 @@ class LLMQuestionGenerator:
                         f"Max retries reached. LLM failed to generate question for variable_name="
                         f"'{variable_name}' after {self.max_retries + 1} total attempts"
                     ) from e
-        return {}
+        # Unreachable: every path through the loop above either returns a question or raises.
+        raise RuntimeError(f"LLM question generation for variable_name='{variable_name}' ended without a result")
 
     async def generate_questions(
         self, variables: dict[str, str], variable_options: dict[str, list[str]]
-    ) -> list[dict[str, Any]]:
+    ) -> list[GeneratedQuestion]:
         """
         Generate verification questions for all given variables (one at a time).
 
@@ -464,19 +646,38 @@ class LLMQuestionGenerator:
             variable_options: Dictionary of variable names to all possible values
 
         Returns:
-            List[Dict[str, Any]]: List of question dictionaries
+            list[GeneratedQuestion]: One validated question payload per variable
 
         Raises:
             RuntimeError: If question generation fails for any variable
         """
         self.logger.info("Generating questions for %s variables", len(variables))
         questions = []
+        failures: list[str] = []
 
         for variable_name, selected_value in variables.items():
             all_options = variable_options.get(variable_name, [selected_value])
 
-            question = await self.generate_question(variable_name, selected_value, all_options)
-            questions.append(question)
+            try:
+                question = await self.generate_question(variable_name, selected_value, all_options)
+                questions.append(question)
+            except (
+                openai.APIConnectionError,
+                openai.AuthenticationError,
+                openai.NotFoundError,
+                openai.PermissionDeniedError,
+            ):
+                # Preserve the service's established endpoint-specific HTTP error mapping.
+                raise
+            except Exception as e:  # noqa: BLE001 - collect every failed variable before rejecting the set
+                self.logger.error("Failed to generate question for '%s': %s", variable_name, e)
+                failures.append(f"{variable_name}: {e}")
+
+        if failures:
+            raise RuntimeError(
+                f"Question generation failed for {len(failures)} of {len(variables)} variable(s), "
+                f"so the sample cannot be fully verified: {'; '.join(failures)}"
+            )
 
         if not questions:
             raise RuntimeError("Failed to generate any questions")

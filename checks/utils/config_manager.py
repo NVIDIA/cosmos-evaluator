@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterable
 import logging
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,71 @@ import yaml
 from utils import bazel
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_check_config(
+    config: dict[str, Any] | None,
+    default_config: dict[str, Any],
+    section_key: str | None = None,
+    required_keys: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Resolve the effective configuration section for a check, applying the shared AV config semantics.
+
+    Every AV checker resolves a caller-supplied config the same way:
+
+    * An omitted (``None``) or empty (``{}``) config resolves to ``default_config``. An empty dict almost always
+      means "just use the defaults", not "run with no configuration".
+    * A non-empty config **replaces** the defaults wholesale — it is never merged over them — so each run is
+      self-describing with no hidden inherited defaults. It must therefore be complete, which is enforced here so
+      an incomplete config fails immediately with a clear message instead of surfacing later as a missing-key
+      crash or, worse, a silently skipped processing stage.
+
+    Args:
+        config: Caller-supplied configuration, or ``None``.
+        default_config: The image defaults, shaped identically to ``config``.
+        section_key: When set, ``config`` and ``default_config`` are dicts keyed by this section name (e.g.
+            ``"av.objects_single_view"``) and the section beneath it is returned. When ``None``, the dicts *are* the
+            section.
+        required_keys: Keys a non-empty caller-supplied section must define. Keys with a documented inline
+            fallback should be omitted; list the ones whose absence would crash or silently disable work.
+
+    Returns:
+        The effective configuration section.
+
+    Raises:
+        ValueError: If a non-empty ``config`` omits ``section_key``, is not a mapping, or omits a required key.
+    """
+    label = section_key or "config"
+    if not config:
+        section = default_config if section_key is None else default_config.get(section_key, {})
+        return dict(section)
+
+    if section_key is None:
+        section = config
+    else:
+        if section_key not in config:
+            raise ValueError(
+                f"Configuration is missing the required '{section_key}' section. A non-empty config replaces the "
+                f"defaults instead of being merged over them, so it must be complete. Omit the config entirely "
+                f"(or send an empty {{}}) to use the defaults."
+            )
+        section = config[section_key]
+
+    if not isinstance(section, dict):
+        # ValueError (not TypeError) is deliberate: this is caller-supplied request data, and the service layer maps
+        # ValueError to HTTP 422. Raising TypeError here would surface a malformed config as a 500 instead.
+        raise ValueError(  # noqa: TRY004
+            f"Configuration section '{label}' must be a mapping, got {type(section).__name__}."
+        )
+
+    missing = [key for key in required_keys if key not in section]
+    if missing:
+        raise ValueError(
+            f"Configuration section '{label}' is missing required key(s): {', '.join(sorted(missing))}. A non-empty "
+            f"config replaces the defaults instead of being merged over them, so it must be complete. Omit the "
+            f"config entirely (or send an empty {{}}) to use the defaults."
+        )
+    return dict(section)
 
 
 class ConfigManager:

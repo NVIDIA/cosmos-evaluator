@@ -30,22 +30,8 @@ from typing import Any
 
 import numpy as np
 
-from checks.utils.coord_transforms import extract_rpy_in_flu, get_object_to_camera_pose
-
-
-def _rdf_position_to_flu(position_rdf: np.ndarray) -> np.ndarray:
-    """Convert a position vector from RDF (Right-Down-Forward) to FLU (Forward-Left-Up).
-
-    RDF: x=right, y=down, z=forward
-    FLU: x=forward, y=left, z=up
-
-    Args:
-        position_rdf: (3,) or (4,) position in RDF coordinates.
-
-    Returns:
-        (3,) position in FLU coordinates [forward, left, up].
-    """
-    return np.array([position_rdf[2], -position_rdf[0], -position_rdf[1]])
+from checks.utils.coord_transforms import extract_rpy_in_flu, get_object_to_camera_pose, rdf_position_to_flu
+from checks.utils.ego_importance import ONCOMING_TOLERANCE_DEG, assign_object_to_lane, is_ego_important, is_oncoming
 
 
 class ImportanceFilter:
@@ -53,7 +39,7 @@ class ImportanceFilter:
     Filters objects based on importance criteria defined in configuration.
 
     This class applies various filters to determine if an object should be processed for correspondence analysis.
-    All spatial checks use the ego-vehicle coordinate frame (FLU) for correct multiview behaviour.
+    All spatial checks use the ego-vehicle coordinate frame (FLU) for correct multiview behavior.
     """
 
     def __init__(self, filter_config: dict[str, Any], logger: logging.Logger | None = None) -> None:
@@ -73,7 +59,8 @@ class ImportanceFilter:
         """Compute importance attributes for an object.
 
         Returns a dict with lane, is_oncoming, distance_m, and is_important. This is called for every visible object;
-        is_important indicates whether the object passes all configured importance filters.
+        is_important indicates whether the object passes all configured importance filters. ``lane`` and
+        ``is_oncoming`` are dynamic-object attributes only ("n/a"/False for static objects, which are uniformly kept).
 
         Args:
             tracked_object: Object data from world model.
@@ -83,43 +70,52 @@ class ImportanceFilter:
         Returns:
             Dict with keys: lane, is_oncoming, distance_m, is_important.
         """
-        # Static objects: always important, no spatial attributes
+        # Static objects: always important (allow_all_static_objects) and no lane/oncoming reasoning — but still report
+        # the GT ego ground-plane distance so distance-based report breakdowns work for every object. The distance is
+        # the loader-recorded ``ego_distance_m`` (RdsDataLoader.get_object_data_for_frame), so it is computed once at
+        # load time rather than here; objects without a centroid pose (lanelines, road boundaries) carry ``None``.
         if tracked_object.get("is_static", True) and self.config.get("allow_all_static_objects", True):
-            return {"lane": "n/a", "is_oncoming": False, "distance_m": 0.0, "is_important": True}
+            return {
+                "lane": "n/a",
+                "is_oncoming": False,
+                "distance_m": tracked_object.get("ego_distance_m"),
+                "is_important": True,
+            }
 
-        # Objects without centroid: can't compute spatial attributes
+        # Objects without centroid: can't compute spatial attributes (distance None -> excluded from distance stats)
         if not hasattr(tracked_object["geometry"], "object_to_world_pose"):
-            return {"lane": "unknown", "is_oncoming": False, "distance_m": 0.0, "is_important": False}
+            return {"lane": "unknown", "is_oncoming": False, "distance_m": None, "is_important": False}
 
-        # Compute position in ego FLU frame
+        # Compute position in ego FLU frame (used for lane assignment + oncoming reasoning). The ego ground-plane
+        # distance itself is the loader-recorded ``ego_distance_m`` — the same value this FLU position would give
+        # (sqrt(forward^2 + lateral^2) == the geometry's ego_ground_distance_m) — so distance has one source of truth.
         object_to_ego_rdf = get_object_to_camera_pose(tracked_object["geometry"], ego_pose)
-        ego_position_flu = _rdf_position_to_flu(object_to_ego_rdf[:3, 3])
+        ego_position_flu = rdf_position_to_flu(object_to_ego_rdf[:3, 3])
 
-        # Compute attributes
-        forward = float(ego_position_flu[0])
-        lateral = float(ego_position_flu[1])
-        distance_m = float(np.sqrt(forward**2 + lateral**2))
+        distance_m = tracked_object.get("ego_distance_m")
 
         object_type = str(tracked_object.get("object_type", "unknown"))
         lane = self._assign_object_to_lane(ego_position_flu, object_type)
 
-        is_oncoming = False
+        # Named ``oncoming`` so it does not shadow the shared ``is_oncoming`` predicate imported above.
+        oncoming = False
         if self.config.get("skip_oncoming_obstacles", True):
-            is_oncoming = self._is_oncoming(object_to_ego_rdf, track_id)
+            oncoming = self._is_oncoming(object_to_ego_rdf, track_id)
 
-        # Determine is_important using the same filter logic as before
-        distance_threshold = self.config.get("distance_threshold_m", float("inf"))
-        within_distance = distance_m <= distance_threshold
-
-        relevant_lanes = self.config.get("relevant_lanes", [])
-        in_relevant_lane = (not relevant_lanes) or (lane in relevant_lanes)
-
-        is_important = within_distance and (not is_oncoming) and in_relevant_lane
+        # Composed in checks.utils.ego_importance, which is also what anything predicting this verdict without
+        # being able to call the filter reads — see that module for why the rules live outside this class.
+        is_important = is_ego_important(
+            distance_m,
+            self.config.get("distance_threshold_m", float("inf")),
+            lane,
+            self.config.get("relevant_lanes", []),
+            oncoming,
+        )
 
         return {
             "lane": lane,
-            "is_oncoming": is_oncoming,
-            "distance_m": round(distance_m, 2),
+            "is_oncoming": oncoming,
+            "distance_m": distance_m,
             "is_important": is_important,
         }
 
@@ -142,8 +138,11 @@ class ImportanceFilter:
         attrs = self.get_importance_attributes(tracked_object, ego_pose, track_id)
 
         if not attrs["is_important"]:
-            # Build reason string matching old format
-            if attrs["distance_m"] > self.config.get("distance_threshold_m", float("inf")):
+            # Build reason string matching old format. distance_m is None for objects without a centroid pose
+            # (lanelines, road boundaries); guard the numeric comparison so those fall through to the other reasons
+            # instead of raising on ``None > float``.
+            distance_m = attrs["distance_m"]
+            if distance_m is not None and distance_m > self.config.get("distance_threshold_m", float("inf")):
                 reason = f"distance_threshold_m ({self.config.get('distance_threshold_m')}m)"
             elif attrs["is_oncoming"]:
                 reason = "skip_oncoming_obstacles (enabled)"
@@ -167,24 +166,23 @@ class ImportanceFilter:
         Returns:
             True if object is oncoming, False otherwise.
         """
-        # Extract yaw in FLU from the ego-frame rotation
+        # Extract yaw in FLU from the ego-frame rotation, then apply the shared oncoming test
+        # (checks.utils.ego_importance), which normalizes the angle and owns the tolerance.
         _, _, yaw = extract_rpy_in_flu(object_to_ego_rdf[:3, :3])
         yaw_degrees = (yaw * 180 / np.pi + 360) % 360
 
-        # Check if yaw is close to 180 degrees (oncoming)
-        tolerance = 30
-        is_oncoming = abs(yaw_degrees - 180) <= tolerance
+        oncoming = is_oncoming(yaw_degrees)
 
         if self.logger:
             self.logger.debug(
                 "Oncoming check: Track %s, yaw=%.1f°, tolerance=±%s°, is_oncoming=%s",
                 track_id,
                 yaw_degrees,
-                tolerance,
-                is_oncoming,
+                ONCOMING_TOLERANCE_DEG,
+                oncoming,
             )
 
-        return is_oncoming
+        return oncoming
 
     def _is_in_relevant_lanes(
         self, ego_position_flu: np.ndarray, tracked_object: dict[str, Any], track_id: int | str
@@ -239,31 +237,10 @@ class ImportanceFilter:
         Returns:
             Lane assignment: "ego", "left", "right", or "unknown".
         """
-        LANE_WIDTH_M = 3.0
-        HALF_LANE_WIDTH_M = LANE_WIDTH_M / 2.0
-        MARGIN_BAND_M = 0.0
-
-        # Lateral position: positive = left of ego in FLU
-        lateral_position = float(ego_position_flu[1])
-
-        # Use tighter lateral bands for pedestrians/riders to avoid classifying sidewalk as lanes
-        obj_type_norm = object_type.lower()
-        if obj_type_norm in {"pedestrian", "person"}:
-            MARGIN_BAND_M = 0.5
-
-        if abs(lateral_position) < HALF_LANE_WIDTH_M:
-            return "ego"
-        elif (
-            lateral_position > HALF_LANE_WIDTH_M and lateral_position < LANE_WIDTH_M + HALF_LANE_WIDTH_M + MARGIN_BAND_M
-        ):
-            return "left"
-        elif (
-            lateral_position < -HALF_LANE_WIDTH_M
-            and lateral_position > -LANE_WIDTH_M - HALF_LANE_WIDTH_M - MARGIN_BAND_M
-        ):
-            return "right"
-        else:
-            return "unknown"
+        # Lateral position: positive = left of ego in FLU. The bands themselves (and the wider one pedestrians
+        # and riders get, so a sidewalk does not read as a lane) live in checks.utils.ego_importance, shared so
+        # that a caller predicting this verdict cannot drift from the assignment made here.
+        return assign_object_to_lane(float(ego_position_flu[1]), object_type)
 
     def _is_within_distance(self, ego_position_flu: np.ndarray, track_id: int | str) -> bool:
         """

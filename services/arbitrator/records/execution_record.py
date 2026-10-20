@@ -32,10 +32,15 @@ class ExecutionRecord:
     Lifecycle (matches ``arbitrator_executions.status``):
 
     - ``save()`` — INSERT default ``status='queued'``.
-    - ``dispatched()`` — flip to ``in_progress`` once the first checker has
-      accepted a job from this request.
+    - ``in_progress()`` — flip to ``in_progress`` once a pod is first seen holding a job from this request.
     - ``complete()`` / ``fail()`` — terminal updates with response payload and
       duration.
+
+    ``claimed_by`` names the arbitrator replica orchestrating the request, and every write this record makes carries it
+    as a predicate. The aggregation lives in one replica's memory, so if that replica stops renewing its lease another
+    adopts the request and rebuilds it; the predicate is what stops the original from later writing its now-stale
+    aggregation over the adopter's. A record without a ``claimed_by`` writes unfenced and is never adopted, which is
+    the right behavior for a caller that is not an arbitrator replica.
     """
 
     api_client: ApiClient
@@ -44,7 +49,12 @@ class ExecutionRecord:
     version: str
     commit_sha: str
     metadata: dict[str, Any] | None = None
+    claimed_by: str | None = None
+    lease_seconds: float | None = None
     request_id: int | None = field(default=None, init=False)
+    # Set once a fenced write comes back empty. From then on this record is a bystander: it keeps no claim and must
+    # not attempt further writes, because the replica that adopted the request owns the outcome.
+    adopted_away: bool = field(default=False, init=False)
     _start_time: float = field(default_factory=time.monotonic, init=False)
 
     def _duration_ms(self) -> int:
@@ -59,6 +69,8 @@ class ExecutionRecord:
                 version=self.version,
                 commit_sha=self.commit_sha,
                 metadata=self.metadata,
+                claimed_by=self.claimed_by,
+                lease_seconds=self.lease_seconds,
             )
         except Exception:
             logger.exception("Failed to create execution record")
@@ -69,13 +81,20 @@ class ExecutionRecord:
                 return True
             return False
 
-    async def dispatched(self) -> None:
+    def stand_down(self) -> None:
+        """Give up the right to write this row, because its outcome is no longer this replica's to record.
+
+        Called when a renewal pass finds the claim gone. Idempotent, and deliberately not a database call: whoever holds
+        the row now is the only one entitled to write it, so the correct action here is purely local -- stop trying.
+        """
+        self.adopted_away = True
+
+    async def in_progress(self) -> None:
         """Flip status from 'queued' to 'in_progress'.
 
-        Fires once per request when the first checker has accepted any of
-        this request's jobs. Sets only ``status``; ``response_json`` /
-        ``duration_ms`` are left unchanged so the row reflects the
-        in-progress state without a placeholder response.
+        Fires once per request, when a pod is first seen holding any of this request's jobs. Sets only ``status``;
+        ``response_json`` / ``duration_ms`` are left unchanged so the row reflects the in-progress state without a
+        placeholder response.
         """
         await self._update_status("in_progress", response_json=None, duration_ms=None)
 
@@ -105,13 +124,28 @@ class ExecutionRecord:
                 self.client_id,
             )
             return
+        if self.adopted_away:
+            logger.warning(
+                "Not writing status '%s' for execution %s: this replica was superseded and its state is stale",
+                status,
+                self.request_id,
+            )
+            return
         try:
-            await self.api_client.update_execution(
+            held = await self.api_client.update_execution(
                 request_id=self.request_id,
                 status=status,
                 response_json=response_json,
                 duration_ms=duration_ms,
+                claimed_by=self.claimed_by,
             )
-            logger.debug("Updated execution record %s to status: %s", self.request_id, status)
         except Exception:
             logger.exception("Failed to update execution record %s", self.request_id)
+            return
+        if not held:
+            self.adopted_away = True
+            logger.warning(
+                "Execution %s is no longer claimed by this replica; discarding the '%s' update", self.request_id, status
+            )
+            return
+        logger.debug("Updated execution record %s to status: %s", self.request_id, status)

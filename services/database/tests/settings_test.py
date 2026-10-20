@@ -15,6 +15,7 @@
 
 """Unit tests for the client-agnostic services.database.settings base."""
 
+import os
 import unittest
 from unittest.mock import patch
 
@@ -44,6 +45,43 @@ class TestDefaults(unittest.TestCase):
     def test_default_db_config_is_empty_dict(self) -> None:
         s = _make_settings()
         self.assertEqual(s.db_config, {})
+
+    def test_worker_keys_default_to_empty(self) -> None:
+        s = _make_settings()
+        self.assertEqual(s.worker_keys, [])
+
+
+class TestWorkerKeysFromEnvironment(unittest.TestCase):
+    """Tests for parsing DATABASE_WORKER_KEYS out of the environment.
+
+    These go through the env source rather than init kwargs on purpose: pydantic-settings decodes collection-typed
+    fields inside that source, so a field validator alone cannot make a bare or comma-separated value loadable.
+    """
+
+    @staticmethod
+    def _from_env(raw: str) -> list[str]:
+        with patch.dict(os.environ, {"DATABASE_WORKER_KEYS": raw}):
+            return Settings().worker_keys
+
+    def test_a_single_bare_key_loads_as_one_key(self) -> None:
+        self.assertEqual(self._from_env("kFuTX2ntsyPPMBbmZ9EM8w"), ["kFuTX2ntsyPPMBbmZ9EM8w"])
+
+    def test_a_comma_separated_pair_loads_as_two_keys(self) -> None:
+        self.assertEqual(self._from_env("outgoing-key,incoming-key"), ["outgoing-key", "incoming-key"])
+
+    def test_surrounding_whitespace_and_empty_entries_are_dropped(self) -> None:
+        self.assertEqual(self._from_env("  first , , second  ,"), ["first", "second"])
+
+    def test_a_json_array_loads_as_its_elements(self) -> None:
+        self.assertEqual(self._from_env('["first", "second"]'), ["first", "second"])
+
+    def test_an_empty_value_loads_as_no_keys(self) -> None:
+        self.assertEqual(self._from_env(""), [])
+
+    def test_a_malformed_json_array_is_reported_against_the_field(self) -> None:
+        with self.assertRaises(ValidationError) as ctx:
+            self._from_env('["unterminated')
+        self.assertIn("worker_keys", str(ctx.exception))
 
 
 class TestDbConfigInjection(unittest.TestCase):
