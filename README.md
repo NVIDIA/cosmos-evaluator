@@ -6,13 +6,14 @@ This document will show you how to get started with running the different checke
 
 ## What's Included
 
-This release includes three evaluation checks and the service framework to run them:
+This release includes four evaluation checks and the service framework to run them:
 
 | Check | What It Does |
 |-------|-------------|
-| **Hallucination Check** | This checker looks for hallucinated movement in an augmented video. It compares movement masks between original and augmented videos, and detects new hallucinated moving objects, or removed moving objects in the augmented video. |
-| **Objects Check** | Evaluates object detection correspondence between world model ground truth and generated video. Scores how well objects (vehicles, pedestrians, infrastructure) in the generated video match their expected positions. |
-| **Attribute Verification Check** | Uses a Vision-Language Model to verify that the augmented video contains certain attributes using a LLM question-and-answer based approach. |
+| [**Hallucination Check**](docs/checks/hallucination.md) | Looks for hallucinated or removed movement by comparing motion masks in original and augmented videos. |
+| [**Objects Check**](docs/checks/objects.md) | Evaluates whether objects in a generated video correspond to their expected ground-truth positions. |
+| [**Attribute Verification Check**](docs/checks/attribute_verification.md) | Uses language and vision-language models to verify requested scene attributes. |
+| [**Physical Plausibility Check**](docs/checks/physical_plausibility.md) | Uses temporal video representations to score whether motion in a generated video is physically plausible. |
 
 All checks are available as **REST API microservices** using the included service framework. They can also be used programmatically via their Python APIs. Advanced users can build custom checks on top of the framework.
 
@@ -31,3 +32,5 @@ Other documentation for this repository may be found under the docs/ directory.
 ## License and Contributions
 
 The Cosmos Evaluator is licensed under the Apache 2.0 license. This project is currently not accepting contributions.
+
+The third-party software and model materials redistributed in this repository, together with their copyright notices and licenses, are listed in [NOTICE](NOTICE). Software that the build downloads instead of shipping is described in [DISCLAIMER](DISCLAIMER).

@@ -17,6 +17,7 @@
 
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,8 @@ import torch
 
 from checks.objects.single_view.object_processor_dynamic import ObjectProcessorDynamic
 from checks.objects.single_view.seg_mask_cache import SegMaskCache
+from checks.utils.frame_rates import OBJECT_CHECK_FPS, ObjectCheckTimeline
+from utils.cancellation import ProcessingCancelled
 
 
 class TestObjectProcessorDynamic(unittest.TestCase):
@@ -110,38 +113,43 @@ class TestObjectProcessorDynamic(unittest.TestCase):
         p.seg_model.process_frame.return_value = MagicMock()
         p.seg_model.resize_masks.return_value = MagicMock()
 
-        # Build a dataloader of 3 frames
+        # A 10 fps camera video: one video frame per object-check step, so 3 frames give 3 steps addressing RDS
+        # indices 0, 3 and 6.
         video_dataloader = [MagicMock(), MagicMock(), MagicMock()]
-        camera_poses = [np.eye(4) for _ in range(3)]
+        camera_poses = {i: np.eye(4) for i in range(7)}
         data_loader = MagicMock()
         data_loader.CAMERA_RESCALED_RESOLUTION_HEIGHT = 480
         data_loader.CAMERA_RESCALED_RESOLUTION_WIDTH = 640
         data_loader.object_count = 10
 
-        # Provide objects only for mapped indices 0 and 2; 1 has none (skip)
-        # data_loader.get_object_data_for_frame(idx, include_static=False) is used for skipping
+        # Objects exist at RDS indices 0 and 6 (steps 0 and 2); step 1 (index 3) has none and must be skipped.
         def get_object_data_side_effect(idx: int, include_static: bool = False) -> dict:
-            objects_by_frame: dict[int, dict] = {0: {"t": {}}, 2: {"t": {}}}
+            objects_by_frame: dict[int, dict] = {0: {"t": {}}, 6: {"t": {}}}
             return objects_by_frame.get(idx, {})
 
         data_loader.get_object_data_for_frame.side_effect = get_object_data_side_effect
 
-        results = p._init_results_container(total_video_frames=len(video_dataloader))
+        timeline = ObjectCheckTimeline.build(
+            camera_video_fps=10.0, camera_frame_count=len(video_dataloader), pose_frame_count=7
+        )
+        self.assertEqual(timeline.num_steps, 3)
+
+        results = p._init_results_container(total_video_frames=timeline.num_steps)
         track_output_agg: dict[int, dict] = {}
         score_matrix, _importance_matrix, skipped = p._process_frames_dynamic(
             video_dataloader=video_dataloader,
             camera_poses=camera_poses,
             camera_model=MagicMock(),
             data_loader=data_loader,
-            target_fps=30.0,
-            video_fps=30.0,
-            trial_frames=None,
+            timeline=timeline,
             results=results,
             track_output_agg=track_output_agg,
         )
         self.assertEqual(skipped, 1)
-        self.assertIn(0, results["processed_frame_ids"])  # first frame processed
-        self.assertIn(2, results["processed_frame_ids"])  # third frame processed
+        # Rows and processed ids are object-check steps, not source video frames.
+        self.assertIn(0, results["processed_frame_ids"])
+        self.assertIn(2, results["processed_frame_ids"])
+        self.assertNotIn(1, results["processed_frame_ids"])
         self.assertFalse(np.isnan(score_matrix[0, 2]))
         self.assertTrue(np.isnan(score_matrix[1, 2]))
 
@@ -154,8 +162,10 @@ class TestObjectProcessorDynamic(unittest.TestCase):
 
         # Mock loader
         loader = MagicMock()
-        loader.get_camera_poses.return_value = [np.eye(4) for _ in range(2)]
-        loader.get_camera_intrinsics.return_value = MagicMock()
+        camera_poses = {i: np.eye(4) for i in range(4)}
+        loader.load_camera_data.return_value = (camera_poses, MagicMock())
+        loader.load_ego_poses.return_value = camera_poses
+        loader.all_dynamic_objects = {0: {}, 3: {}}
         loader.CAMERA_RESCALED_RESOLUTION_HEIGHT = 480
         loader.CAMERA_RESCALED_RESOLUTION_WIDTH = 640
         loader.object_count = 10
@@ -165,6 +175,8 @@ class TestObjectProcessorDynamic(unittest.TestCase):
         p.seg_model = MagicMock()
         mock_video_dataloader = [MagicMock(), MagicMock()]
         mock_dataset = MagicMock()
+        mock_dataset.number_frames = len(mock_video_dataloader)
+        mock_dataset.frames_per_second = 10.0
         p.seg_model.get_video_dataloader.return_value = (mock_video_dataloader, mock_dataset)
 
         # Ensure processing returns a score for first frame only
@@ -182,6 +194,87 @@ class TestObjectProcessorDynamic(unittest.TestCase):
         )
         self.assertIn("processed_frames", res)
         self.assertIn("score_matrix", res)
+        # total_video_frames is the source-video axis (what the persisted schema documents and what every result
+        # consumer reads); the evaluation length is reported separately.
+        self.assertEqual(res["total_video_frames"], len(mock_video_dataloader))
+        self.assertEqual(res["total_evaluation_steps"], 2)
+        self.assertEqual(res["evaluation_fps"], OBJECT_CHECK_FPS)
+        p.seg_model.release_arena_memory.assert_called_once_with()
+
+    @patch("checks.objects.single_view.object_processor_dynamic.SegHelper")
+    @patch("checks.objects.single_view.object_processor_base.RdsDataLoader")
+    def test_process_clip_releases_arena_memory_when_the_frame_loop_fails(
+        self, mock_loader_cls: MagicMock, _mock_seg: MagicMock
+    ) -> None:
+        """A job that aborts mid-clip strands its arena regions just as a finished one does, so it releases them too."""
+        p = ObjectProcessorDynamic(
+            clip_id=self.clip_id, output_dir=self.temp_dir, config=self.config, model_device="cpu"
+        )
+
+        loader = MagicMock()
+        camera_poses = {i: np.eye(4) for i in range(4)}
+        loader.load_camera_data.return_value = (camera_poses, MagicMock())
+        loader.load_ego_poses.return_value = camera_poses
+        loader.all_dynamic_objects = {0: {}, 3: {}}
+        loader.CAMERA_RESCALED_RESOLUTION_HEIGHT = 480
+        loader.CAMERA_RESCALED_RESOLUTION_WIDTH = 640
+        mock_loader_cls.return_value = loader
+
+        p.seg_model = MagicMock()
+        mock_dataset = MagicMock(number_frames=2, frames_per_second=10.0)
+        p.seg_model.get_video_dataloader.return_value = ([MagicMock(), MagicMock()], mock_dataset)
+        p.profiler = MagicMock()
+
+        with (
+            patch.object(p, "_process_frames_dynamic", side_effect=RuntimeError("Available memory of 16920064")),
+            self.assertRaisesRegex(RuntimeError, "Available memory of 16920064"),
+        ):
+            p.process_clip(
+                input_data="/data",
+                clip_id="c1",
+                camera_name="front",
+                video_path="/vid.mp4",
+                output_dir=self.temp_dir,
+            )
+
+        p.seg_model.release_arena_memory.assert_called_once_with()
+
+    @patch("checks.objects.single_view.object_processor_dynamic.SceneRasterizer")
+    @patch("checks.objects.single_view.object_processor_base.RdsDataLoader")
+    def test_process_clip_cancels_before_video_dataset_build(
+        self, mock_loader_cls: MagicMock, _mock_rasterizer: MagicMock
+    ) -> None:
+        """An already-cancelled request aborts right after data loading, before the prologue's expensive stages.
+
+        Asserting only that ``ProcessingCancelled`` is raised would still pass if the checkpoint sat at the first
+        per-frame loop, so pin the position: building the video dataset must never happen.
+        """
+        p = ObjectProcessorDynamic(
+            clip_id=self.clip_id, output_dir=self.temp_dir, config=self.config, model_device="cpu"
+        )
+
+        loader = MagicMock()
+        loader.load_camera_data.return_value = ({0: np.eye(4)}, MagicMock())
+        loader.load_ego_poses.return_value = {0: np.eye(4)}
+        mock_loader_cls.return_value = loader
+
+        p.seg_model = MagicMock()
+        p.profiler = MagicMock()
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+
+        with self.assertRaises(ProcessingCancelled):
+            p.process_clip(
+                input_data="/data",
+                clip_id="c1",
+                camera_name="front",
+                video_path="/vid.mp4",
+                output_dir=self.temp_dir,
+                cancel_event=cancel_event,
+            )
+
+        p.seg_model.get_video_dataloader.assert_not_called()
 
     @patch("checks.objects.single_view.object_processor_dynamic.SceneRasterizer")
     @patch("checks.objects.single_view.object_processor_dynamic.extract_rpy_in_flu", return_value=(0.0, 0.0, 0.0))

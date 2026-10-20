@@ -1,11 +1,13 @@
 # Response Formatters
 
-Response formatters for HTTP APIs, providing standardized ways to format and return responses in different formats (e.g., JSON, streaming NDJSON).
+Response formatters for HTTP APIs, providing standardized ways to format and return responses.
 
 | Name                        | Description                                                                                 |
 |-----------------------------|---------------------------------------------------------------------------------------------|
 | [**JsonResponseFormatter**](#jsonresponseformatter)    | Formats responses as standard JSON objects, with options for pretty-printing and timestamps.|
-| [**StreamingResponseFormatter**](#streamingresponseformatter) | Formats responses as newline-delimited JSON (NDJSON) for efficient streaming of large or incremental data. Supports chunking and optional metadata. |
+
+Every formatter here returns a complete response body; none of them stream. A service that needs to stream owns its own
+event helpers alongside its handler.
 
 ## JsonResponseFormatter
 
@@ -97,152 +99,6 @@ formatter.format_paginated_response(
 # Long-running operation progress
 await formatter.format_progress(25.0, "Analyzing data...")
 await formatter.format_progress(100.0, "Complete!")
-```
-
-## StreamingResponseFormatter
-
-The `StreamingResponseFormatter` enables efficient streaming of large datasets, real-time data, and progressive responses using NDJSON, Server-Sent Events, and chunked transfers.
-
-### Quick Start
-
-```python
-from services.framework.response_formatters.streaming_response_formatter import StreamingResponseFormatter
-
-# Create formatter
-formatter = StreamingResponseFormatter()
-
-# Stream list data
-response = await formatter.format_success([
-    {"id": 1, "name": "Item 1"},
-    {"id": 2, "name": "Item 2"},
-    {"id": 3, "name": "Item 3"}
-])
-# Returns: StreamingResponse with NDJSON format
-
-# Stream async generator
-async def data_generator():
-    for i in range(1000):
-        yield {"batch": i, "data": f"item_{i}"}
-
-response = await formatter.format_success(data_generator())
-```
-
-### Configuration Options
-
-```python
-# Default configuration
-formatter = StreamingResponseFormatter()
-
-# Custom configuration
-formatter = StreamingResponseFormatter(
-    chunk_size=2048,           # Larger chunks
-    include_metadata=False,    # No metadata chunks
-    newline_delimited=False    # No newlines between chunks
-)
-```
-
-### Streaming Types
-
-#### NDJSON Data Streaming
-```python
-# List data
-data = [{"user": i} for i in range(1000)]
-response = await formatter.format_success(data)
-
-# Async generator
-async def user_stream():
-    async for user in database.stream_users():
-        yield {"id": user.id, "name": user.name}
-
-response = await formatter.format_success(user_stream())
-```
-
-#### Server-Sent Events (SSE)
-```python
-# Real-time notifications
-async def notification_stream():
-    while True:
-        notification = await get_next_notification()
-        yield {"type": "notification", "data": notification}
-
-response = await formatter.format_server_sent_events(
-    notification_stream(),
-    event_type="notification",
-    retry_ms=5000
-)
-```
-
-#### File Streaming
-```python
-# Stream large files
-response = await formatter.format_chunked_file(
-    file_path="/path/to/large_file.json",
-    content_type="application/json"
-)
-```
-
-#### Log Streaming
-```python
-# Real-time logs
-async def log_stream():
-    async for log_line in tail_log_file("/var/log/app.log"):
-        yield log_line
-
-response = await formatter.format_log_stream(
-    log_stream(),
-    filter_level="ERROR"  # Only ERROR logs
-)
-```
-
-#### Progress Streaming
-```python
-# Real-time progress updates
-response = await formatter.format_progress(45.0, "Processing batch 45/100")
-```
-
-### Stream Structure
-
-The streaming formatter creates structured NDJSON with the following chunk types:
-
-```json
-{"type": "metadata", "metadata": {"source": "api", "version": "1.0"}}
-{"type": "start", "timestamp": "2025-01-01T12:00:00"}
-{"type": "data", "data": {"id": 1}, "sequence": 0}
-{"type": "data", "data": {"id": 2}, "sequence": 1}
-{"type": "end", "total_chunks": 2, "timestamp": "2025-01-01T12:00:05"}
-```
-
-### Advanced Features
-
-#### Custom Metadata
-```python
-response = await formatter.format_success(
-    data_stream,
-    metadata={"query": "search", "total_estimated": 10000}
-)
-```
-
-#### Error Handling in Streams
-```python
-# Errors fall back to JSON responses
-response = await formatter.format_error(
-    Exception("Stream failed"),
-    status_code=500
-)
-# Returns: JSONResponse (not streaming)
-```
-
-#### Mixed Content Types
-```python
-# The formatter handles various data types
-mixed_data = [
-    "string",
-    42,
-    {"object": True},
-    [1, 2, 3],
-    None
-]
-response = await formatter.format_success(mixed_data)
 ```
 
 ## Adding New Response Formatters

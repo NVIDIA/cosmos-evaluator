@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
-
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
@@ -134,7 +132,7 @@ class StorageProvider(Protocol):
             *parts: Path-like segments, in order from outer-most to inner-most. ``None`` and empty strings are skipped.
 
         Returns:
-            A normalised key prefix (e.g. ``"foo/bar/"`` for object stores or ``"/tmp/output/foo/bar/"`` for an
+            A normalized key prefix (e.g. ``"foo/bar/"`` for object stores or ``"/tmp/output/foo/bar/"`` for an
             absolute filesystem target), or ``""`` if all parts were empty.
         """
         ...

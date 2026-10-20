@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
@@ -22,7 +21,10 @@ py_test(
     data = ["//checks/sample_data:augmented_mp4"],
     deps = [
         "//checks/attribute_verification:processor",
-        requirement("numpy"),
+        "//checks/attribute_verification:question_generator",
+        "//checks/attribute_verification:vlm_verifier",
+        "//utils:cancellation",
+        "@pypi//openai",
     ],
 )
 
@@ -37,7 +39,7 @@ py_test(
         "//checks/attribute_verification:processor",
         "//checks/attribute_verification:run",
         "//utils:bazel",
-        requirement("pyyaml"),
+        "@pypi//pyyaml",
     ],
 )
 
@@ -50,11 +52,17 @@ py_test(
 py_test(
     name = "question_generator_test",
     srcs = ["question_generator_test.py"],
-    deps = ["//checks/attribute_verification:question_generator"],
+    deps = [
+        "//checks/attribute_verification:question_generator",
+        "@pypi//openai",
+    ],
 )
 
 py_test(
     name = "vlm_verifier_test",
     srcs = ["vlm_verifier_test.py"],
-    deps = ["//checks/attribute_verification:vlm_verifier"],
+    deps = [
+        "//checks/attribute_verification:vlm_verifier",
+        "@pypi//openai",
+    ],
 )

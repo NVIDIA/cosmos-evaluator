@@ -1,6 +1,7 @@
 # Attribute Verification
 
-This module verifies whether key scene attributes in an augmented video match the expected values configured in `cosmos_evaluator.yaml` by generating multiple-choice questions with an LLM and answering them with a VLM.
+This module verifies whether key attributes in augmented image or video media match the expected values configured in
+`cosmos_evaluator.yaml`. It generates multiple-choice questions with an LLM and answers them with a VLM.
 
 ## Architecture
 
@@ -10,7 +11,7 @@ The system is built with a modular design consisting of several core components:
 
 - **`processor.py`**: `AttributeVerificationProcessor` - Orchestrates question generation, VLM verification, and summary scoring.
 - **`question_generator.py`**: `LLMQuestionGenerator` - Generates one or more multiple-choice verification questions from configured variables/options.
-- **`vlm_verifier.py`**: `VLMVerifier` - Answers generated questions against the video and reports pass/fail per check.
+- **`vlm_verifier.py`**: `VLMVerifier` - Answers questions against an image or sampled video frames.
 - **`run.py`**: CLI entry point that wires argument parsing, configuration, and results.
 
 ### Entry Point
@@ -23,7 +24,9 @@ The system is built with a modular design consisting of several core components:
 
 - Create a new `.env` file in the `checks/attribute_verification` directory based on `.env.example`.
 - Ensure your multistorage credentials can access the target `--augmented-video-path`.
-- Ensure valid LLM/VLM endpoint and API key configuration is available via environment/config.
+- Set `LLM_API_KEY` for question generation and `VLM_API_KEY` for visual verification when the configured endpoints
+  require authentication. A custom endpoint may instead name its credential with `api_key_env`; the legacy shared
+  `BUILD_NVIDIA_API_KEY` remains a compatibility fallback.
 
 ### Command Line Interface
 
@@ -36,7 +39,7 @@ options:
   -h, --help            show this help message and exit
   --clip-id CLIP_ID     Clip ID for processing
   --augmented-video-path AUGMENTED_VIDEO_PATH
-                        Path to the augmented video file
+                        Path to the augmented image or video
   --config CONFIG       Configuration file name (without .yaml extension) (default: cosmos_evaluator)
   --config-dir CONFIG_DIR
                         Path to the configuration directory
@@ -58,22 +61,25 @@ dazel run --auto_output_filter=none //checks/attribute_verification:run -- --aug
 - **Modular Design**: Clear separation between question generation, verification, and orchestration.
 - **Configuration Management**: Uses `cosmos_evaluator.yaml` for selected variables, options, prompts, and model settings.
 - **Comprehensive Logging**: Progress and per-check diagnostics with configurable verbosity.
-- **Structured Results**: Produces clip-level pass/fail plus detailed per-variable checks.
+- **Curated or generated choices**: Constrains answers to configured options, or lets the LLM create distractors.
+- **Fixed questions and reasoning**: Supports additional configured MCQs with optional brief explanations.
+- **Image and multi-frame video evidence**: Sends images directly or evenly samples configured frames from a video.
+- **Structured Results**: Separates incorrect verdicts from checks that could not obtain a VLM verdict.
 
 ## Processing Pipeline
 
-1. **Input Validation**: Validate that the augmented video URI exists and is accessible.
+1. **Input Validation**: Validate that the augmented media URI exists and is accessible.
 2. **Config Loading**: Load `metropolis.attribute_verification` configuration from `cosmos_evaluator.yaml`.
-3. **Question Generation (LLM)**: Generate verification questions for configured selected variables.
-4. **Question Answering (VLM)**: Ask each question against the input video and compare predicted vs expected answer.
-5. **Summary Computation**: Aggregate totals (`total_checks`, `passed_checks`, `failed_checks`) and compute overall pass/fail.
+3. **Question Generation (LLM)**: Generate and repair questions for non-excluded variables, then append valid fixed questions.
+4. **Question Answering (VLM)**: Ask each question against the image or sampled video frames.
+5. **Summary Computation**: Aggregate `passed_checks`, `failed_checks`, and `errored_checks` and compute overall pass/fail.
 6. **Result Serialization**: Write JSON results to `{clip_id}.attribute_verification.results.json`.
 
 ## Output
 
 - **Overall Pass/Fail**: `true` if all checks pass, otherwise `false`.
-- **Summary**: Total checks and pass/fail counts.
-- **Per-check Details**: Variable/value, question/options, expected answer, VLM answer, pass/fail, and optional error.
+- **Summary**: Total, passed, failed, and errored checks. A run with no valid questions fails with `no_questions`.
+- **Per-check Details**: Variable/value, question/options, expected and VLM answers, optional reasoning, and optional error.
 - **JSON Results**: Saved to `{clip_id}.attribute_verification.results.json`.
 
 ### Console Output Example
@@ -90,6 +96,7 @@ When configured successfully, the CLI also prints:
 - `Total checks: <int>`
 - `Passed checks: <int>`
 - `Failed checks: <int>`
+- `Errored checks: <int>`
 - A `Checks:` section with one line per verified variable.
 
 ### JSON Results Format
@@ -101,7 +108,9 @@ When configured successfully, the CLI also prints:
   "summary": {
     "total_checks": 2,
     "passed_checks": 2,
-    "failed_checks": 0
+    "failed_checks": 0,
+    "errored_checks": 0,
+    "reason": null
   },
   "checks": [
     {
@@ -113,11 +122,14 @@ When configured successfully, the CLI also prints:
         "B": "rainy"
       },
       "expected_answer": "A",
+      "request_reasoning": false,
       "vlm_answer": "A",
+      "vlm_reasoning": null,
       "passed": true,
       "error": null
     }
-  ]
+  ],
+  "duration_seconds": 1.25
 }
 ```
 

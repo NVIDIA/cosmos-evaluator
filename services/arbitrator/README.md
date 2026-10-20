@@ -50,7 +50,8 @@ orchestration components fit together), see the [Orchestration Layer guide](../.
 
 - `inputs.augmented_video_urls` (object, required): camera stream id → augmented video URL. At least one entry;
   drives per-camera fan-out.
-- `inputs.rds_hq_url` (string): RDS-HQ dataset archive. Required only when `av.objects_single_view` is in the queue.
+- `inputs.rds_hq_url` (string): RDS-HQ dataset archive. Required only when a checker that opens the dataset is in the
+  resolved queue — `av.objects_single_view` here; subclasses widen the set via `_rds_hq_required_by`.
 - `inputs.world_model_video_urls` (optional object): per-camera world-model video for the Objects static (CWIP)
   check. Cameras without an entry are skipped (no shared fallback).
 - `inputs.original_video_urls` (optional object): per-camera reference video for the Hallucination check. Cameras

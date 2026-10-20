@@ -13,20 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
     name = "pe_configs_test",
     srcs = ["pe_configs_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules",
-        "//checks/utils/models/cwip/modules/configs/defaults:configs",
-        "//checks/utils/models/cwip/visualization:world_model_utils",
-        requirement("torch"),
-        requirement("attrs"),
-        requirement("timm"),
-        requirement("einops"),
+        "//checks/utils/models/cwip/modules:parallel_pe",
+        "//checks/utils/models/cwip/modules/configs/defaults:pe_configs",
+        "@pypi//attrs",
+        "@pypi//torch",
     ],
 )
 
@@ -34,8 +30,8 @@ py_test(
     name = "model_test",
     srcs = ["model_test.py"],
     deps = [
-        "//checks/utils/models/cwip/modules/configs/defaults:configs",
-        requirement("attrs"),
-        requirement("omegaconf"),
+        "//checks/utils/models/cwip/modules/configs/defaults:model",
+        "@pypi//attrs",
+        "@pypi//omegaconf",
     ],
 )

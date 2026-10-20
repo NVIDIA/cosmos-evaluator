@@ -13,23 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_library.bzl", "py_library")
 
 py_library(
     name = "json_response_formatter",
     srcs = ["json_response_formatter.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("fastapi")],
-)
-
-py_library(
-    name = "streaming_response_formatter",
-    srcs = ["streaming_response_formatter.py"],
-    visibility = ["//visibility:public"],
     deps = [
-        ":json_response_formatter",
-        requirement("aiofiles"),
-        requirement("fastapi"),
+        "@pypi//fastapi",
+        "@pypi//pydantic",
     ],
 )

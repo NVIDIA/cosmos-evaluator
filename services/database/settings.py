@@ -22,11 +22,12 @@ deployment-specific config-loading machinery.
 """
 
 from functools import lru_cache
+import json
 import logging
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import AliasChoices, Field, model_validator
-from pydantic_settings import SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import NoDecode, SettingsConfigDict
 
 from services.settings_base import SettingsBase
 from utils.environment import Environment
@@ -59,6 +60,23 @@ class Settings(SettingsBase):
 
     read_key: str = Field(default="")
     admin_key: str = Field(default="")
+
+    # Keys for checker pods coordinating their own job rows. Scoped separately from read/admin because the two
+    # existing secrets are shared across every caller and would let any checker write anywhere. Accepts either a
+    # JSON array or a comma-separated list so one key can be rotated in alongside another without a restart window.
+    # ``NoDecode`` suppresses the JSON decode that pydantic-settings applies to collection-typed fields inside the env
+    # source; without it a comma-separated ``DATABASE_WORKER_KEYS`` raises before the validator below ever runs.
+    worker_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    @field_validator("worker_keys", mode="before")
+    @classmethod
+    def _parse_worker_keys(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.startswith("["):
+            return json.loads(text)
+        return [key.strip() for key in text.split(",") if key.strip()]
 
     @model_validator(mode="after")
     def _validate_api_keys_in_production(self) -> "Settings":

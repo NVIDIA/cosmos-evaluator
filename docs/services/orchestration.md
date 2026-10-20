@@ -1,17 +1,17 @@
 # Orchestration Layer
 
-The individual checkers (Objects, Hallucination, Attribute Verification) can each run standalone as REST
+The individual checkers (Objects, Hallucination, Attribute Verification, Physical Plausibility) can each run standalone as REST
 microservices. The **orchestration layer** ties them together so a single request can fan out to multiple checkers,
 run them in dependency order, and have every result recorded durably. It has three components:
 
 | Component | Role | Local port | Image (via `image_load`) |
 |-----------|------|:----------:|--------------------------|
-| **Arbitrator** (`services/arbitrator/`) | Coordinator. Accepts an evaluation request, discovers healthy checkers, builds a dependency-ordered work queue, dispatches to checker services, aggregates results, and records everything via the Database REST API. | 8080 | `arbitrator:1.1.0` |
+| **Arbitrator** (`services/arbitrator/`) | Coordinator. Accepts an evaluation request, discovers healthy checkers, builds a dependency-ordered work queue, publishes each job for the checker fleet to claim, aggregates results, and records everything via the Database REST API. | 8080 | `arbitrator:1.1.0` |
 | **Database REST API** (`services/database/`) | Persistence gateway. The only component that talks to PostgreSQL. Exposes a small HTTP API for recording clients, executions, and per-checker executions, protected by API-key RBAC. | 8087 | `database:1.1.0` |
-| **PostgreSQL container** (`database/`) | Storage. A generic, environment-driven Postgres image that applies the bundled `orchestration.sql` schema on first start. See its dedicated [README](../../database/README.md). | 5432 | `database-postgres:1.1.0` |
+| **PostgreSQL container** (`database/`) | Storage. A generic, environment-driven Postgres image that applies the bundled `orchestration.sql` schema on every boot, so an existing data directory keeps up with it. See its dedicated [README](../../database/README.md). | 5432 | `database-postgres:1.2.0` |
 
 The Database REST API (`//services/database:image_load`) and the PostgreSQL container (`//database:image_load`) are
-distinct images loaded under distinct tags (`database:1.1.0` and `database-postgres:1.1.0` respectively).
+distinct images loaded under distinct tags (`database:1.1.0` and `database-postgres:1.2.0` respectively).
 
 ## Architecture
 
@@ -19,15 +19,21 @@ distinct images loaded under distinct tags (`database:1.1.0` and `database-postg
 flowchart TD
     client["Client"] -->|"POST /process/async"| arb["Arbitrator (8080)"]
     client -->|"GET /executions/{request_id}"| arb
-    arb -->|"/process or /process/stream"| objects["Objects checker"]
-    arb --> hallucination["Hallucination checker"]
-    arb --> attribute["Attribute Verification checker"]
-    arb -->|"record client / executions"| dbapi["Database REST API (8087)"]
+    arb -->|"queue a job row"| dbapi["Database REST API (8087)"]
+    arb -->|"record client / executions"| dbapi
+    objects["Objects checker"] -->|"claim a job row"| dbapi
+    hallucination["Hallucination checker"] -->|"claim a job row"| dbapi
+    attribute["Attribute Verification checker"] -->|"claim a job row"| dbapi
+    physical["Physical Plausibility checker"] -->|"claim a job row"| dbapi
     dbapi -->|"asyncpg"| pg["PostgreSQL (5432)"]
 ```
 
 The Arbitrator never touches PostgreSQL directly; all persistence goes through the Database REST API. Clients never
 touch the checkers directly when using the orchestration layer; they talk only to the Arbitrator.
+
+Checkers are never called at all: their jobs are written to `checker_executions` rows, and checker replicas claim
+whatever is waiting for them whenever they have room. Nothing is held open for the duration of a job, so neither a
+gateway recycling a connection nor a pod dying loses the work.
 
 ## Running the Local Stack
 
@@ -74,8 +80,8 @@ results appear on the snapshot once the run completes.
 | Field | Required | Description |
 |-------|----------|-------------|
 | `inputs.augmented_video_urls` | Yes | Object mapping camera stream id (e.g. `camera_front_wide_120fov`) to that camera's augmented video URL. At least one entry is required; this drives per-camera fan-out. |
-| `inputs.rds_hq_url` | Conditional | URL to the RDS-HQ dataset archive. Required only when `av.objects_single_view` is in the resolved queue. |
-| `inputs.world_model_video_urls` | No | Per-camera world-model video URLs for the Objects static (CWIP) check. Cameras without an entry are skipped (no shared fallback). |
+| `inputs.rds_hq_url` | Conditional | URL to the RDS-HQ dataset archive. Required only when a checker that opens the dataset is in the resolved queue — `av.objects_single_view` in the base app; subclasses widen the set via `_rds_hq_required_by`. |
+| `inputs.world_model_video_urls` | No | Per-camera world-model video URLs for two-stream Objects static (CWIP) checking. Optional: a camera without an entry runs the static check camera-only (no shared fallback). |
 | `inputs.original_video_urls` | No | Per-camera reference video URLs for the Hallucination check. Cameras without an entry are skipped (no shared fallback). |
 | `inputs.config` | No | Free-form configuration dictionary forwarded to the checkers. |
 | `checks` | No | List of checker names to run. If empty, all healthy configured checkers are considered. |
@@ -109,7 +115,8 @@ variable. It is a JSON object mapping each checker's base name to its base URL:
 {
   "av.objects_single_view": "http://localhost:8082",
   "metropolis.hallucination": "http://localhost:8085",
-  "metropolis.attribute_verification": "http://localhost:8086"
+  "metropolis.attribute_verification": "http://localhost:8086",
+  "metropolis.physical_plausibility": "http://localhost:8088"
 }
 ```
 
@@ -124,13 +131,16 @@ The Arbitrator loads a dependency graph from the `deps:` entries in
 
 1. Starts from the set of requested (or all healthy) checkers and transitively pulls in any dependencies.
 2. Computes a topological order so dependencies run before dependents.
-3. **Fans out per-camera checkers** — `av.objects_single_view`, `metropolis.hallucination`, and
-   `metropolis.attribute_verification` become one job per entry in `augmented_video_urls`, named `<base>[<camera>]`.
+3. **Fans out per-camera checkers** — `av.objects_single_view`, `metropolis.hallucination`,
+   `metropolis.attribute_verification`, and `metropolis.physical_plausibility` become one job per entry in
+   `augmented_video_urls`, named `<base>[<camera>]`.
 4. Marks jobs whose required per-camera input is missing (world-model video for single-view static, original video for
    hallucination) as `SKIPPED` with a reason — the rest of the request still runs.
 
-Jobs move through `PENDING → READY → DISPATCHED → ACCEPTED → COMPLETED`. A `503` from a checker (at capacity) rebinds
-the job to `READY` and retries with backoff; a failure cascades `SKIPPED` to its transitive dependents.
+Jobs move through `PENDING → READY → QUEUED → IN_PROGRESS → COMPLETED`. `QUEUED` means the job's payload is on its row
+waiting for a pod, and `IN_PROGRESS` means a poll has seen a pod holding it — the same two names `checker_executions.status`
+uses, so a job's state reads the same whether you look at the metric or the row. A failure cascades `SKIPPED` to its
+transitive dependents.
 
 ### Database recording
 
@@ -139,8 +149,9 @@ The Arbitrator records everything through the Database REST API (never directly 
 - **Client** — an atomic UPSERT keyed off request headers (`X-Forwarded-For` / `X-Client-Name` / `X-Client-Description`).
 - **Parent execution** (`arbitrator_executions`) — created as `queued`, advanced to `in_progress` on first checker
   acceptance, and finalized as `success` or `fail` with a `duration_ms`.
-- **Checker executions** (`checker_executions`) — one row per non-skipped job, tracking `queued → dispatched →
-  accepted → complete/fail/timeout/skipped`.
+- **Checker executions** (`checker_executions`) — one row per non-skipped job, tracking
+  `queued → in_progress → success/fail/timeout/skipped`. The row is also the job itself: it carries the payload, the
+  claim, the lease and the result.
 
 If `COSMOS_EVALUATOR_DATABASE_API_URL` is empty, recording is disabled and `POST /process/async` fails fast with
 `503` (it cannot mint a `request_id`).
@@ -203,7 +214,8 @@ The backend is PostgreSQL over `asyncpg`; there is no SQLite path in this tree.
 
 The storage layer is a generic, environment-driven PostgreSQL image. It is configured entirely through standard
 `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` variables (plus optional `BACKUP_FILE`, `RESTORE_SCHEMA_ONLY`,
-`FORCE_REINIT`, and `SCHEMA_DIR`), and applies the bundled `schemas/orchestration.sql` schema on first initialization.
+`FORCE_REINIT`, and `SCHEMA_DIR`), and applies the bundled `schemas/orchestration.sql` schema on every boot, so an
+existing data directory keeps up with it. Only the optional `BACKUP_FILE` restore is confined to first initialization.
 
 Build and run it with:
 
@@ -216,7 +228,7 @@ docker run -d --name postgres \
   -e POSTGRES_PASSWORD=changeme \
   -e POSTGRES_DB=appdb \
   -v postgres-data:/var/lib/postgresql/data \
-  database-postgres:1.1.0
+  database-postgres:1.2.0
 ```
 
 For the full environment-variable contract, schema initialization, dump restore, and testing details, see the

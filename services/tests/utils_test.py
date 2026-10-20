@@ -20,6 +20,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, mock_open, patch
+import zipfile
 
 from services import utils
 from services.framework.storage_providers.utils.s3 import S3UrlComponents, is_presigned_url_s3, parse_s3_url
@@ -56,20 +57,35 @@ class TestExtractClipId(unittest.TestCase):
             clip_id = utils.extract_clip_id(test_dir)
             self.assertEqual(clip_id, "test_clip_12345")
 
-    def test_extract_clip_id_multiple_tars(self) -> None:
-        """Test clip ID extraction when multiple tar files exist."""
+    def test_extract_clip_id_same_clip_multiple_layers(self) -> None:
+        """Test clip ID extraction when one clip spans multiple layer subdirectories (all tars share a stem)."""
         with tempfile.TemporaryDirectory() as temp_dir:
             test_dir = Path(temp_dir)
 
-            # Create multiple tar files
-            tar_file1 = test_dir / "first_clip_123.tar"
-            tar_file2 = test_dir / "second_clip_456.tar"
-            tar_file1.touch()
-            tar_file2.touch()
+            # Same clip stem repeated under several layer folders, as a real RDS-HQ archive stores it.
+            for layer in ("rgb", "lidar_raw", "pose"):
+                layer_dir = test_dir / layer
+                layer_dir.mkdir()
+                (layer_dir / "clip_abc_17280960000.tar").touch()
 
             clip_id = utils.extract_clip_id(test_dir)
-            # Should return the first one found (order may vary)
-            self.assertIn(clip_id, ["first_clip_123", "second_clip_456"])
+            self.assertEqual(clip_id, "clip_abc_17280960000")
+
+    def test_extract_clip_id_multiple_distinct_clips_raises(self) -> None:
+        """Test extract_clip_id raises a clear error when the archive bundles multiple distinct clips."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            test_dir = Path(temp_dir)
+
+            (test_dir / "first_clip_123.tar").touch()
+            (test_dir / "second_clip_456.tar").touch()
+
+            with self.assertRaises(ValueError) as context:
+                utils.extract_clip_id(test_dir)
+
+            message = str(context.exception)
+            self.assertIn("Multiple distinct clips", message)
+            self.assertIn("first_clip_123", message)
+            self.assertIn("second_clip_456", message)
 
     def test_extract_clip_id_no_tar_files(self) -> None:
         """Test extract_clip_id when no tar files exist."""
@@ -94,6 +110,51 @@ class TestExtractClipId(unittest.TestCase):
                 utils.extract_clip_id(test_dir)
 
             self.assertIn("No .tar files found", str(context.exception))
+
+
+class TestExtractRdsHqZip(unittest.TestCase):
+    """Test cases for extract_rds_hq_zip."""
+
+    def test_extracts_members(self) -> None:
+        """A well-formed archive is extracted to the destination directory."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            zip_path = root / "rds_hq.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("clip_123.tar", b"payload")
+                zf.writestr("nested/other.txt", b"more")
+
+            dest = root / "extracted"
+            utils.extract_rds_hq_zip(zip_path, dest)
+
+            self.assertTrue((dest / "clip_123.tar").is_file())
+            self.assertTrue((dest / "nested" / "other.txt").is_file())
+
+    def test_rejects_parent_traversal(self) -> None:
+        """A member containing ``..`` is rejected before anything is written (zip-slip guard)."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            zip_path = root / "evil.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("../escape.txt", b"nope")
+
+            dest = root / "extracted"
+            with self.assertRaises(ValueError) as context:
+                utils.extract_rds_hq_zip(zip_path, dest)
+            self.assertIn("unsafe path", str(context.exception))
+
+    def test_rejects_absolute_path(self) -> None:
+        """A member with a leading slash is rejected."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            zip_path = root / "evil_abs.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("/etc/passwd", b"nope")
+
+            dest = root / "extracted"
+            with self.assertRaises(ValueError) as context:
+                utils.extract_rds_hq_zip(zip_path, dest)
+            self.assertIn("unsafe path", str(context.exception))
 
 
 class TestS3UrlComponents(unittest.TestCase):

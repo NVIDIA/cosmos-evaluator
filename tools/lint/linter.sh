@@ -47,6 +47,7 @@ SEPARATOR='=====================================================================
 APPLY_PATCHES=false
 ASPECT_PREFIX="//"
 BUILDIFIER=true
+GAZELLE=true
 FAIL_ON_VIOLATION=false
 MYPY=true
 OUTPUT_BASE=""
@@ -92,6 +93,10 @@ while [[ $# -gt 0 ]]; do
             BUILDIFIER=false
             shift
             ;;
+        --no-gazelle)
+            GAZELLE=false
+            shift
+            ;;
         --no-mypy)
             MYPY=false
             shift
@@ -112,12 +117,10 @@ Run linters on Bazel targets
 
 Options:
   --apply-patches           Auto-fix violations by applying patches (default: false)
-  --aspect-prefix=PREFIX    Bazel label prefix used to load the ruff/mypy aspects (default: //). Pass @cosmos_eval// to
-                            force loading from the Cosmos Evaluator module when targeting its files from a consumer
-                            workspace; consumers with their own tools/lint:linters.bzl typically leave this at the
-                            default so // resolves to their workspace.
+  --aspect-prefix=PREFIX    Bazel label prefix used to load the ruff/mypy aspects (default: //).
   --fail-on-violation       Fail the build when a linter warning is present (default: false)
   --no-buildifier           Disable buildifier linting (default: false)
+  --no-gazelle              Disable Gazelle BUILD dependency checks (default: false)
   --no-mypy                 Disable mypy type checking (default: false)
   --output-base=PATH        Set the output_base directory for dazel/bazel (default: none)
 
@@ -132,6 +135,7 @@ Examples:
   linter.sh --fail-on-violation          # Check and fail if violations exist
   linter.sh --no-mypy                    # Run only ruff and buildifier (skip mypy)
   linter.sh --no-buildifier              # Run only ruff and mypy (skip buildifier)
+  linter.sh --no-gazelle                 # Run without Gazelle BUILD checks
 EOF
             exit 0
             ;;
@@ -200,10 +204,12 @@ WORKSPACE_ROOT="$(find_workspace_root)"
 echo "Workspace: $WORKSPACE_ROOT"
 echo ""
 
-# Determine the right label prefix for Cosmos-Evaluator-side targets. When the workspace's main Bazel module IS
-# `cosmos_eval` (standalone build), labels are module-local and the prefix is just "//". When the main module is a
-# consumer that depends on Cosmos Evaluator via bazel_dep, we must qualify with "@cosmos_eval//" to reach into the
-# module.
+
+# Resolve the Bazel label prefix used to reach cosmos_eval's shared lint tooling (buildifier, aspects, etc.). The same
+# script serves both the module that owns these targets and any consumer that vendors it, so the prefix depends on the
+# workspace it runs in: targets are self-referenced with a bare "//" from inside the owning module, but must be reached
+# as an external repo ("@cosmos_eval//") from a consumer. The two are told apart by the workspace-root MODULE.bazel's
+# module name (a name of "cosmos_eval" means we're running standalone; anything else means we're a consumer).
 detect_cosmos_eval_label_prefix() {
     local module_file="$WORKSPACE_ROOT/MODULE.bazel"
     if [[ -f "$module_file" ]]; then
@@ -227,6 +233,26 @@ detect_cosmos_eval_label_prefix() {
 
 COSMOS_EVAL_LABEL_PREFIX="$(detect_cosmos_eval_label_prefix)"
 
+# Map Bazel target patterns to filesystem directories for Gazelle. Returns via GAZELLE_DIR_ARGS array; empty means full
+# recursive update from the workspace root (//...).
+build_gazelle_dir_args() {
+    GAZELLE_DIR_ARGS=()
+    for target in "${TARGETS[@]}"; do
+        if [[ "$target" == "//..." ]]; then
+            GAZELLE_DIR_ARGS=()
+            return 0
+        fi
+        local pkg="${target#//}"
+        pkg="${pkg%%:*}"
+        pkg="${pkg%/...}"
+        if [[ -n "$pkg" ]]; then
+            GAZELLE_DIR_ARGS+=("$pkg")
+        fi
+    done
+}
+
+build_gazelle_dir_args
+
 # Create temporary file for build events in workspace root
 BUILD_EVENTS_FILE=$(mktemp --tmpdir="$WORKSPACE_ROOT" --suffix=.json)
 
@@ -238,10 +264,10 @@ BAZEL_ARGS=(
     "--remote_download_toplevel"
 )
 
-# Aspect labels are prefixed by $ASPECT_PREFIX (default //). Both standalone Cosmos Evaluator and consumers that define
-# their own //tools/lint:linters.bzl get the right aspects for free. A consumer that wants to explicitly load Cosmos
-# Evaluator's aspects (e.g. to lint @cosmos_eval//... targets with cosmos_eval's pyproject.toml) can pass
-# --aspect-prefix=@cosmos_eval//.
+# Aspect labels are prefixed by $ASPECT_PREFIX (default //), so they load tools/lint:linters.bzl from the current
+# workspace. Both a standalone checkout and a consumer that defines its own //tools/lint:linters.bzl get the right
+# aspects for free. A consumer that instead wants to load the aspects from the module that provides them (e.g. to lint
+# that module's vendored targets with its own pyproject.toml) can point at it via --aspect-prefix=<module>//.
 ASPECTS=("${ASPECT_PREFIX}tools/lint:linters.bzl%ruff_aspect")
 OUTPUT_GROUPS=("rules_lint_human")
 if [[ "$MYPY" == "true" ]]; then
@@ -285,6 +311,20 @@ BAZEL_EXIT_CODE=$?
 set -e
 
 BUILDIFIER_EXIT_CODE=0
+GAZELLE_EXIT_CODE=0
+if [[ "$GAZELLE" == "true" && "$APPLY_PATCHES" != "true" ]]; then
+    set +e
+    GAZELLE_CMD=(run //:gazelle -- update -mode diff)
+    if [[ ${#GAZELLE_DIR_ARGS[@]} -gt 0 ]]; then
+        GAZELLE_CMD+=("${GAZELLE_DIR_ARGS[@]}")
+    fi
+    "${DAZEL_CMD[@]}" "${GAZELLE_CMD[@]}" 2>&1 | tee -a "$BAZEL_OUTPUT_FILE"
+    GAZELLE_EXIT_CODE=$?
+    if [[ $GAZELLE_EXIT_CODE -eq 0 ]] && grep -q 'gazelle: ERROR' "$BAZEL_OUTPUT_FILE"; then
+        GAZELLE_EXIT_CODE=1
+    fi
+    set -e
+fi
 if [[ "$BUILDIFIER" == "true" ]]; then
     set +e
     "${DAZEL_CMD[@]}" run "${COSMOS_EVAL_LABEL_PREFIX}tools/lint:buildifier.check" 2>&1 | tee -a "$BAZEL_OUTPUT_FILE"
@@ -424,6 +464,8 @@ fi
 # Process buildifier violations
 BUILDIFIER_VIOLATION_COUNT=0
 FILES_WITH_BUILDIFIER_VIOLATIONS=0
+GAZELLE_VIOLATION_COUNT=0
+FILES_WITH_GAZELLE_VIOLATIONS=0
 if [[ "$BUILDIFIER" == "true" ]]; then
     echo ""
     echo "$SEPARATOR"
@@ -477,30 +519,10 @@ if [[ "$BUILDIFIER" == "true" ]]; then
     fi
 fi
 
-# Overall summary
-echo ""
-echo "$SEPARATOR"
-echo "SUMMARY"
-echo "$SEPARATOR"
-echo ""
-
-TOTAL_FILES_WITH_VIOLATIONS=$((FILES_WITH_RUFF_VIOLATIONS + FILES_WITH_MYPY_VIOLATIONS + FILES_WITH_BUILDIFIER_VIOLATIONS))
-
-if [[ $TOTAL_VIOLATIONS -eq 0 ]]; then
-    printf '%b✓ All linting checks passed!%b\n' "${GREEN}" "${NC}"
-else
-    printf '%bTotal: %d file(s) with %d violation(s)%b\n' "${RED}" "$TOTAL_FILES_WITH_VIOLATIONS" "$TOTAL_VIOLATIONS" "${NC}"
-    if [[ $RUFF_VIOLATIONS -gt 0 ]]; then
-        printf '%b  - ruff: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_RUFF_VIOLATIONS" "$RUFF_VIOLATIONS" "${NC}"
-    fi
-    if [[ "$MYPY" == "true" && $MYPY_VIOLATIONS -gt 0 ]]; then
-        printf '%b  - mypy: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_MYPY_VIOLATIONS" "$MYPY_VIOLATIONS" "${NC}"
-    fi
-    if [[ "$BUILDIFIER" == "true" && $BUILDIFIER_VIOLATION_COUNT -gt 0 ]]; then
-        printf '%b  - buildifier: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_BUILDIFIER_VIOLATIONS" "$BUILDIFIER_VIOLATION_COUNT" "${NC}"
-    fi
-fi
-echo ""
+# Gazelle violation processing and the overall SUMMARY are emitted *after* the apply-patches block below. In fix mode
+# `gazelle update` must run after ruff/mypy patches are applied (so it computes BUILD deps from the post-fix import
+# set); deferring the summary lets that run's result be counted alongside ruff/mypy/buildifier instead of being
+# reported after a summary that already claimed success.
 
 # Apply patches if requested
 if [[ "$APPLY_PATCHES" == "true" ]]; then
@@ -572,6 +594,26 @@ if [[ "$APPLY_PATCHES" == "true" ]]; then
         fi
     fi
 
+    if [[ "$GAZELLE" == "true" ]]; then
+        set +e
+        GAZELLE_CMD=(run //:gazelle -- update)
+        if [[ ${#GAZELLE_DIR_ARGS[@]} -gt 0 ]]; then
+            GAZELLE_CMD+=("${GAZELLE_DIR_ARGS[@]}")
+        fi
+        "${DAZEL_CMD[@]}" "${GAZELLE_CMD[@]}" 2>&1 | tee -a "$BAZEL_OUTPUT_FILE"
+        GAZELLE_EXIT_CODE=$?
+        # `gazelle update` can exit 0 while still printing `gazelle: ERROR:` lines for targets it could not resolve
+        # (ambiguous/unresolved deps); treat those as failures too so they are counted below rather than silently
+        # applied-and-passed. The GAZELLE RESULTS + SUMMARY blocks after this loop report and count the outcome.
+        if [[ $GAZELLE_EXIT_CODE -eq 0 ]] && grep -q 'gazelle: ERROR' "$BAZEL_OUTPUT_FILE"; then
+            GAZELLE_EXIT_CODE=1
+        fi
+        set -e
+        if [[ $GAZELLE_EXIT_CODE -eq 0 ]]; then
+            echo "✓ Successfully ran Gazelle update"
+        fi
+    fi
+
     if [[ "$BUILDIFIER" == "true" ]]; then
         set +e
         "${DAZEL_CMD[@]}" run "${COSMOS_EVAL_LABEL_PREFIX}tools/lint:buildifier"
@@ -587,10 +629,99 @@ if [[ "$APPLY_PATCHES" == "true" ]]; then
     fi
 fi
 
+# Process Gazelle violations (both check and fix mode). GAZELLE_EXIT_CODE is set either by the `update -mode diff`
+# run in check mode (stale BUILD metadata detection) or by the `gazelle update` in the apply block above in fix mode
+# (a non-zero exit there is an unfixable error — ambiguous/unresolved deps — that `update` could not auto-apply).
+# Counting it into TOTAL_VIOLATIONS keeps the SUMMARY (and the two-pass wrapper that parses it) honest.
+if [[ "$GAZELLE" == "true" ]]; then
+    echo ""
+    echo "$SEPARATOR"
+    echo "GAZELLE RESULTS"
+    echo "$SEPARATOR"
+    echo ""
+
+    if [[ $GAZELLE_EXIT_CODE -ne 0 ]]; then
+        # Gazelle reports each unresolvable/ambiguous import as a block keyed by '"<file>", line <N>:'. A single bad
+        # import fans out into one line per ancestor-module prefix (checks, checks.utils, ...) plus a paired
+        # "multiple targets" line, so dedupe by (file, line) to count import statements — not the symptom lines that
+        # a naive `grep -c 'invalid dependency'` (or the old hard-coded 1) would over-/under-count.
+        GAZELLE_PROBLEM_KEYS=$(grep -oE '^"[^"]+", line [0-9]+:' "$BAZEL_OUTPUT_FILE" 2>/dev/null | sort -u || true)
+        GAZELLE_PROBLEM_COUNT=0
+        GAZELLE_PROBLEM_FILES=0
+        if [[ -n "$GAZELLE_PROBLEM_KEYS" ]]; then
+            GAZELLE_PROBLEM_COUNT=$(printf '%s\n' "$GAZELLE_PROBLEM_KEYS" | grep -c .)
+            GAZELLE_PROBLEM_FILES=$(printf '%s\n' "$GAZELLE_PROBLEM_KEYS" | sed -E 's/", line [0-9]+:$//; s/^"//' | sort -u | grep -c .)
+        fi
+        # Stale-but-auto-fixable BUILD metadata surfaces as a diff (check mode) rather than a `gazelle: ERROR` line.
+        GAZELLE_DIFF_FILES=$(grep -E '^diff |^--- ' "$BAZEL_OUTPUT_FILE" 2>/dev/null | grep -E 'BUILD(\.bazel)?' | sed -E 's/^diff .* b\/(.*)$/\\1/; s/^--- .*\/(.*BUILD(\.bazel)?).*$/\\1/' | sort -u || true)
+        GAZELLE_DIFF_COUNT=0
+        if [[ -n "$GAZELLE_DIFF_FILES" ]]; then
+            GAZELLE_DIFF_COUNT=$(printf '%s\n' "$GAZELLE_DIFF_FILES" | grep -c .)
+        fi
+
+        GAZELLE_VIOLATION_COUNT=$((GAZELLE_PROBLEM_COUNT + GAZELLE_DIFF_COUNT))
+        FILES_WITH_GAZELLE_VIOLATIONS=$((GAZELLE_PROBLEM_FILES + GAZELLE_DIFF_COUNT))
+        if [[ $GAZELLE_VIOLATION_COUNT -eq 0 ]]; then
+            # Non-zero exit with nothing parseable (unexpected); still surface as a single violation so it is not lost.
+            GAZELLE_VIOLATION_COUNT=1
+            FILES_WITH_GAZELLE_VIOLATIONS=1
+        fi
+
+        if [[ $GAZELLE_PROBLEM_COUNT -gt 0 ]]; then
+            echo "✗ Gazelle could not resolve the BUILD dependency graph (see 'gazelle: ERROR' output above)." >&2
+            echo "  Not auto-fixable: split multi-file targets, add a '# gazelle:resolve' directive, or fix the imports."
+        fi
+        if [[ $GAZELLE_DIFF_COUNT -gt 0 ]]; then
+            echo "  $GAZELLE_DIFF_COUNT file(s) with stale BUILD dependency metadata — run 'dazel fix' to refresh."
+        fi
+        # Distinct "Gazelle total:" wording (not "Total:") so the two-pass wrapper's ^Total: parser ignores this line.
+        echo "Gazelle total: $FILES_WITH_GAZELLE_VIOLATIONS file(s) with $GAZELLE_VIOLATION_COUNT problem(s)"
+        TOTAL_VIOLATIONS=$((TOTAL_VIOLATIONS + GAZELLE_VIOLATION_COUNT))
+    else
+        echo "✓ No Gazelle violations found!"
+    fi
+fi
+
+# Overall summary
+echo ""
+echo "$SEPARATOR"
+echo "SUMMARY"
+echo "$SEPARATOR"
+echo ""
+
+TOTAL_FILES_WITH_VIOLATIONS=$((FILES_WITH_RUFF_VIOLATIONS + FILES_WITH_MYPY_VIOLATIONS + FILES_WITH_BUILDIFIER_VIOLATIONS + FILES_WITH_GAZELLE_VIOLATIONS))
+
+if [[ $TOTAL_VIOLATIONS -eq 0 ]]; then
+    printf '%b✓ All linting checks passed!%b\n' "${GREEN}" "${NC}"
+else
+    printf '%bTotal: %d file(s) with %d violation(s)%b\n' "${RED}" "$TOTAL_FILES_WITH_VIOLATIONS" "$TOTAL_VIOLATIONS" "${NC}"
+    if [[ $RUFF_VIOLATIONS -gt 0 ]]; then
+        printf '%b  - ruff: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_RUFF_VIOLATIONS" "$RUFF_VIOLATIONS" "${NC}"
+    fi
+    if [[ "$MYPY" == "true" && $MYPY_VIOLATIONS -gt 0 ]]; then
+        printf '%b  - mypy: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_MYPY_VIOLATIONS" "$MYPY_VIOLATIONS" "${NC}"
+    fi
+    if [[ "$BUILDIFIER" == "true" && $BUILDIFIER_VIOLATION_COUNT -gt 0 ]]; then
+        printf '%b  - buildifier: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_BUILDIFIER_VIOLATIONS" "$BUILDIFIER_VIOLATION_COUNT" "${NC}"
+    fi
+    if [[ "$GAZELLE" == "true" && $GAZELLE_VIOLATION_COUNT -gt 0 ]]; then
+        printf '%b  - gazelle: %d file(s), %d violation(s)%b\n' "${RED}" "$FILES_WITH_GAZELLE_VIOLATIONS" "$GAZELLE_VIOLATION_COUNT" "${NC}"
+    fi
+fi
+echo ""
+
+# A Gazelle failure in fix mode is unfixable by construction (`gazelle update` already ran), so fail the lint even
+# though fix mode otherwise tolerates residual (auto-fixable) violations. The violation is already reflected in the
+# SUMMARY above; this only propagates the non-zero exit that the pre-refactor gazelle-update step used to emit.
+if [[ "$APPLY_PATCHES" == "true" && "$GAZELLE" == "true" && $GAZELLE_EXIT_CODE -ne 0 ]]; then
+    echo "✗ Failed to run Gazelle update" >&2
+    exit 1
+fi
+
 # Exit with error only if FAIL_ON_VIOLATION is true and there were build failures or violations. BUILDIFIER_EXIT_CODE
 # is included explicitly (in addition to feeding TOTAL_VIOLATIONS above) so a buildifier failure always fails the lint
 # even if a future refactor changes how its violations are counted.
-if [[ "$FAIL_ON_VIOLATION" == "true" && ( $BAZEL_EXIT_CODE -ne 0 || $BUILDIFIER_EXIT_CODE -ne 0 || $TOTAL_VIOLATIONS -gt 0 ) ]]; then
+if [[ "$FAIL_ON_VIOLATION" == "true" && ( $BAZEL_EXIT_CODE -ne 0 || $BUILDIFIER_EXIT_CODE -ne 0 || $GAZELLE_EXIT_CODE -ne 0 || $TOTAL_VIOLATIONS -gt 0 ) ]]; then
     exit 1
 fi
 

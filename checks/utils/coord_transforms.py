@@ -25,6 +25,69 @@ from typing import Any
 import numpy as np
 
 
+def rdf_position_to_flu(position_rdf: np.ndarray) -> np.ndarray:
+    """Convert a position from RDF (right, down, forward) to FLU (forward, left, up).
+
+    The two conventions this codebase moves between: camera/ego poses are RDF (x right, y down, z forward),
+    while every spatial rule that reasons about the vehicle — lane assignment, ego distance, oncoming — is
+    stated in FLU (x forward, y left, z up). One implementation, because a sign error here is invisible in a
+    symmetric corridor and wrong the moment the bounds differ.
+
+    Args:
+        position_rdf: (3,) or (4,) position in RDF coordinates.
+
+    Returns:
+        (3,) position in FLU coordinates ``[forward, left, up]``.
+    """
+    return np.array([position_rdf[2], -position_rdf[0], -position_rdf[1]])
+
+
+def world_position_to_ego_flu(world_position: np.ndarray, ego_pose: np.ndarray) -> np.ndarray:
+    """A world-frame point in the ego's FLU frame as ``[forward, left, up]``.
+
+    Inverts the ego (or camera) pose to land in its RDF frame, then applies :func:`rdf_position_to_flu`. The
+    chain behind every ego-relative measurement that is *stated* in FLU — the importance filter's lane
+    assignment among them — so callers share it rather than re-deriving it and risking a transposed inverse or
+    a flipped axis. (A ``Cuboid``'s
+    ``ego_ground_distance_m`` reaches the same ground distance without converting at all — ``hypot(right,
+    forward)`` straight off the RDF pose; the same number, one axis relabeling shorter.)
+
+    Args:
+        world_position: (3,) or (4,) point in world coordinates.
+        ego_pose: 4x4 ego(camera)-to-world pose matrix.
+
+    Returns:
+        (3,) position in the ego's FLU coordinates ``[forward, left, up]``.
+    """
+    homogeneous = np.append(np.asarray(world_position, dtype=float)[:3], 1.0)
+    position_rdf = np.linalg.inv(np.asarray(ego_pose, dtype=float)) @ homogeneous
+    return rdf_position_to_flu(position_rdf[:3])
+
+
+def rdf_pose_to_flu(pose_rdf: np.ndarray) -> np.ndarray:
+    """Relabel a 4x4 pose's basis from RDF (right, down, forward) to FLU (forward, left, up).
+
+    The pose-level sibling of :func:`rdf_position_to_flu`: the same convention applied to the *columns* of a
+    transform, so the result maps FLU body coordinates to the same world frame the input mapped RDF ones to.
+    Translation is untouched. Wanted when a FLU-convention pose is the output — an extrinsic handed to code
+    that authors positions in FLU, say.
+
+    **Not** the way to put a world point in the ego's frame: composing this with an inverse gives exactly
+    :func:`world_position_to_ego_flu`, because the relabeling cancels against the one that function applies
+    after inverting. Reach for that instead; two call sites had independently taken the long way round.
+
+    Args:
+        pose_rdf: 4x4 pose whose rotation columns are (right, down, forward).
+
+    Returns:
+        4x4 pose whose rotation columns are (forward, left, up), with the translation column unchanged.
+    """
+    return np.concatenate(
+        [pose_rdf[:, 2:3], -pose_rdf[:, 0:1], -pose_rdf[:, 1:2], pose_rdf[:, 3:]],
+        axis=1,
+    )
+
+
 def get_object_to_camera_pose(tracked_object: Any, camera_pose: np.ndarray) -> np.ndarray:
     """
     Get the transformation matrix from object to camera coordinates.

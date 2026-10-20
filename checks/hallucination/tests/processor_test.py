@@ -16,6 +16,7 @@
 """Unit tests for the hallucination processor."""
 
 from collections.abc import Iterator
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,7 @@ import numpy as np
 
 from checks.hallucination.processor import HallucinationProcessingError, HallucinationProcessor
 from checks.utils.video import VideoDecodeError
+from utils.cancellation import ProcessingCancelled
 
 
 def _fake_frame_iter(frames: list[np.ndarray]) -> Iterator[np.ndarray]:
@@ -46,7 +48,10 @@ class TestHallucinationProcessor(unittest.TestCase):
             original_video_path="./checks/sample_data/original.mp4",
         )
         self.assertTrue(result.passed)
-        self.assertAlmostEqual(result.score, 0.7826, delta=0.0001)
+        # Coupled to how the augmented/original fixtures are encoded, not just to the algorithm: the score is derived
+        # from pixel gradients, so a delta this tight pins the fixture bitstream too. Re-derive it whenever those
+        # fixtures are re-encoded (the AV1 transcode moved it from 0.7826).
+        self.assertAlmostEqual(result.score, 0.7780, delta=0.0001)
 
     @patch("checks.hallucination.processor.HallucinationProcessor.get_default_config")
     def test_init_overrides_and_invalid_threshold(self, mock_default_config: MagicMock) -> None:
@@ -173,6 +178,110 @@ class TestHallucinationProcessor(unittest.TestCase):
         result = processor.process("clip2", "orig.mp4", "aug.mp4")
         self.assertEqual(result.score, 1.0)
         self.assertTrue(result.passed)
+
+    @patch("checks.hallucination.processor.iter_video_frames")
+    @patch("checks.hallucination.processor.download_if_remote", side_effect=lambda path: path)
+    def test_process_reports_mismatched_frame_counts(
+        self,
+        _mock_download_if_remote: MagicMock,
+        mock_iter_video_frames: MagicMock,
+    ) -> None:
+        processor = HallucinationProcessor({})
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        cases = [
+            (3, 2, "1 extra input + 0 extra output frame(s) ignored"),
+            (2, 4, "0 extra input + 2 extra output frame(s) ignored"),
+        ]
+
+        for original_count, augmented_count, expected_warning in cases:
+            with self.subTest(original_count=original_count, augmented_count=augmented_count):
+                mock_iter_video_frames.side_effect = [
+                    _fake_frame_iter([frame] * original_count),
+                    _fake_frame_iter([frame] * augmented_count),
+                ]
+
+                with self.assertLogs(processor.logger, level="WARNING") as captured:
+                    result = processor.process("clip", "orig.mp4", "aug.mp4")
+
+                self.assertEqual(result.total_frames, min(original_count, augmented_count))
+                self.assertIn(f"compared {result.total_frames} aligned frames", captured.output[0])
+                self.assertIn(expected_warning, captured.output[0])
+
+    @patch("checks.hallucination.processor.iter_video_frames")
+    @patch("checks.hallucination.processor.download_if_remote", side_effect=lambda path: path)
+    def test_max_frames_does_not_report_unexamined_tail_as_a_mismatch(
+        self,
+        _mock_download_if_remote: MagicMock,
+        mock_iter_video_frames: MagicMock,
+    ) -> None:
+        processor = HallucinationProcessor({"max_frames": 2})
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([frame] * 4),
+            _fake_frame_iter([frame] * 2),
+        ]
+
+        with self.assertNoLogs(processor.logger, level="WARNING"):
+            result = processor.process("clip", "orig.mp4", "aug.mp4")
+
+        self.assertEqual(result.total_frames, 2)
+
+    @patch("checks.hallucination.processor.perf_counter", side_effect=[10.0, 12.5])
+    @patch("checks.hallucination.processor.iter_video_frames")
+    @patch("checks.hallucination.processor.download_if_remote", side_effect=lambda path: path)
+    def test_process_reports_duration_seconds(
+        self,
+        _mock_download_if_remote: MagicMock,
+        mock_iter_video_frames: MagicMock,
+        _mock_perf_counter: MagicMock,
+    ) -> None:
+        processor = HallucinationProcessor({})
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([frame]),
+            _fake_frame_iter([frame]),
+        ]
+
+        with self.assertNoLogs(processor.logger, level="WARNING"):
+            result = processor.process("clip", "orig.mp4", "aug.mp4")
+
+        self.assertEqual(result.duration_seconds, 2.5)
+
+    @patch("checks.hallucination.processor.hallucination_counts")
+    @patch("checks.hallucination.processor.compute_dynamic_mask")
+    @patch("checks.hallucination.processor.to_gray")
+    @patch("checks.hallucination.processor.ensure_same_size")
+    @patch("checks.hallucination.processor.iter_video_frames")
+    @patch("checks.hallucination.processor.download_if_remote")
+    def test_a_set_cancel_event_stops_the_frame_loop(
+        self,
+        mock_download_if_remote: MagicMock,
+        mock_iter_video_frames: MagicMock,
+        mock_ensure_same_size: MagicMock,
+        mock_to_gray: MagicMock,
+        mock_compute_dynamic_mask: MagicMock,
+        mock_hallucination_counts: MagicMock,
+    ) -> None:
+        """An abandoned job unwinds at the next frame instead of decoding the rest of the clip."""
+        processor = HallucinationProcessor({})
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+        mock_download_if_remote.side_effect = lambda path: path
+        mock_ensure_same_size.side_effect = lambda f, _shape: f
+        mock_to_gray.side_effect = lambda f: np.zeros((4, 4), dtype=np.uint8)
+        mock_iter_video_frames.side_effect = [
+            _fake_frame_iter([frame] * 10),
+            _fake_frame_iter([frame] * 10),
+        ]
+        cancel_event = threading.Event()
+        cancel_event.set()
+
+        with self.assertRaises(ProcessingCancelled):
+            processor.process("clip", "orig.mp4", "aug.mp4", cancel_event)
+
+        # Cancellation was noticed before any frame pair was compared, not after the clip ran out.
+        mock_hallucination_counts.assert_not_called()
+        mock_compute_dynamic_mask.assert_not_called()
 
     @patch("checks.hallucination.processor.ConfigManager")
     def test_get_default_config_success_and_failure(self, mock_config_manager: MagicMock) -> None:

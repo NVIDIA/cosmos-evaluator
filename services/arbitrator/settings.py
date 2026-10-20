@@ -86,7 +86,7 @@ class Settings(SettingsBase):
         description=(
             "Required JSON object string mapping checker base name -> endpoint URL, e.g. "
             '\'{"av.objects_single_view": "http://localhost:8082"}\'. Set via COSMOS_EVALUATOR_CHECKER_ENDPOINTS. '
-            "Required on the client-agnostic base; an overlay may relax this (see SettingsAg)."
+            "Required on the client-agnostic base; a subclass may relax this."
         ),
     )
 
@@ -128,8 +128,8 @@ class Settings(SettingsBase):
         """Resolve the checker endpoints from the required ``COSMOS_EVALUATOR_CHECKER_ENDPOINTS`` JSON env var.
 
         Raises:
-            ValueError: If the env var is unset, is not a non-empty JSON object, or has a non-string value. Overlays
-                may relax the "required" contract by overriding this method (see SettingsAg).
+            ValueError: If the env var is unset, is not a non-empty JSON object, or has a non-string value. A
+                subclass may relax the "required" contract by overriding this method.
         """
         if not self.checker_endpoints_env:
             raise ValueError(
@@ -158,7 +158,7 @@ class Settings(SettingsBase):
     def _resolve_database_api_url(self) -> str:
         """Resolve the Database REST API endpoint URL from the environment.
 
-        Returns the configured URL, or an empty string when none is set (recording disabled). Overlays may override
+        Returns the configured URL, or an empty string when none is set (recording disabled). A subclass may override
         this to resolve the URL from per-environment configuration instead.
         """
         if self.database_api_url_env:
@@ -170,7 +170,7 @@ class Settings(SettingsBase):
         return self.database_api_url_env
 
     def _dependency_graph_class(self) -> type[DependencyGraph]:
-        """Return the dependency-graph class to instantiate. Overlays return a subclass with extra checker logic."""
+        """Return the dependency-graph class to instantiate. Subclasses return one with extra checker logic."""
         return DependencyGraph
 
     def _dependency_graph_config(self) -> dict:

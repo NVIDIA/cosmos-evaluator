@@ -30,7 +30,15 @@ class ObjectsRequestBase(BaseModel):
     # Required fields
     camera_name: str = Field(..., description="Camera name for processing")
 
-    config: dict[str, Any] | None = Field(default=None, description="Configuration dictionary for processing")
+    config: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Full processing configuration. A non-empty config REPLACES the image defaults (it is not merged), so it "
+            "must be complete — each run is self-describing with no assumed defaults. Omitting it, or sending null or "
+            "an empty {}, is treated identically and uses the image defaults; GET /config returns them as a starting "
+            "point."
+        ),
+    )
     trial_frames: int | None = Field(default=None, description="Limit number of frames for testing")
     verbose: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(default="INFO", description="Logging level")
 
@@ -60,7 +68,11 @@ class ObjectsRequest(ObjectsRequestBase):
     clip_id: str = Field(..., description="Clip ID to process")
     input_data_path: str = Field(..., description="Path to input data directory")
     video_path: str = Field(..., description="Path to video file")
-    world_video_path: str = Field(..., description="Path to world video file (required for static processing)")
+    world_video_path: str | None = Field(
+        default=None,
+        description="Path to the world video file for two-stream static processing. Optional: omitting it runs the "
+        "static check camera-only.",
+    )
 
     # Device is local-only: it is set by the local CLI/processor callers and, on the REST path, populated
     # from Settings.model_device by the transport layer. It is intentionally absent from
@@ -75,7 +87,11 @@ class ObjectsCloudRequest(ObjectsRequestBase):
     # Required fields
     rds_hq_url: str = Field(..., description="Presigned URL of RDS HQ zip file")
     augmented_video_url: str = Field(..., description="URL or path to the augmented video MP4 file")
-    world_model_video_url: str = Field(..., description="URL or path to the world model video MP4 file")
+    world_model_video_url: str | None = Field(
+        default=None,
+        description="URL or path to the world model video MP4 file for two-stream static processing. Optional: "
+        "omitting it runs the static check camera-only.",
+    )
 
 
 class ObjectsResult(BaseModel):
@@ -131,3 +147,11 @@ class ObjectsCloudResult(ObjectsResult):
         default={}, description="Presigned URLs of generated visualizations"
     )
     visualizations_urls: dict[str, str] = Field(default={}, description="Storage URLs of generated visualizations")
+    debug_artifacts_presigned_url: str | None = Field(
+        default=None,
+        description="Presigned URL of the opt-in debug artifacts tar (raw CWIP + hallucination masks), when debug_dump "
+        "is enabled; None otherwise",
+    )
+    debug_artifacts_url: str | None = Field(
+        default=None, description="Storage URL of the opt-in debug artifacts tar, when debug_dump is enabled"
+    )

@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
 
-from checks.attribute_verification.vlm_verifier import VLMVerifier
+from checks.attribute_verification.vlm_verifier import VLMVerifier, _extract_mcq_letter, _resolve_api_key
 
 
 def _make_mock_chat_completion(content: str | None) -> MagicMock:
@@ -68,6 +68,31 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(instance, VLMVerifier)
         self.assertEqual(instance.max_retries, 2)
         self.assertEqual(instance.temperature, 0.1)
+
+    def test_from_config_sets_frame_count(self) -> None:
+        with patch("checks.attribute_verification.vlm_verifier.AsyncOpenAI"):
+            instance = VLMVerifier.from_config(
+                config_params={},
+                system_prompt="System",
+                endpoint="http://ep",
+                model="model",
+                logger=self.logger,
+                frames=6,
+            )
+        self.assertEqual(instance.frames, 6)
+
+    def test_reasoning_answer_parser_uses_final_letter(self) -> None:
+        self.assertEqual(_extract_mcq_letter("A may fit, but the final answer is C"), "C")
+        self.assertEqual(_extract_mcq_letter("<think>A then B then D</think>\nC"), "C")
+        self.assertEqual(_extract_mcq_letter("<think>A then B"), "UNKNOWN")
+
+    def test_api_key_resolution_prefers_configured_environment_variable(self) -> None:
+        with patch.dict(
+            "checks.attribute_verification.vlm_verifier.os.environ",
+            {"CUSTOM_KEY": "custom", "VLM_API_KEY": "role", "BUILD_NVIDIA_API_KEY": "legacy"},
+            clear=True,
+        ):
+            self.assertEqual(_resolve_api_key("CUSTOM_KEY"), "custom")
 
     def test_extract_first_frame_succeeds_when_ffmpeg_writes_frame(self) -> None:
         """_extract_first_frame returns True when ffmpeg exits 0 and writes a non-empty output file."""
@@ -126,12 +151,13 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
             mock_msc.open.return_value.__enter__.return_value = BytesIO(b"fake video bytes")
             mock_msc.open.return_value.__exit__.return_value = None
             with patch.object(self.verifier, "_extract_first_frame", side_effect=fake_extract):
-                is_correct, vlm_answer = await self.verifier.verify_question(
+                is_correct, vlm_answer, reasoning = await self.verifier.verify_question(
                     video_path, question, options, correct_answer
                 )
 
         self.assertTrue(is_correct)
         self.assertEqual(vlm_answer, "A")
+        self.assertIsNone(reasoning)
         self.verifier.client.chat.completions.create.assert_called_once()
 
     # --- One test per additional branch for 100% coverage ---
@@ -173,7 +199,7 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
             mock_msc.is_file.return_value = False
             with self.assertRaises(Exception) as ctx:
                 await self.verifier.verify_question("missing.mp4", "Q?", {"A": "a"}, "A")
-            self.assertIn("Video file not found", str(ctx.exception))
+            self.assertIn("Media file not found", str(ctx.exception))
 
     async def test_verify_question_raises_when_extract_first_frame_fails(self) -> None:
         """verify_question: _extract_first_frame returns False → Exception."""
@@ -186,8 +212,8 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
                     await self.verifier.verify_question("v.mp4", "Q?", {"A": "a"}, "A")
                 self.assertIn("Failed to extract first frame", str(ctx.exception))
 
-    async def test_verify_question_raises_when_content_none(self) -> None:
-        """verify_question: assistant_message.content is None → Exception."""
+    async def test_verify_question_returns_unknown_when_content_none(self) -> None:
+        """A response without content is an uncommitted UNKNOWN verdict."""
 
         def fake_extract(video_path_arg: str, output_path: str) -> bool:
             with open(output_path, "wb") as f:
@@ -202,9 +228,74 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
             mock_msc.open.return_value.__enter__.return_value = BytesIO(b"x")
             mock_msc.open.return_value.__exit__.return_value = None
             with patch.object(self.verifier, "_extract_first_frame", side_effect=fake_extract):
-                with self.assertRaises(Exception) as ctx:
-                    await self.verifier.verify_question("v.mp4", "Q?", {"A": "a"}, "A")
-                self.assertIn("Unable to get content", str(ctx.exception))
+                is_correct, answer, reasoning = await self.verifier.verify_question("v.mp4", "Q?", {"A": "a"}, "A")
+        self.assertFalse(is_correct)
+        self.assertEqual(answer, "UNKNOWN")
+        self.assertIsNone(reasoning)
+
+    async def test_verify_question_accepts_image_and_returns_reasoning(self) -> None:
+        self.verifier.client = AsyncMock()
+        self.verifier.client.chat.completions.create = AsyncMock(
+            return_value=_make_mock_chat_completion("The views show matching clothing.\nB")
+        )
+        with patch("checks.attribute_verification.vlm_verifier.msc") as mock_msc:
+            mock_msc.is_file.return_value = True
+            mock_msc.open.return_value.__enter__.return_value = BytesIO(b"png bytes")
+            mock_msc.open.return_value.__exit__.return_value = None
+            is_correct, answer, reasoning = await self.verifier.verify_question(
+                "storage/person.png",
+                "Are the views consistent?",
+                {"A": "no", "B": "yes"},
+                "B",
+                request_reasoning=True,
+            )
+        self.assertTrue(is_correct)
+        self.assertEqual(answer, "B")
+        self.assertEqual(reasoning, "The views show matching clothing.")
+        request = self.verifier.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(request["max_tokens"], 512)
+        self.assertEqual(request["extra_body"], {"chat_template_kwargs": {"enable_thinking": False}})
+        image_url = request["messages"][1]["content"][1]["image_url"]["url"]
+        self.assertTrue(image_url.startswith("data:image/png;base64,"))
+
+    async def test_verify_question_sends_all_sampled_video_frames(self) -> None:
+        """Configured video frames are sent together in chronological order."""
+        self.verifier.frames = 3
+        self.verifier.client = AsyncMock()
+        self.verifier.client.chat.completions.create = AsyncMock(return_value=_make_mock_chat_completion("A"))
+
+        def fake_extract_frames(video_path: str, frame_count: int, output_dir: str) -> list[str]:
+            self.assertEqual(frame_count, 3)
+            paths = []
+            for index in range(frame_count):
+                path = f"{output_dir}/frame_{index:02d}.jpg"
+                with open(path, "wb") as image_file:
+                    image_file.write(f"frame-{index}".encode())
+                paths.append(path)
+            return paths
+
+        with patch("checks.attribute_verification.vlm_verifier.msc") as mock_msc:
+            mock_msc.is_file.return_value = True
+            mock_msc.open.return_value.__enter__.return_value = BytesIO(b"video")
+            mock_msc.open.return_value.__exit__.return_value = None
+            with patch.object(self.verifier, "_extract_frames", side_effect=fake_extract_frames):
+                is_correct, answer, reasoning = await self.verifier.verify_question(
+                    "storage/video.mp4", "What changed?", {"A": "weather", "B": "nothing"}, "A"
+                )
+
+        self.assertTrue(is_correct)
+        self.assertEqual(answer, "A")
+        self.assertIsNone(reasoning)
+        request = self.verifier.client.chat.completions.create.call_args.kwargs
+        content = request["messages"][1]["content"]
+        self.assertEqual(
+            content[0]["text"],
+            "You are shown 3 frames sampled in chronological order from a single generated video; "
+            "consider all of them when answering.\n\n"
+            "What changed?\nA) weather\nB) nothing\n\n"
+            "Answer with only a single letter (A, B, C, or D).",
+        )
+        self.assertEqual([item["type"] for item in content], ["text", "image_url", "image_url", "image_url"])
 
     async def test_verify_question_returns_unknown_when_content_not_parseable(self) -> None:
         """verify_question: no A-D regex match, strip/upper not in A-D → vlm_answer UNKNOWN."""
@@ -224,7 +315,9 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
             mock_msc.open.return_value.__enter__.return_value = BytesIO(b"x")
             mock_msc.open.return_value.__exit__.return_value = None
             with patch.object(self.verifier, "_extract_first_frame", side_effect=fake_extract):
-                is_correct, vlm_answer = await self.verifier.verify_question("v.mp4", "Q?", {"A": "a", "B": "b"}, "A")
+                is_correct, vlm_answer, _ = await self.verifier.verify_question(
+                    "v.mp4", "Q?", {"A": "a", "B": "b"}, "A"
+                )
         self.assertEqual(vlm_answer, "UNKNOWN")
         self.assertFalse(is_correct)
 
@@ -244,7 +337,9 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
             mock_msc.open.return_value.__enter__.return_value = BytesIO(b"x")
             mock_msc.open.return_value.__exit__.return_value = None
             with patch.object(self.verifier, "_extract_first_frame", side_effect=fake_extract):
-                is_correct, vlm_answer = await self.verifier.verify_question("v.mp4", "Q?", {"A": "a", "B": "b"}, "A")
+                is_correct, vlm_answer, _ = await self.verifier.verify_question(
+                    "v.mp4", "Q?", {"A": "a", "B": "b"}, "A"
+                )
         self.assertFalse(is_correct)
         self.assertEqual(vlm_answer, "B")
 
@@ -289,7 +384,7 @@ class TestVLMVerifier(unittest.IsolatedAsyncioTestCase):
             mock_msc.open.return_value.__enter__.return_value = BytesIO(b"x")
             mock_msc.open.return_value.__exit__.return_value = None
             with patch.object(self.verifier, "_extract_first_frame", side_effect=fake_extract):
-                is_correct, vlm_answer = await self.verifier.verify_question("v.mp4", "Q?", {"A": "a"}, "A")
+                is_correct, vlm_answer, _ = await self.verifier.verify_question("v.mp4", "Q?", {"A": "a"}, "A")
         self.assertTrue(is_correct)
         self.assertEqual(vlm_answer, "A")
         self.assertEqual(self.verifier.client.chat.completions.create.call_count, 2)

@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
@@ -21,30 +20,15 @@ py_test(
     srcs = ["auth_test.py"],
     deps = [
         "//services/framework:auth",
-        requirement("fastapi"),
-        requirement("httpx"),
-        requirement("pytest"),
+        "@pypi//fastapi",
+        "@pypi//httpx",  # keep: runtime backend for starlette/fastapi TestClient, not a static import
     ],
 )
 
 py_test(
-    name = "streaming_test",
-    srcs = ["streaming_test.py"],
-    deps = [
-        "//services/framework:streaming",
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
-    ],
-)
-
-py_test(
-    name = "concurrency_test",
-    srcs = ["concurrency_test.py"],
-    deps = [
-        "//services/framework:concurrency",
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
-    ],
+    name = "job_slots_test",
+    srcs = ["job_slots_test.py"],
+    deps = ["//services/framework:job_slots"],
 )
 
 py_test(
@@ -52,7 +36,52 @@ py_test(
     srcs = ["service_base_test.py"],
     deps = [
         "//services/framework:service_base",
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
     ],
+)
+
+py_test(
+    name = "metrics_test",
+    srcs = ["metrics_test.py"],
+    deps = [
+        "//services/framework:job_slots",
+        "//services/framework:metrics",
+    ],
+)
+
+py_test(
+    name = "checker_job_test",
+    srcs = ["checker_job_test.py"],
+    deps = [
+        "//database:api_client",
+        "//database:api_models",
+        "//services/framework:checker_job",
+        "//utils:cancellation",
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
+    ],
+)
+
+py_test(
+    name = "checker_app_test",
+    srcs = ["checker_app_test.py"],
+    deps = [
+        "//database:api_models",
+        "//services/framework:checker_app",
+        "//services/framework:worker_settings",
+        "//services/framework/request_handlers:json_request_handler",
+        "//utils:environment",
+        "//utils:gpu",
+        "@pypi//fastapi",
+        "@pypi//httpx",  # keep: runtime backend for starlette/fastapi TestClient, not a static import
+        "@pypi//pydantic",
+        "@pypi//pydantic_settings",
+    ],
+)
+
+py_test(
+    name = "gpu_health_test",
+    srcs = ["gpu_health_test.py"],
+    deps = ["//services/framework:gpu_health"],
 )

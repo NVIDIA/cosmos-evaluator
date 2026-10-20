@@ -23,9 +23,9 @@ class TestBazel(unittest.TestCase):
     def test_get_runfiles_path_success(self) -> None:
         """Test successful runfiles path resolution."""
         # This test assumes the file exists in the actual runfiles
-        result = get_runfiles_path("checks/vlm/config/endpoints.json")
+        result = get_runfiles_path("checks/cosmos_evaluator.yaml")
         if result:  # Only assert if runfiles are available
-            self.assertTrue(result.endswith("_main/checks/vlm/config/endpoints.json"))
+            self.assertTrue(result.endswith("_main/checks/cosmos_evaluator.yaml"))
 
     @patch("utils.bazel.runfiles")
     @patch("utils.bazel.path.exists")
@@ -33,18 +33,18 @@ class TestBazel(unittest.TestCase):
         """Test successful runfiles path resolution with mocked dependencies."""
         # Setup mocks
         mock_r = Mock()
-        mock_r.Rlocation.return_value = "/mock/path/_main/checks/vlm/config/endpoints.json"
+        mock_r.Rlocation.return_value = "/mock/path/_main/checks/cosmos_evaluator.yaml"
         mock_runfiles.Create.return_value = mock_r
         mock_exists.return_value = True
 
         # Test
-        result = get_runfiles_path("checks/vlm/config/endpoints.json")
+        result = get_runfiles_path("checks/cosmos_evaluator.yaml")
 
         # Assertions
-        self.assertEqual(result, "/mock/path/_main/checks/vlm/config/endpoints.json")
+        self.assertEqual(result, "/mock/path/_main/checks/cosmos_evaluator.yaml")
         mock_runfiles.Create.assert_called_once()
-        mock_r.Rlocation.assert_called_once_with("_main/checks/vlm/config/endpoints.json")
-        mock_exists.assert_called_once_with("/mock/path/_main/checks/vlm/config/endpoints.json")
+        mock_r.Rlocation.assert_called_once_with("_main/checks/cosmos_evaluator.yaml")
+        mock_exists.assert_called_once_with("/mock/path/_main/checks/cosmos_evaluator.yaml")
 
     @patch("utils.bazel.runfiles")
     def test_get_runfiles_path_runfiles_create_fails(self, mock_runfiles: Mock) -> None:
@@ -143,8 +143,8 @@ class TestBazel(unittest.TestCase):
         """Test that a leading slash in repo_path is sanitized correctly."""
         # Setup mocks
         mock_r = Mock()
-        input_path = "/checks/vlm/config/endpoints.json"
-        expected_runfiles_path = "_main/checks/vlm/config/endpoints.json"  # leading slash removed
+        input_path = "/checks/cosmos_evaluator.yaml"
+        expected_runfiles_path = "_main/checks/cosmos_evaluator.yaml"  # leading slash removed
         expected_runtime_path = f"/mock/path/{expected_runfiles_path}"
         mock_r.Rlocation.return_value = expected_runtime_path
         mock_runfiles.Create.return_value = mock_r

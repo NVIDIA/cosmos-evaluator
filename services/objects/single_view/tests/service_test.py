@@ -15,17 +15,20 @@
 
 """Unit tests for ObjectsService."""
 
+import asyncio
 import contextlib
 import math
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 from pydantic import ValidationError
 
 from checks.objects.single_view.object_processor_base import ObjectProcessorBase
+from checks.utils.video import GpuUnavailableDecodeError
 from services.objects.single_view.models import (
     ObjectsCloudRequest,
     ObjectsRequest,
@@ -49,6 +52,13 @@ class TestObjectsService(unittest.IsolatedAsyncioTestCase):
 
         self.world_video_file = Path(self.temp_dir) / "test_world_video.mp4"
         self.world_video_file.write_text("mock world video content")
+
+        # Validation now probes both videos with ffprobe. The fixtures above are text files, and the container's
+        # ffmpeg cannot decode H.264 without a GPU anyway, so the probe is stubbed here and driven explicitly by the
+        # tests that care what it returns.
+        probe_patcher = patch("services.objects.single_view.service.get_video_dimensions", return_value=(1920, 1080))
+        self.mock_probe = probe_patcher.start()
+        self.addCleanup(probe_patcher.stop)
 
         self.valid_config = {
             "av.objects_single_view": {
@@ -117,6 +127,68 @@ class TestObjectsService(unittest.IsolatedAsyncioTestCase):
             await self.service.validate_input(invalid_request)
 
         self.assertIn("Video file does not exist", str(context.exception))
+
+    async def test_service_validation_missing_world_video(self) -> None:
+        """A missing world-model video is rejected here rather than by the static processor mid-run."""
+        invalid_request = ObjectsRequest(
+            input_data_path=str(self.input_dir),
+            clip_id="test_clip",
+            camera_name="front_camera",
+            video_path=str(self.video_file),
+            world_video_path="/nonexistent/world_video.mp4",
+            config=self.valid_config,
+            model_device="cpu",
+            verbose="INFO",
+        )
+
+        with self.assertRaises(ValueError) as context:
+            await self.service.validate_input(invalid_request)
+
+        self.assertIn("World model video file does not exist", str(context.exception))
+
+    async def test_service_validation_rejects_undecodable_video(self) -> None:
+        """A file that downloaded but has no video stream is the caller's problem, so it fails as a ValueError (422).
+
+        Existence alone let a zero-byte or truncated download through, and the run then died deep inside the frame
+        loop after paying for the RDS zip and the model load.
+        """
+        self.mock_probe.return_value = None
+        request = ObjectsRequest(
+            input_data_path=str(self.input_dir),
+            clip_id="test_clip",
+            camera_name="front_camera",
+            video_path=str(self.video_file),
+            world_video_path=str(self.world_video_file),
+            config=self.valid_config,
+            model_device="cpu",
+            verbose="INFO",
+        )
+
+        with self.assertRaises(ValueError) as context:
+            await self.service.validate_input(request)
+
+        self.assertIn("not a readable video", str(context.exception))
+
+    async def test_service_validation_propagates_gpu_unavailable(self) -> None:
+        """An unusable GPU must not be laundered into a 422: the input is fine and the replica is not.
+
+        ``GpuUnavailableDecodeError`` is a ``VideoDecodeError`` rather than a ``ValueError``, so it reaches the
+        transport as a 500 and the job's recorded error names the GPU instead of blaming the video.
+        """
+        self.mock_probe.side_effect = GpuUnavailableDecodeError("ffprobe could not initialize CUDA")
+        request = ObjectsRequest(
+            input_data_path=str(self.input_dir),
+            clip_id="test_clip",
+            camera_name="front_camera",
+            video_path=str(self.video_file),
+            world_video_path=str(self.world_video_file),
+            config=self.valid_config,
+            model_device="cpu",
+            verbose="INFO",
+        )
+
+        with self.assertRaises(GpuUnavailableDecodeError):
+            await self.service.validate_input(request)
 
     @patch("services.objects.single_view.service.api.run_object_processors")
     async def test_service_mocked_processing(self, mock_run: MagicMock) -> None:
@@ -446,6 +518,65 @@ class TestObjectsService(unittest.IsolatedAsyncioTestCase):
             # Should not raise any exception
             await self.service.cleanup(nonexistent_dir)
 
+    @patch("services.objects.single_view.service.api.run_object_processors")
+    async def test_process_cancellation_sets_event_and_drains_worker(self, mock_run: MagicMock) -> None:
+        """Cancelling ``process`` must set ``cancel_event`` and wait for the executor thread to unwind.
+
+        This is the zombie-thread guard: cancelling the coroutine (client disconnect / arbitrator read-timeout)
+        does not by itself stop the ``run_in_executor`` thread, so ``process`` flips the cooperative flag and drains
+        the worker before re-raising ``CancelledError`` — guaranteeing the pipeline is no longer touching files by
+        the time the caller deletes the temp dir.
+        """
+        request = ObjectsRequest(
+            input_data_path=str(self.input_dir),
+            clip_id="test_clip",
+            camera_name="front_camera",
+            video_path=str(self.video_file),
+            world_video_path=str(self.world_video_file),
+            config=self.valid_config,
+            model_device="cpu",
+            verbose="INFO",
+        )
+
+        started = threading.Event()
+        drained = threading.Event()
+
+        def fake_run(**kwargs: object) -> dict:
+            cancel_event = kwargs["cancel_event"]
+            assert isinstance(cancel_event, threading.Event)
+            started.set()
+            # Block like a hot per-frame loop would, unwinding only once cancellation is signalled.
+            if not cancel_event.wait(timeout=5.0):
+                raise AssertionError("cancel_event was never set by process()")
+            drained.set()
+            return {
+                "dynamic": {
+                    "processed_frames": 0,
+                    "total_video_frames": 0,
+                    "track_ids": set(),
+                    "processed_frame_ids": [],
+                }
+            }
+
+        mock_run.side_effect = fake_run
+
+        cancel_event = threading.Event()
+        task = asyncio.create_task(self.service.process(request, cancel_event=cancel_event))
+
+        # Wait until the worker thread has actually started before cancelling.
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(started.is_set(), "worker thread did not start")
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertTrue(cancel_event.is_set(), "process() must set cancel_event on cancellation")
+        self.assertTrue(drained.wait(timeout=5.0), "worker thread must be drained before cancellation propagates")
+
     # Tests for _setup_output_dir method
     def test_setup_output_dir_creates_temp_dir(self) -> None:
         """Test _setup_output_dir creates a temp directory under /tmp/objects/."""
@@ -522,13 +653,15 @@ class TestObjectsService(unittest.IsolatedAsyncioTestCase):
         }
         mock_run.return_value = mock_results
 
-        await self.service.process(request)
+        result = await self.service.process(request)
 
         # Verify that run_object_processors was called with default config
         mock_run.assert_called_once()
         call_kwargs = mock_run.call_args[1]
         expected_default_config = ObjectProcessorBase.get_default_config()
         self.assertEqual(call_kwargs["config"], expected_default_config)
+        # The result reports the effective config actually used (the resolved defaults), not the raw None request.
+        self.assertEqual(result.config_summary, expected_default_config)
 
     @patch("services.objects.single_view.service.api.run_object_processors")
     async def test_default_config_used_when_config_is_empty(self, mock_run: MagicMock) -> None:
@@ -559,13 +692,53 @@ class TestObjectsService(unittest.IsolatedAsyncioTestCase):
         }
         mock_run.return_value = mock_results
 
-        await self.service.process(request)
+        result = await self.service.process(request)
 
         # Verify that run_object_processors was called with default config
         mock_run.assert_called_once()
         call_kwargs = mock_run.call_args[1]
         expected_default_config = ObjectProcessorBase.get_default_config()
         self.assertEqual(call_kwargs["config"], expected_default_config)
+        # An empty {} request is treated identically to None: the result reports the resolved defaults, not {}.
+        self.assertEqual(result.config_summary, expected_default_config)
+
+    @patch("services.objects.single_view.service.api.run_object_processors")
+    async def test_request_config_used_verbatim_not_merged(self, mock_run: MagicMock) -> None:
+        """A provided request config is the FULL config for the run — passed through as-is, NOT merged over the
+        image defaults (the design requires a complete config so each run is self-describing)."""
+        request_config = {"av.objects_single_view": {"overlap_check": {"traffic_light": {"method": "ratio"}}}}
+        request = ObjectsRequest(
+            input_data_path=str(self.input_dir),
+            clip_id="test_clip",
+            camera_name="front_camera",
+            video_path=str(self.video_file),
+            world_video_path=str(self.world_video_file),
+            config=request_config,
+            model_device="cpu",
+            verbose="INFO",
+        )
+        mock_run.return_value = {
+            "dynamic": {
+                "processed_frames": 5,
+                "total_video_frames": 100,
+                "score_matrix": None,
+                "track_ids": {1, 2, 3},
+                "processed_frame_ids": [0, 1, 2, 3, 4],
+                "mean_score": 0.75,
+                "std_score": 0.15,
+                "min_score": 0.5,
+                "max_score": 0.9,
+            }
+        }
+
+        result = await self.service.process(request)
+
+        call_kwargs = mock_run.call_args[1]
+        # Used exactly as sent — no default keys (e.g. debug_dump / hallucination_detector) merged in.
+        self.assertEqual(call_kwargs["config"], request_config)
+        self.assertNotIn("hallucination_detector", call_kwargs["config"]["av.objects_single_view"])
+        # A non-empty config is reported verbatim in the result (it is the full config used for the run).
+        self.assertEqual(result.config_summary, request_config)
 
 
 class TestObjectsCloudRequestService(unittest.IsolatedAsyncioTestCase):
@@ -638,15 +811,14 @@ class TestObjectsCloudRequestService(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIn("augmented_video_url", str(context.exception))
 
-        # Test missing world_model_video_url
-        with self.assertRaises(Exception) as context:
-            ObjectsCloudRequest(  # type: ignore[call-arg]  # deliberately omits required world_model_video_url
-                rds_hq_url="https://s3.amazonaws.com/bucket/rds_hq.zip",
-                augmented_video_url="https://s3.amazonaws.com/bucket/video.mp4",
-                camera_name="front_camera",
-                config=self.valid_config,
-            )
-        self.assertIn("world_model_video_url", str(context.exception))
+        # world_model_video_url is optional (omitted in camera-only mode): a request without it is valid.
+        ObjectsCloudRequest(
+            rds_hq_url="https://s3.amazonaws.com/bucket/rds_hq.zip",
+            augmented_video_url="https://s3.amazonaws.com/bucket/video.mp4",
+            camera_name="front_camera",
+            camera_only=True,
+            config=self.valid_config,
+        )
 
         # Test missing camera_name
         with self.assertRaises(Exception) as context:

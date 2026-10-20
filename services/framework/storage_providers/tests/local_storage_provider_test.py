@@ -60,7 +60,7 @@ class TestLocalStorageProviderMakeKeyPrefix(unittest.TestCase):
             "/tmp/output/egomotion/cam_front/",
         )
 
-    def test_absolute_first_part_with_trailing_slash_normalised(self) -> None:
+    def test_absolute_first_part_with_trailing_slash_normalized(self) -> None:
         self.assertEqual(
             self.provider.make_key_prefix("/tmp/output/", "egomotion", "cam_front"),
             "/tmp/output/egomotion/cam_front/",

@@ -15,6 +15,7 @@
 
 import unittest
 
+import attrs
 from omegaconf import DictConfig as LazyDict
 
 from checks.utils.models.cwip.modules.configs.defaults.model import (
@@ -38,6 +39,8 @@ class TestInferenceConfig(unittest.TestCase):
         self.assertTrue(cfg.use_gpu_video_encoding)
         self.assertEqual(cfg.detailed_vis_subplot_resolution, (640, 360))
         self.assertEqual(cfg.patch_classifier_activation, "sigmoid")
+        self.assertFalse(cfg.blacken_input_world_frames)
+        self.assertFalse(cfg.camera_only_mode)
 
     def test_custom_values(self) -> None:
         cfg = InferenceConfig(
@@ -51,6 +54,8 @@ class TestInferenceConfig(unittest.TestCase):
             use_gpu_video_encoding=False,
             detailed_vis_subplot_resolution=(1280, 720),
             patch_classifier_activation="softmax",
+            blacken_input_world_frames=True,
+            camera_only_mode=True,
         )
         self.assertTrue(cfg.mode)
         self.assertEqual(cfg.output_dir, "/tmp/output")
@@ -62,11 +67,22 @@ class TestInferenceConfig(unittest.TestCase):
         self.assertFalse(cfg.use_gpu_video_encoding)
         self.assertEqual(cfg.detailed_vis_subplot_resolution, (1280, 720))
         self.assertEqual(cfg.patch_classifier_activation, "softmax")
+        self.assertTrue(cfg.blacken_input_world_frames)
+        self.assertTrue(cfg.camera_only_mode)
 
     def test_separate_instances(self) -> None:
         cfg1 = InferenceConfig()
         cfg2 = InferenceConfig()
         self.assertIsNot(cfg1, cfg2)
+
+    def test_asdict_serializes_fields(self) -> None:
+        """attrs.asdict exposes the attrs-generated fields, so custom values survive serialization."""
+        cfg = InferenceConfig(mode=True, chunk_threshold=256, blacken_input_world_frames=True, camera_only_mode=True)
+        as_dict = attrs.asdict(cfg)
+        self.assertTrue(as_dict["mode"])
+        self.assertEqual(as_dict["chunk_threshold"], 256)
+        self.assertTrue(as_dict["blacken_input_world_frames"])
+        self.assertTrue(as_dict["camera_only_mode"])
 
 
 class TestModelConfig(unittest.TestCase):

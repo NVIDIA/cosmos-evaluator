@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_library.bzl", "py_library")
 
 py_library(
@@ -21,7 +20,7 @@ py_library(
     srcs = ["json_request_handler.py"],
     visibility = ["//visibility:public"],
     deps = [
-        requirement("fastapi"),
-        requirement("pydantic"),
+        "@pypi//fastapi",
+        "@pypi//pydantic",
     ],
 )

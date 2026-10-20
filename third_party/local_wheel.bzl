@@ -29,6 +29,12 @@ that cannot come from PyPI. See `third_party/opencv/build_wheel.sh`, `third_part
 def _local_wheel_impl(repository_ctx):
     """Repository rule that extracts a committed .whl (a zip archive) and overlays a BUILD file."""
 
+    # Nothing below reads the wheel through a label -- `extract` is handed a symlink created inside the repo -- so Bazel
+    # would not otherwise know this rule depends on the wheel's contents. A rebuilt wheel would then leave an
+    # already-extracted repo untouched, serving the previous build's modules and metadata indefinitely (a fresh checkout
+    # on a machine with a warm output base included, which is most CI runners). Watch the source explicitly.
+    repository_ctx.watch(repository_ctx.attr.src)
+
     # A wheel is a zip archive, but `extract` infers the archive format from the file extension and does not recognize
     # `.whl` (and this Bazel's `extract` has no format override). Symlink the wheel under a `.zip` name so the zip
     # format is inferred, then extract into the repo root so the wheel's top-level `cv2/` package and

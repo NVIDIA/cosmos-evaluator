@@ -15,7 +15,12 @@
 
 import unittest
 
-from checks.utils.object_class_names import class_name_to_rds_label
+from checks.utils.object_class_names import (
+    OBJECT_CLASS_TO_RDS_TYPES,
+    class_name_to_rds_label,
+    normalize_object_class_name,
+    object_class_matches,
+)
 
 
 class TestObjectClassNames(unittest.TestCase):
@@ -23,6 +28,23 @@ class TestObjectClassNames(unittest.TestCase):
         self.assertEqual(class_name_to_rds_label("traffic_light"), "TrafficLight")
         self.assertEqual(class_name_to_rds_label("traffic_sign"), "TrafficSign")
         self.assertEqual(class_name_to_rds_label("road_boundary"), "RoadBoundary")
+
+    def test_normalize_object_class_name(self) -> None:
+        self.assertEqual(normalize_object_class_name("traffic_light"), "trafficlight")
+        self.assertEqual(normalize_object_class_name("TrafficLight"), "trafficlight")
+        self.assertEqual(normalize_object_class_name("traffic-light"), "trafficlight")
+
+    def test_object_class_matches_covers_snake_and_rds_labels(self) -> None:
+        for class_name, rds_types in OBJECT_CLASS_TO_RDS_TYPES.items():
+            self.assertTrue(object_class_matches(class_name, class_name))
+            self.assertTrue(object_class_matches(class_name_to_rds_label(class_name), class_name))
+            for rds_type in rds_types:
+                self.assertTrue(object_class_matches(rds_type, class_name))
+
+    def test_object_class_matches_rejects_different_classes(self) -> None:
+        self.assertFalse(object_class_matches("TrafficLight", "traffic_sign"))
+        self.assertFalse(object_class_matches("TrafficSign", "traffic_light"))
+        self.assertFalse(object_class_matches(None, "traffic_light"))
 
 
 if __name__ == "__main__":

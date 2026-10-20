@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 import json
 import logging
 import mimetypes
@@ -47,6 +47,7 @@ from services.framework.storage_providers.utils.local import is_local_url, symli
 from services.framework.storage_providers.utils.s3 import parse_s3_url
 from services.framework.url.security import check_url_security
 from services.settings_base import SettingsBase
+from utils.storage_url import parse_storage_url
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,39 @@ logger = logging.getLogger(__name__)
 # OSError), and the S3StorageError we raise explicitly on a non-206 response or a short read. A genuine programming
 # error (AttributeError, etc.) is intentionally left to propagate.
 _RANGED_DOWNLOAD_FALLBACK_ERRORS = (aiohttp.ClientError, OSError, TimeoutError, S3StorageError)
+
+# Transient transfer failures worth retrying in place before giving up on a download attempt. ClientPayloadError covers
+# aiohttp 3.14's spurious ContentLengthError when a clean close lands while the parser is paused by back-pressure (all
+# bytes received, message never finalized); ClientConnectionError covers disconnects plus connector and OS-level socket
+# errors; asyncio.TimeoutError covers sock_read/sock_connect expiry (SocketTimeoutError subclasses it).
+_RETRYABLE_DOWNLOAD_ERRORS = (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError, asyncio.TimeoutError)
+
+
+def _is_retryable_download_error(exc: BaseException) -> bool:
+    """Reports whether a failed download attempt is worth retrying as-is.
+
+    Deliberately narrower than :data:`_RANGED_DOWNLOAD_FALLBACK_ERRORS`: the ``S3StorageError`` raised for a non-206
+    response, a short read, or a refused redirect must keep degrading to the single-stream path immediately rather than
+    burning every attempt first. A ``ClientResponseError`` is retried only for 5xx — a 403 from an expired presigned URL
+    or a 404 will never succeed on retry.
+    """
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return exc.status >= 500
+    return isinstance(exc, _RETRYABLE_DOWNLOAD_ERRORS)
+
+
+def _describe_download_error(exc: BaseException) -> str:
+    """Renders ``exc`` for a log line without echoing the URL it may be carrying.
+
+    ``ClientResponseError`` embeds ``request_info.real_url`` in both ``__str__`` and ``__repr__``, and for these
+    downloads that URL is a presigned one whose query string holds ``X-Amz-Credential`` / ``X-Amz-Signature``. Only
+    the type and status are reportable. Every other transfer failure carries a URL-free message (a payload error
+    quotes byte counts, a connector error quotes host:port), so its text is kept for diagnostics.
+    """
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return f"{type(exc).__name__}(status={exc.status})"
+    detail = str(exc)
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 class S3StorageProvider:
@@ -93,6 +127,10 @@ class S3StorageProvider:
     def from_settings(cls, bucket_name: str) -> S3StorageProvider:
         """Creates an S3StorageProvider from SettingsBase environment configuration.
 
+        The caller names the bucket, which need not be the one the configured storage URL addresses; only the region
+        is taken from that URL, and only when it is an S3 URL carrying one. Signing against the wrong region makes
+        AWS reject every request, so an unset region falls back to ``us-east-1`` and its global endpoint.
+
         Args:
             bucket_name: S3 bucket name
 
@@ -100,11 +138,19 @@ class S3StorageProvider:
             Configured S3StorageProvider instance
         """
         settings = SettingsBase(_env_file=SettingsBase.get_env_files())
+        storage_url = settings.output_storage_url or settings.storage_url
+        region = (
+            parse_storage_url(storage_url, settings.output_storage_type).region
+            if storage_url and settings.output_storage_type == "s3"
+            else None
+        )
+        credentials = settings.s3_credentials
         config = S3Config(
             bucket_name=bucket_name,
-            aws_access_key_id=settings.storage_access_key,
-            aws_secret_access_key=settings.storage_secret_key,
-            region_name=settings.storage_region or "us-east-1",
+            aws_access_key_id=credentials.access_key,
+            aws_secret_access_key=credentials.secret_key,
+            aws_session_token=credentials.session_token,
+            region_name=region or "us-east-1",
         )
         return cls(config)
 
@@ -689,6 +735,10 @@ class S3StorageProvider:
         the read and connect budgets come from :class:`S3Config` (``download_sock_read_timeout`` /
         ``download_sock_connect_timeout``).
 
+        Transient transfer failures (payload/connection errors, socket timeouts, 5xx) are retried with exponential
+        backoff per :func:`_is_retryable_download_error`, bounded by ``download_max_attempts``. In the ranged path each
+        part retries independently. Non-transient failures (4xx, a refused redirect) fail on the first attempt.
+
         Local URLs (``file://`` URIs and plain absolute / relative filesystem paths) bypass the network entirely and are
         symlinked into ``destination`` via :func:`services.framework.storage_providers.utils.local.symlink_local_url`.
         That lets a single S3-backed input provider mix cloud and local-disk URLs in the same request without flipping
@@ -696,7 +746,7 @@ class S3StorageProvider:
 
         Plain ``http://`` URLs are rejected: :func:`services.framework.url.security.check_url_security` raises
         :class:`InsecureUrlError` for any unencrypted HTTP scheme. This aligns with
-        ``checks/utils/multistorage.py:is_remote_path``, which intentionally recognises only ``https://``.
+        ``checks/utils/multistorage.py:is_remote_path``, which intentionally recognizes only ``https://``.
 
         Args:
             url: ``s3://bucket/key`` URI, an ``https://`` URL (e.g. presigned), a ``file://`` URI, or a plain filesystem
@@ -737,7 +787,10 @@ class S3StorageProvider:
 
         try:
             ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            # read_bufsize is the StreamReader's low-water mark (high-water is twice it), so matching it to the chunk
+            # size the readers below request is what actually keeps the parser unpaused — iter_chunked alone only
+            # drains the buffer faster, it never widens it past aiohttp's 64 KiB default.
+            async with aiohttp.ClientSession(timeout=timeout, read_bufsize=self.config.download_chunk_size) as session:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 total_bytes = await self._probe_download_size(session, download_url, ssl_ctx)
 
@@ -788,6 +841,42 @@ class S3StorageProvider:
             logger.debug("Size probe failed (%s); using single-stream download", exc)
             return None
 
+    async def _transfer_with_retry(self, description: str, transfer: Callable[[], Awaitable[None]]) -> None:
+        """Runs ``transfer`` with exponential-backoff retries on transient HTTP/network failures.
+
+        Both call sites rewrite their destination region from scratch on every attempt (:meth:`_download_stream`
+        reopens with ``"wb"``; a ranged part seeks back to its own offset), so a retry can never leave a partial or
+        interleaved result behind. Non-transient failures — a refused redirect, a range request the server declined,
+        a 4xx — propagate on the first attempt so the caller's fallback or error path runs without delay.
+
+        Args:
+            description: Human-readable label for the transfer, used in retry logs (e.g. ``"bytes=0-1048575"``)
+            transfer: Zero-argument coroutine factory performing one complete attempt
+
+        Raises:
+            Exception: The last failure, once the attempt budget is exhausted or the error is not retryable
+        """
+        attempts = self.config.download_max_attempts
+        for attempt in range(1, attempts + 1):
+            try:
+                await transfer()
+                return
+            except Exception as exc:
+                if attempt == attempts or not _is_retryable_download_error(exc):
+                    raise
+                delay = self.config.download_retry_backoff_base * (
+                    self.config.download_retry_backoff_factor ** (attempt - 1)
+                )
+                logger.warning(
+                    "Download of %s failed (attempt %d/%d): %s — retrying in %.1fs",
+                    description,
+                    attempt,
+                    attempts,
+                    _describe_download_error(exc),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
     async def _download_ranged(
         self,
         session: aiohttp.ClientSession,
@@ -800,8 +889,9 @@ class S3StorageProvider:
 
         The object is split into ``multipart_chunksize`` byte parts fetched with up to ``max_concurrency`` in flight.
         The destination is preallocated to ``total_bytes`` and each part seeks to its own offset, so the concurrent
-        writers never overlap. Raises if any part fails to honor the range request, letting the caller fall back to a
-        single streaming GET.
+        writers never overlap. A part that hits a transient network failure is retried on its own (releasing its
+        concurrency slot while it backs off); a part that fails for a non-transient reason — the server declining the
+        range request, or a short read — raises, letting the caller fall back to a single streaming GET.
         """
         chunk_size = self.config.multipart_chunksize
         ranges: list[tuple[int, int]] = []
@@ -832,7 +922,7 @@ class S3StorageProvider:
                 try:
                     await asyncio.to_thread(file_handle.seek, part_start)
                     bytes_written = 0
-                    async for data in response.content.iter_chunked(1 << 16):
+                    async for data in response.content.iter_chunked(self.config.download_chunk_size):
                         await asyncio.to_thread(file_handle.write, data)
                         bytes_written += len(data)
                     # A short read would silently leave the preallocated zero-fill in place, corrupting the file. Detect
@@ -846,7 +936,12 @@ class S3StorageProvider:
                 finally:
                     await asyncio.to_thread(file_handle.close)
 
-        await asyncio.gather(*(fetch_part(s, e) for s, e in ranges))
+        async def fetch_part_with_retry(part_start: int, part_end: int) -> None:
+            # Retrying the individual part keeps one flaky connection from demoting the whole object to the much
+            # slower single-stream fallback. Each attempt seeks back to part_start, so a partial write is overwritten.
+            await self._transfer_with_retry(f"bytes={part_start}-{part_end}", lambda: fetch_part(part_start, part_end))
+
+        await asyncio.gather(*(fetch_part_with_retry(s, e) for s, e in ranges))
 
     @staticmethod
     def _preallocate_file(destination: Path, total_bytes: int) -> None:
@@ -857,20 +952,28 @@ class S3StorageProvider:
     async def _download_stream(
         self, session: aiohttp.ClientSession, url: str, destination: Path, ssl_ctx: ssl.SSLContext
     ) -> None:
-        """Downloads ``url`` to ``destination`` with a single streaming GET (the fallback / small-object path)."""
-        # SSRF hardening: aiohttp follows redirects by default, so a validated (or allowlisted) URL could
-        # 3xx-redirect to a private/internal target that check_url_security never saw. Block redirects and reject
-        # any 3xx explicitly (raise_for_status only covers 4xx/5xx) so the validated host is the one we fetch from.
-        async with session.get(url, ssl=ssl_ctx, allow_redirects=False) as response:
-            if 300 <= response.status < 400:
-                raise S3StorageError(
-                    f"Refusing to follow a download redirect (HTTP {response.status})",
-                    operation="download_from_url",
-                )
-            response.raise_for_status()
-            async with aiofiles.open(destination, "wb") as file:
-                async for chunk in response.content.iter_chunked(8192):
-                    await file.write(chunk)
+        """Downloads ``url`` to ``destination`` with a single streaming GET (the fallback / small-object path).
+
+        Each attempt reopens ``destination`` with ``"wb"``, truncating whatever a previous failed attempt wrote, so
+        retrying is safe.
+        """
+
+        async def attempt() -> None:
+            # SSRF hardening: aiohttp follows redirects by default, so a validated (or allowlisted) URL could
+            # 3xx-redirect to a private/internal target that check_url_security never saw. Block redirects and reject
+            # any 3xx explicitly (raise_for_status only covers 4xx/5xx) so the validated host is the one we fetch from.
+            async with session.get(url, ssl=ssl_ctx, allow_redirects=False) as response:
+                if 300 <= response.status < 400:
+                    raise S3StorageError(
+                        f"Refusing to follow a download redirect (HTTP {response.status})",
+                        operation="download_from_url",
+                    )
+                response.raise_for_status()
+                async with aiofiles.open(destination, "wb") as file:
+                    async for chunk in response.content.iter_chunked(self.config.download_chunk_size):
+                        await file.write(chunk)
+
+        await self._transfer_with_retry("full object", attempt)
 
     async def generate_presigned_url_from_s3_url(
         self,

@@ -40,11 +40,11 @@ _FILE_URI_PREFIX = "file://"
 def is_local_url(url: str) -> bool:
     """Returns True iff ``url`` should be served from the local filesystem.
 
-    Recognises:
+    Recognizes:
 
     - ``file://`` URIs (explicit opt-in via standard URI scheme).
     - Plain path strings with no URL scheme - absolute (``/foo``) or relative (``rel/foo``). This matches the de-facto
-      behaviour of :meth:`LocalStorageProvider.download_from_url` before this helper existed (it ``Path(url)``-ed any
+      behavior of :meth:`LocalStorageProvider.download_from_url` before this helper existed (it ``Path(url)``-ed any
       string and existence-checked it).
 
     Schemes ``s3://``, ``http://``, ``https://``, ``gs://`` etc. are *not* local; callers should fall through to their
@@ -60,7 +60,7 @@ def symlink_local_url(url: str, destination: Path) -> Path:
 
     Mirrors the contract of ``StorageProvider.download_from_url``: after this returns, ``destination`` resolves to the
     file referenced by ``url``. The mechanism is a *symlink*, not a copy, matching the historical
-    :class:`LocalStorageProvider` behaviour - code that mutates the file at ``destination`` will mutate the source.
+    :class:`LocalStorageProvider` behavior - code that mutates the file at ``destination`` will mutate the source.
     Callers that need an independent copy should ``shutil.copy2`` instead.
 
     If ``destination`` already exists (or is a dangling symlink), it is unlinked first so ``os.symlink`` does not raise

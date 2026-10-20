@@ -1,10 +1,13 @@
 # Attribute Verification Check
 
-This checker verifies whether key scene attributes in an augmented video match the expected values configured in `checks/cosmos_evaluator.yaml`. It answers the question *"Does this video show attributes consistent with the attributes I requested from Cosmos?"*. By using this checker, we may filter videos for specific attributes, discarding videos that do not have these attributes.
+This checker verifies whether key attributes in augmented image or video media match the expected values configured in
+`checks/cosmos_evaluator.yaml`. It answers the question *"Does this output show the attributes I requested from
+Cosmos?"* and can filter outputs whose visible attributes do not match.
 
 ## How it works
 
-The attribute verification check evaluates an augmented video against a set of expected scene attributes, such as weather or time of day.
+The attribute verification check evaluates augmented image or video media against expected scene attributes, such as
+weather or time of day.
 
 The processing pipeline is:
 
@@ -17,21 +20,29 @@ The processing pipeline is:
     C: rainy
     ```
 
-2. **Frame Extraction**: Download the augmented video and extract its first frame.
-3. **Question Answering (VLM)**: Ask each generated question against that first frame and compare the VLM answer to the expected answer. For the example question, the VLM might answer `B` if the first video frame appears to be sunny.
-4. **Pass/Fail Decision**: Aggregate per-variable checks and mark the clip as passed only if all VLM answers match the expected answers configured by the user in the question input.
+2. **Question Repair**: Normalize fine-grained values to configured options, remove duplicate or confusing choices, and
+   ensure the expected value and answer letter agree. Optional fixed questions are then appended.
+3. **Evidence Preparation**: Send an image directly, or extract the configured number of evenly spaced video frames.
+4. **Question Answering (VLM)**: Ask each question against the prepared evidence and compare the final parsed answer to
+   the expected answer. Fixed questions may request a brief explanation.
+5. **Pass/Fail Decision**: Pass only when every question receives the expected verdict. Incorrect verdicts and calls
+   that fail to produce a verdict are reported separately.
 
 The implementation is split across:
 
 - `processor.py`, which orchestrates question generation, VLM verification, and summary scoring
 - `question_generator.py`, which generates multiple-choice questions from configured variables and options
-- `vlm_verifier.py`, which extracts the first frame and answers questions with the configured VLM
+- `vlm_verifier.py`, which prepares image or sampled video evidence and answers questions with the configured VLM
 - `run.py`, which provides CLI config loading, execution, and result serialization
 
 ## Prerequisites and Compute Requirements
 
-* **LLM and VLM endpoints**: This checker requires both LLM and VLM endpoints to be configured, See the [Model Setup](#model-setup) for more details.
-* **S3 Bucket and Credentials**: S3 is used to store the input videos for the attribute verification checker. Set up the attribute verification `.env` file with this information if you haven't already by following the instructions in the [Getting Started Guide](../getting_started.md#attribute-verification-check).
+* **LLM and VLM endpoints**: A VLM endpoint is required. An LLM endpoint is also required when generating questions
+  from `selected_variables`; a run containing only `extra_questions` skips question generation. See
+  [Model Setup](#model-setup) for details.
+* **S3 Bucket and Credentials**: S3 can store input media for the attribute verification checker. Set up the attribute
+  verification `.env` file with this information if needed by following the
+  [Getting Started Guide](../getting_started.md#attribute-verification-check).
 * **Checker Compute Requirements**: The checker container on its own is lightweight and CPU-only. Any linux machine will be able to run this checker.
 * **LLM and VLM Compute Requirements**: Any locally deployed LLM or VLM will require a GPU to run. The compute requirements may vary depending on which LLM or VLM is deployed, with specific compute requirements found on the `Model Card` for the model on the [build.nvidia.com](https://build.nvidia.com/) website. The default LLM and VLM for this checker require the following resources:
   - `qwen/qwen3-next-80b-a3b-instruct` (default LLM):
@@ -52,18 +63,21 @@ The implementation is split across:
 
 The check requires:
 
-* **Augmented video**: the Cosmos-augmented video being evaluated
+* **Augmented media**: the Cosmos-augmented image or video being evaluated
 * **Selected variables**: A dictionary with the expected attribute values to verify, such as `weather: sunny`. Each item in the dictionary corresponds to a separate check for the VLM to execute.
 * **Variable options**: the allowed answer choices for each variable.
 
-When providing the augmented video, it is simplest to use remote URIs such as `s3://...` for video inputs when testing locally.
+When providing augmented media, it is simplest to use remote URIs such as `s3://...` when testing locally.
 
-For CLI usage, the augmented video path is provided by the cli arguments, and the expected attributes come from configuration file rather than CLI flags.
+For CLI usage, the media path is provided by the legacy `--augmented-video-path` argument, and the expected attributes
+come from the configuration file rather than CLI flags.
 
 ### Guidance on Constructing Inputs for Good Results
 
-1. Verification is performed on the **first frame only** of the input video, so the checker is best suited to attributes that are visually evident at a glance in the first frame of the video. Make sure that the first frame of the video gives a clear, unobstructed view of the scene and all its attributes. If any of the attributes cannot be identified by a human in the first frame of the video, they will not be identified by the checker either!
-2. Attributes must be detectable by the static scene of the frame. The checker will not watch the entire video, so you cannot ask for attributes that describe what happens in the video. For example, `"scenario": "car accident"` is not a valid attribute. Even if a car accident happens in the video, the VLM wont see it since it only looks at the first frame.
+1. The default `frames: 1` behavior uses only the first video frame. Increase `frames` for attributes or events that may
+   appear later; sampled frames are evenly distributed across the clip and sent together in chronological order.
+2. Use a frame count supported by the VLM endpoint's image limits. For a static attribute, one clear frame is usually
+   more efficient and just as accurate.
 3. It is recommended to limit the selected variables to be a targeted list of 2-4 attributes. Using a large number of attributes may cause the checker to fail more often (since more checks are needed to pass), or may overload the VLM or LLM endpoints.
 4. Variable options should be easy to distinguish from each other. For example, asking the checker to distinguish between `morning`, `noon`, `midday`, and `afternoon` for a `time of day` attribute will result in many inaccuracies, since it is hard to tell the difference between these times of day based on a video alone.
 
@@ -77,8 +91,14 @@ An explanation of each config value is below:
 * **enabled**: Enables or disables the checker in shared configuration. Default: `true`.
 * **selected_variables**: Mapping of attribute names to the expected value for the clip. Each entry produces one verification question. Default: `weather: sunny`, `time_of_day: morning`.
 * **variable_options**: Mapping of attribute names to the full allowed option list that the LLM must use when building answer choices.
+* **exclude_variables**: Attribute names to remove from both selected variables and option pools before generation.
+* **extra_questions**: Optional fixed MCQs. Each entry contains `question`, an `options` mapping, `correct_answer`, and
+  optional `variable`, `value`, and `request_reasoning` fields.
+* **question_generation.generate_options**: Let the LLM invent distinct distractors instead of using
+  `variable_options`; the configured selected value remains the ground-truth answer. Default: `false`.
 * **question_generation.llm.endpoint**: OpenAI-compatible endpoint used for LLM question generation. Default: `https://integrate.api.nvidia.com/v1` (Use this endpoint when connecting to [build.nvidia.com](https://build.nvidia.com/)).
 * **question_generation.llm.model**: LLM model used to generate questions. Default: `qwen/qwen3-next-80b-a3b-instruct`.
+* **question_generation.llm.api_key_env**: Optional environment-variable name containing this endpoint's API key.
 * **question_generation.parameters.frequency_penalty**: Frequency penalty passed to the LLM request. Default: `0.0`.
 * **question_generation.parameters.max_tokens**: Maximum number of output tokens for question generation. Default: `2048`.
 * **question_generation.parameters.presence_penalty**: Presence penalty passed to the LLM request. Default: `0.0`.
@@ -89,6 +109,8 @@ An explanation of each config value is below:
 * **question_generation.system_prompt**: System prompt instructing the LLM to generate a simple JSON multiple-choice question answerable from a single frame.
 * **vlm_verification.vlm.endpoint**: OpenAI-compatible endpoint used for VLM verification. Default: `https://integrate.api.nvidia.com/v1` (Use this endpoint when connecting to [build.nvidia.com](https://build.nvidia.com/)).
 * **vlm_verification.vlm.model**: VLM model used to answer the generated questions. Default: `qwen/qwen3.5-397b-a17b`.
+* **vlm_verification.vlm.api_key_env**: Optional environment-variable name containing this endpoint's API key.
+* **vlm_verification.frames**: Number of evenly spaced frames sent for a video. Images are sent directly. Default: `1`.
 * **vlm_verification.parameters.frequency_penalty**: Frequency penalty passed to the VLM request. Default: `0.0`.
 * **vlm_verification.parameters.max_tokens**: Maximum number of output tokens for the VLM answer. Default: `10`.
 * **vlm_verification.parameters.retry**: Number of retry attempts for retryable VLM failures. Default: `1`.
@@ -99,14 +121,46 @@ An explanation of each config value is below:
 
 The service request also accepts an optional `verbose` value of `DEBUG`, `INFO`, `WARNING`, or `ERROR`.
 
+For example, this override excludes a generated attribute, adds a fixed question with reasoning, and evaluates six
+frames distributed across a video:
+
+```yaml
+exclude_variables:
+  - time_of_day
+extra_questions:
+  - variable: safety_cones
+    value: present
+    question: Are safety cones visible anywhere in the scene?
+    options:
+      A: present
+      B: absent
+    correct_answer: A
+    request_reasoning: true
+question_generation:
+  generate_options: true
+vlm_verification:
+  frames: 6
+```
+
 ## Model Setup
 
 The checker makes two model calls:
 
 1. **An LLM call** to generate one multiple-choice question per configured variable.
-2. **A VLM call** to answer those questions from the video's first frame.
+2. **A VLM call per question** using the image directly or the configured number of sampled video frames.
 
-The models and endpoints for both the VLM and the LLM are configured in `checks/cosmos_evaluator.yaml`, and both read the API key from the `BUILD_NVIDIA_API_KEY` environment variable, set in checks/attribute_verification/.env.
+The models and endpoints for both the VLM and the LLM are configured in `checks/cosmos_evaluator.yaml`. The recommended
+credential setup keeps the two roles explicit in `checks/attribute_verification/.env`:
+
+```dotenv
+LLM_API_KEY=<key-for-question-generation>
+VLM_API_KEY=<key-for-visual-verification>
+```
+
+The same credential may be assigned to both variables when both endpoints accept it. Credentials are resolved from the
+endpoint's optional `api_key_env`, then the role-specific `LLM_API_KEY` or `VLM_API_KEY`. The legacy
+`BUILD_NVIDIA_API_KEY` is retained only as a compatibility fallback. For a custom `api_key_env`, inject the named
+variable into the checker process or container; never put the secret itself in YAML.
 
 By default, the checked-in configuration uses:
 
@@ -136,7 +190,8 @@ dazel run //checks/attribute_verification:run -- \
 
 The documented CLI supports these options:
 
-- **--augmented-video-path** (required): URI to the augmented video file being evaluated.
+- **--augmented-video-path** (required): URI to the augmented image or video being evaluated. The option name is
+  retained for compatibility.
 - **--clip-id** (optional): Clip identifier for the run. If omitted, the CLI generates a UUID automatically.
 - **--config** (optional): Configuration file name to load, without the `.yaml` extension. Defaults to `cosmos_evaluator`.
 - **--config-dir** (optional): Optional path to the directory containing the configuration file.
@@ -148,8 +203,10 @@ The documented CLI supports these options:
 
 The checker produces:
 
-* An **overall pass/fail** result, where `passed = true` only if every generated check passes.
-* A **summary** with `total_checks`, `passed_checks`, and `failed_checks`.
+* An **overall pass/fail** result, where `passed = true` only if every check passes.
+* A **summary** with `total_checks`, `passed_checks`, `failed_checks`, and `errored_checks`. Incorrect model answers are
+  failures; endpoint or media-processing errors and unparseable VLM verdicts (`vlm_answer == "UNKNOWN"`) are errors. If
+  no valid question remains, the result fails with `reason: "no_questions"`.
 * A console summary with the saved output path, overall result, and one line per checked variable.
 * A JSON results file named `{clip_id}.attribute_verification.results.json` under `--output-dir`.
 
@@ -162,7 +219,9 @@ The JSON results will look like this:
   "summary": {
     "total_checks": 2,
     "passed_checks": 2,
-    "failed_checks": 0
+    "failed_checks": 0,
+    "errored_checks": 0,
+    "reason": null
   },
   "checks": [
     {
@@ -174,11 +233,14 @@ The JSON results will look like this:
         "B": "rainy"
       },
       "expected_answer": "A",
+      "request_reasoning": false,
       "vlm_answer": "A",
+      "vlm_reasoning": null,
       "passed": true,
       "error": null
     }
-  ]
+  ],
+  "duration_seconds": 1.25
 }
 ```
 
@@ -196,8 +258,9 @@ The service exposes these endpoints:
 
 The `POST /process` request body includes:
 
-* **clip_id** (required): This can be set to any arbitrary string, and is used to identify the video in the results
-* **augmented_video_url** (required): Remote path (or local/mounted path) for the augmented video
+* **clip_id** (required): This can be set to any arbitrary string, and is used to identify the input media in the results.
+* **augmented_video_url** (required): Remote path (or local/mounted path) for the augmented image or video. The field
+  name is retained for compatibility.
 * **config** (optional): Dictionary with any config values which should be altered from the default value. Defaults to `{}`.
 * **verbose** (optional): Logging level for the run. Supported values are `DEBUG`, `INFO`, `WARNING`, and `ERROR`. Defaults to `INFO`.
 

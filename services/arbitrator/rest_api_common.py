@@ -17,54 +17,88 @@
 Client-agnostic Arbitrator REST API.
 
 This API orchestrates the execution of one or more checks and returns the final aggregated result to the client. The
-client-agnostic base supports a single checker — ``av.objects_single_view`` — and records orchestration rows through
-the cosmos_eval :class:`~database.api_client.ApiClient`. Client overlays extend :class:`ArbitratorApp` (overriding the
-``init_api_client`` / ``request_model`` / ``build_checker_request`` / ``resolve_dispatch`` / report / finalize seams)
-to add more checkers and client-specific behavior without forking this module.
+client-agnostic base supports ``av.objects_single_view``, ``metropolis.hallucination``,
+``metropolis.attribute_verification``, and ``metropolis.physical_plausibility``, and records orchestration rows
+through the :class:`~database.api_client.ApiClient`. A deployment that needs more subclasses :class:`ArbitratorApp`
+(overriding the ``init_api_client`` / ``request_model`` / ``build_checker_request`` / report / finalize seams) to add
+further checkers and deployment-specific behavior without forking this module.
 
 The scheduling engine (the per-replica :class:`~services.arbitrator.waiting_room_queue.WaitingRoom`) is fully generic:
-it is wired with this app's ``build_checker_request`` / ``resolve_dispatch`` / ``_store_checker_result`` /
-``resolve_endpoint`` / ``streaming_dispatcher`` callables, so overriding those instance methods is sufficient to change
-checker behavior.
+it is wired with this app's ``build_checker_request`` and ``_store_checker_result`` callables, so overriding those
+instance methods is sufficient to change checker behavior.
+
+The arbitrator never calls a checker. Every job's payload is written to its ``checker_executions`` row, and checker
+replicas claim the rows naming them whenever they have room; results, liveness and cancellation all travel back through
+the same row. Checker endpoints are still configured, but only so the arbitrator can health-probe a checker at
+admission and proxy its ``/config`` — no work is ever sent to one.
 
 NOTE: This module intentionally does NOT use ``from __future__ import annotations``. The route handlers in
 :meth:`ArbitratorApp.create_app` use the instance's ``request_model`` (a class bound to a local variable) as a real
 function annotation so FastAPI parses each request body against the concrete model; string annotations would break that.
 """
 
+import argparse
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-import json
 import logging
-import time
-from typing import Any, Literal
+import os
+import random
+import signal
+import socket
+from typing import Any, ClassVar
 import uuid
 
 from fastapi import FastAPI, Path, Request, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 import httpx
-from pydantic import BaseModel, Field
+import uvicorn
 
 from database.api_client import ApiClient
+from database.api_models import (
+    AdoptedExecutionRow,
+    CheckerExecutionStateRow,
+    LostExecutionLease,
+    RequeuedCheckerJob,
+)
+from database.statuses import CHECKER_TERMINAL_STATUSES, EXECUTION_TERMINAL_STATUSES
 from services import utils
 from services.arbitrator.checker_queue import CheckerJob, CheckerQueue, JobState
+from services.arbitrator.models.contract import ArbitratorRequest, ArbitratorResult, CheckerName
+from services.arbitrator.models.endpoints import (
+    CheckersResponse,
+    ConfigResponse,
+    DependencyGraphResponse,
+    ExecutionSnapshotResponse,
+    HealthResponse,
+    ProcessAsyncResponse,
+)
+from services.arbitrator.models.envelopes import (
+    ApiErrorEnvelope,
+    ExpiredInputUrlError,
+    ExpiredInputUrlsErrorEnvelope,
+)
 from services.arbitrator.records.checker_execution_record import CheckerExecutionRecord
 from services.arbitrator.records.execution_record import ExecutionRecord
 from services.arbitrator.settings import Settings, get_settings
-from services.arbitrator.waiting_room_queue import LIVE_JOB_STATES, ActiveRequest, WaitingRoom, WaitingRoomMetrics
+from services.arbitrator.waiting_room_queue import (
+    LIVE_JOB_STATES,
+    ActiveRequest,
+    WaitingRoom,
+    WaitingRoomMetrics,
+)
 from services.attribute_verification.models import AttributeVerificationCloudRequest
 from services.framework.auth import install_api_key_auth
 from services.framework.response_formatters.json_response_formatter import JsonResponseFormatter
 from services.framework.url.expiry import inspect_signed_url
 from services.hallucination.models import HallucinationCloudRequest
 from services.objects.single_view.models import ObjectsCloudRequest
+from services.physical_plausibility.models import PhysicalPlausibilityCloudRequest
+from services.settings_base import LOG_FORMAT, LogLevel, build_log_config
 from utils.environment import Environment
 
 logger = logging.getLogger(__name__)
-
-CheckerName = str
 
 # Base name of the per-camera single-view check.
 _SINGLE_VIEW_CHECKER = "av.objects_single_view"
@@ -72,35 +106,18 @@ _SINGLE_VIEW_CHECKER = "av.objects_single_view"
 _HALLUCINATION_CHECKER = "metropolis.hallucination"
 # Base name of the per-camera attribute-verification check (consumes only the per-camera augmented video).
 _ATTRIBUTE_VERIFICATION_CHECKER = "metropolis.attribute_verification"
+# Base name of the per-camera physical-plausibility check (consumes only the augmented video).
+_PHYSICAL_PLAUSIBILITY_CHECKER = "metropolis.physical_plausibility"
 
-# httpx read timeout for streaming dispatch. Set to 3x the checker-side keepalive interval (30 s) so that a healthy
-# checker — which emits a `progress` event every 30 s during long processing — keeps the connection warm and the
-# arbitrator detects a truly hung checker after ~90 s instead of waiting out the full ``CHECKER_TIMEOUT`` (600 s).
-STREAMING_READ_TIMEOUT = 90.0
-
-# Number of times the streaming dispatcher re-dispatches a request when the connection is severed *mid-stream* by a
-# connection-level fault (httpx ``RemoteProtocolError`` / ``NetworkError``) rather than by the checker itself. The
-# observed trigger is a platform/gateway connection recycle that resets all in-flight upstream streams on a periodic
-# cycle: connections living long enough to span a recycle are dropped even though the checker is healthy and the
-# request was never a real failure. Re-dispatch is idempotent (a fresh ``/process/stream`` POST that re-runs the
-# check), and ``on_accepted`` is fired at most once across attempts so the scheduler's accept bookkeeping is not
-# double-applied. Timeouts (``httpx.TimeoutException``) are intentionally *not* retried here — a read timeout means a
-# genuinely hung checker, which the wave-loop handles via ``record.timeout()``.
-STREAMING_MAX_CONNECTION_RETRIES = 2
-
-# Key used by the single-view objects service to identify the dynamic results JSON in its
-# ``results_json_(presigned_)urls`` maps. Must stay in sync with the keys produced in
-# ``services/objects/single_view/rest_api_common.py``.
-_SINGLE_VIEW_DYNAMIC_KEY = "objects.dynamic"
+# How many jobs one reap pass may return to the queue. Every replica reaps on its own jittered interval, so this is a
+# per-pass ceiling rather than a per-cycle one, and it exists to keep a large backlog of dead claims from turning into
+# one enormous transaction.
+JOB_REAP_LIMIT = 50
 
 # Prometheus exposition format v0.0.4 -- the version most Prometheus scrapers expect when negotiating ``text/plain``.
 # The version token in the content type lets scrapers detect the textual format (rather than the protobuf format)
 # without parsing the body.
 _PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
-
-# Parent execution statuses that mean "the run is over and clients should stop polling". Mirrors the values written
-# by ExecutionRecord.complete() / .fail() and the underlying arbitrator_executions.status column.
-_TERMINAL_STATUSES = frozenset({"success", "fail"})
 
 _TAG_DISCOVERY = "Discovery"
 _TAG_SUBMISSION = "Submission"
@@ -161,392 +178,6 @@ class CheckerHealth:
     commit_sha: str = ""
 
 
-@dataclass
-class CheckerResponse:
-    """Normalized view of a checker's response, consumed by the waiting-room scheduler.
-
-    Both the sync ``send_checker_request`` and ``send_checker_request_streaming`` produce this shape so the
-    scheduler's response handling is dispatcher-agnostic. The sync path populates ``response_json`` from
-    ``httpx.Response.json()`` on 200 (the checker's full ``{"data": ..., "metadata": ...}`` envelope) and
-    ``error_text`` from ``response.text`` on failure; the streaming path synthesizes the equivalent envelope from
-    NDJSON events while consuming the chunked response body.
-    """
-
-    status_code: int
-    response_json: dict[str, Any] | None = None
-    error_text: str = ""
-
-
-class CheckerInputs(BaseModel):
-    """Inputs for a checker.
-
-    The ``augmented_video_urls`` dict drives camera fan-out. Keys are full RDS camera stream ids (e.g.
-    ``camera_front_wide_120fov``); values are the per-camera augmented video URLs. Every per-view checker is fanned out
-    into one parameterized job per entry.
-
-    ``world_model_video_urls`` parallels ``augmented_video_urls``: a per-camera dict of rendered world-model (control)
-    video URLs, consumed only by the single-view (CWIP) static check. There is no shared fallback, so when single-view
-    is requested a camera without an entry has its single-view job skipped (the rest of the request still runs).
-
-    ``original_video_urls`` likewise parallels ``augmented_video_urls``: a per-camera dict of original/reference video
-    URLs, consumed only by the ``metropolis.hallucination`` check (its motion baseline). There is no shared fallback,
-    so when hallucination is requested a camera without an entry has its hallucination job skipped (the rest of the
-    request still runs).
-    """
-
-    augmented_video_urls: dict[str, str] = Field(
-        ...,
-        min_length=1,
-        description=(
-            "Mapping of full RDS camera stream id -> augmented video URL. Keys drive per-view fan-out. "
-            "Example: {'camera_front_wide_120fov': 's3://.../front_wide.mp4', "
-            "'camera_cross_right_120fov': 's3://.../cross_right.mp4'}"
-        ),
-    )
-    rds_hq_url: str | None = Field(
-        default=None,
-        description=(
-            "URL or path to the RDS-HQ dataset zip (shared across cameras). Required only when the "
-            "``av.objects_single_view`` checker is requested; Metropolis checks (hallucination, "
-            "attribute_verification) do not consume it, so it may be omitted for Metropolis-only requests."
-        ),
-    )
-    world_model_video_urls: dict[str, str] | None = Field(
-        default=None,
-        description=(
-            "Mapping of full RDS camera stream id -> per-camera rendered world-model (control) video URL. "
-            "Parallels ``augmented_video_urls``: the authoritative per-camera source for the single-view static "
-            "(CWIP) check. Optional overall; there is no shared fallback (a top-down BEV would collapse static scores "
-            "to ~0), so when single-view is requested a camera without an entry has its single-view job skipped (the "
-            "rest of the request still runs). "
-            "Example: {'camera_front_wide_120fov': 's3://.../camera_front_wide_120fov_..._0.mp4'}"
-        ),
-    )
-    original_video_urls: dict[str, str] | None = Field(
-        default=None,
-        description=(
-            "Mapping of full RDS camera stream id -> per-camera original/reference video URL. Parallels "
-            "``augmented_video_urls``: the authoritative per-camera source for the ``metropolis.hallucination`` "
-            "check's motion baseline. Optional overall; there is no shared fallback, so when hallucination is "
-            "requested a camera without an entry has its hallucination job skipped (the rest of the request still "
-            "runs). "
-            "Example: {'camera_front_wide_120fov': 's3://.../front_wide_original.mp4'}"
-        ),
-    )
-
-    config: dict[str, Any] | None = Field(default=None, description="Configuration dictionary for processing")
-
-
-class ArbitratorRequest(BaseModel):
-    """Request model for the client-agnostic Arbitrator service."""
-
-    inputs: CheckerInputs = Field(..., description="Inputs for the checks")
-
-    checks: list[CheckerName] = Field(default=[], description="List of checkers to execute")
-    output_storage_prefix: str | None = Field(
-        default=None,
-        description=(
-            "Optional caller-supplied prefix for checker output storage keys (e.g. 'my-team/run-42/'). Passed through "
-            "unchanged to each individual checker; each checker then appends its own "
-            "'<checker_name>/<camera_name>/' (and a per-invocation uuid) to guarantee per-camera uniqueness within "
-            "this request. Cross-request isolation (e.g. keeping history of multiple runs of the same clip) is the "
-            "caller's responsibility: pass a unique prefix per run/experiment/analysis. If omitted or empty, checker "
-            "outputs land at the bucket root with no caller-specific grouping."
-        ),
-    )
-
-
-class ArbitratorResult(BaseModel):
-    """Result model for the client-agnostic Arbitrator service."""
-
-    checker_results: dict[CheckerName, Any] = Field(default_factory=dict, description="Results of the checks")
-
-
-# ----------------------------------------------------------------------------------------------------------------------
-# Response envelope models.
-#
-# Every endpoint returns the standard envelope produced by ``JsonResponseFormatter`` (``{success, data, timestamp,
-# [metadata]}`` on success; ``{success: false, error: {...}, timestamp}`` on error). The endpoints construct
-# ``JSONResponse`` directly, so these models do not perform runtime validation of responses; they exist to populate
-# the OpenAPI schema rendered at ``/docs`` so callers see the actual response shape per endpoint.
-# ----------------------------------------------------------------------------------------------------------------------
-
-
-class ApiSuccessEnvelope[DataT](BaseModel):
-    """Standard success envelope returned by every endpoint."""
-
-    success: Literal[True] = Field(default=True, description="Always ``true`` for success responses.")
-    data: DataT = Field(..., description="Endpoint-specific success payload.")
-    timestamp: str = Field(..., description="ISO 8601 UTC timestamp of when the response was produced.")
-    metadata: dict[str, Any] | None = Field(
-        default=None, description="Optional response metadata (omitted by default)."
-    )
-
-
-class ApiErrorDetails(BaseModel):
-    """Body of the ``error`` field on error envelopes."""
-
-    type: str = Field(..., description="Exception class name (e.g. ``ValueError``).")
-    message: str = Field(..., description="Human-readable error message.")
-    code: str | None = Field(default=None, description="Optional error code (only set when raised exception has one).")
-    details: Any | None = Field(default=None, description="Optional structured error details.")
-    field: str | None = Field(default=None, description="Optional field name for validation-style errors.")
-
-
-class ApiErrorEnvelope(BaseModel):
-    """Standard error envelope returned for non-2xx responses."""
-
-    success: Literal[False] = Field(default=False, description="Always ``false`` for error responses.")
-    error: ApiErrorDetails = Field(..., description="Error type and message.")
-    timestamp: str = Field(..., description="ISO 8601 UTC timestamp of when the error response was produced.")
-
-
-class ExpiredUrlDetail(BaseModel):
-    """Per-URL diagnostic for a rejected expired-signature input."""
-
-    field: str = Field(
-        ...,
-        description=(
-            "JSON-path label of the offending request field, "
-            "e.g. ``inputs.augmented_video_urls[camera_front_wide_120fov]``."
-        ),
-    )
-    scheme: str = Field(
-        ...,
-        description=(
-            "Detected signature scheme: one of ``aws_sigv4``, ``aws_sigv2``, ``azure_sas``, ``gcs_v4``, or ``unknown``."
-        ),
-    )
-    expires_at: str = Field(
-        ...,
-        description=(
-            "ISO 8601 UTC expiry timestamp parsed from the signature, or ``unknown`` when the "
-            "scheme was detected but its expiry parameters could not be read."
-        ),
-    )
-    detail: str = Field(
-        ...,
-        description="Human-readable rejection reason, e.g. ``expired 312s ago``.",
-    )
-
-
-class ExpiredInputUrlsErrorDetails(BaseModel):
-    """Structured ``error.details`` payload for ``ExpiredInputUrlError``."""
-
-    request_id: int = Field(
-        ...,
-        description=(
-            "Minted ``arbitrator_executions.request_id`` for the rejected request. Clients can "
-            "poll ``GET /executions/{request_id}`` to inspect the persisted ``fail`` row."
-        ),
-    )
-    expired_urls: list[ExpiredUrlDetail] = Field(
-        ...,
-        description="Per-URL breakdown of every input URL whose presigned signature has expired.",
-    )
-
-
-class ExpiredInputUrlsError(BaseModel):
-    """Body of the ``error`` field on the 422 expired-input-URL envelope."""
-
-    type: Literal["ExpiredInputUrlError"] = Field(
-        default="ExpiredInputUrlError",
-        description="Always ``ExpiredInputUrlError``; clients can dispatch on this discriminator.",
-    )
-    message: str = Field(..., description="Human-readable error message.")
-    details: ExpiredInputUrlsErrorDetails = Field(
-        ...,
-        description="Typed details payload identifying the rejected request and every expired URL.",
-    )
-
-
-class ExpiredInputUrlsErrorEnvelope(BaseModel):
-    """Error envelope returned with HTTP 422 when one or more input URLs have expired signatures."""
-
-    success: Literal[False] = Field(default=False, description="Always ``false`` for error responses.")
-    error: ExpiredInputUrlsError = Field(..., description="Typed error payload for expired-input-URL rejections.")
-    timestamp: str = Field(..., description="ISO 8601 UTC timestamp of when the error response was produced.")
-
-
-class CheckersData(BaseModel):
-    """Payload of ``GET /checkers``."""
-
-    checkers: list[str] = Field(
-        ...,
-        description="Names of checkers whose ``/health`` endpoint reported healthy at request time.",
-    )
-
-
-class DependencyGraphCheckerEntry(BaseModel):
-    """One entry in the dependency graph map."""
-
-    deps: list[str] = Field(..., description="Names of checkers this checker depends on (must finish first).")
-    priority: int = Field(
-        ...,
-        description=(
-            "Topological priority used by the wave scheduler. Lower values run earlier; "
-            "checkers with the same priority can run in parallel."
-        ),
-    )
-
-
-class DependencyGraphData(BaseModel):
-    """Payload of ``GET /dependency-graph``."""
-
-    checkers: dict[str, DependencyGraphCheckerEntry] = Field(
-        ...,
-        description="Map of checker name to its dependency-graph entry (deps + priority).",
-    )
-
-
-class ConfigData(BaseModel):
-    """Payload of ``GET /config``."""
-
-    config: dict[str, Any] = Field(
-        ...,
-        description=(
-            "Map of checker name to that checker's default configuration object as returned by the "
-            "checker's own ``/config`` endpoint. Entries whose checker did not respond contain ``{'error': ...}``."
-        ),
-    )
-
-
-class HealthData(BaseModel):
-    """Payload of ``GET /health``."""
-
-    service: str = Field(..., description="FastAPI app title (``Arbitrator Service API``).")
-    status: Literal["healthy"] = Field(..., description="Always ``healthy`` if this endpoint returns 200.")
-    version: str = Field(..., description="Service version string.")
-    git_sha: str = Field(..., description="Git commit SHA the service was built from.")
-    environment: str = Field(..., description="Environment the service is running in (``local``/``dev``/...).")
-
-
-class ProcessAsyncData(BaseModel):
-    """Payload of ``POST /process/async``."""
-
-    request_id: int = Field(
-        ...,
-        description=(
-            "Database-issued id for the newly created arbitrator execution. "
-            "Pass to ``GET /executions/{request_id}`` to observe progress."
-        ),
-    )
-
-
-class ExecutionRow(BaseModel):
-    """Parent ``arbitrator_executions`` row (with ``is_terminal`` derived)."""
-
-    request_id: int = Field(..., description="Database id of this arbitrator execution.")
-    status: str = Field(
-        ...,
-        description=(
-            "Lifecycle status. One of ``queued`` (admitted to the waiting room; no checker has accepted any of "
-            "this request's jobs yet), ``in_progress`` (at least one checker has accepted a job from this "
-            "request), ``success`` (terminal), or ``fail`` (terminal)."
-        ),
-    )
-    is_terminal: bool = Field(
-        ...,
-        description=(
-            "Convenience flag derived from ``status``. ``true`` iff the execution has reached a terminal "
-            "state (``success`` or ``fail``) and clients should stop polling."
-        ),
-    )
-    timestamp: str | None = Field(default=None, description="ISO 8601 timestamp the execution row was created.")
-    duration_ms: int | None = Field(
-        default=None,
-        description="End-to-end duration in milliseconds. ``0`` while in-progress; final on success/fail.",
-    )
-    version: str | None = Field(default=None, description="Service version that handled the run.")
-    commit_sha: str | None = Field(default=None, description="Git commit SHA the service was running.")
-    response_json: ArbitratorResult | dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Final aggregated arbitrator response (``ArbitratorResult`` shape) **only** when "
-            "``is_terminal`` is ``true``. ``null`` while pending/in-progress."
-        ),
-    )
-
-
-class CheckerExecutionRow(BaseModel):
-    """One projection of a ``checker_executions`` row for a given ``request_id``.
-
-    Mirrors most of the DB columns, but **omits ``response_json``**. The raw per-checker payload is redundant with
-    ``execution.response_json`` once the run is terminal (which carries the same data unwrapped + nested by base_name
-    → camera_name) and is otherwise reachable by querying the ``checker_executions`` table directly. Excluding it
-    from the snapshot keeps poll responses small even on multi-camera 7-stream runs.
-
-    Fields not yet populated by the wave loop come back ``null``.
-    """
-
-    execution_id: int = Field(..., description="Database id of this checker_execution row.")
-    request_id: int = Field(..., description="Parent arbitrator execution id this row belongs to.")
-    checker_name: str = Field(..., description="Logical checker name (e.g. ``av.objects_single_view``).")
-    camera_name: str | None = Field(default=None, description="RDS camera stream id this checker invocation ran on.")
-    status: str = Field(
-        ...,
-        description=(
-            "Per-checker status. One of ``queued`` (waiting on dependencies or the per-checker gate; also "
-            "covers post-503 rebound), ``dispatched`` (HTTP request sent; awaiting accepted/200), "
-            "``in_progress`` (checker confirmed acceptance and is processing), ``success`` (terminal), "
-            "``fail`` (terminal — checker error or non-503 5xx / generic exception), ``timeout`` (terminal — "
-            "per-call HTTP timeout fired), or ``skipped`` (terminal — a dependency hit a non-success "
-            "terminal state, so this job was never dispatched)."
-        ),
-    )
-    start_time: str | None = Field(default=None, description="ISO 8601 timestamp the checker invocation started.")
-    end_time: str | None = Field(default=None, description="ISO 8601 timestamp the checker invocation ended.")
-    duration_ms: int | None = Field(default=None, description="Per-checker duration in milliseconds.")
-    error_message: str | None = Field(default=None, description="Error message when ``status == 'fail'``.")
-    version: str | None = Field(default=None, description="Checker service version.")
-    commit_sha: str | None = Field(default=None, description="Checker service commit SHA.")
-    output_metadata: dict[str, Any] | None = Field(
-        default=None, description="Per-checker output metadata (e.g. result URLs)."
-    )
-
-
-class CheckersGroup(BaseModel):
-    """Aggregate progress info plus the underlying checker_execution rows."""
-
-    completed: int = Field(..., description="Count of child rows whose status is terminal (``success`` or ``fail``).")
-    total: int = Field(..., description="Total number of child checker_execution rows for this request.")
-    items: list[CheckerExecutionRow] = Field(
-        ..., description="The underlying ``checker_executions`` rows ordered by ``start_time``."
-    )
-
-
-class ExecutionSnapshotData(BaseModel):
-    """Payload of ``GET /executions/{request_id}``."""
-
-    execution: ExecutionRow = Field(..., description="Parent execution row with ``is_terminal`` derived.")
-    checkers: CheckersGroup = Field(..., description="Children rows plus aggregate progress counts.")
-
-
-CheckersResponse = ApiSuccessEnvelope[CheckersData]
-DependencyGraphResponse = ApiSuccessEnvelope[DependencyGraphData]
-ConfigResponse = ApiSuccessEnvelope[ConfigData]
-HealthResponse = ApiSuccessEnvelope[HealthData]
-ProcessAsyncResponse = ApiSuccessEnvelope[ProcessAsyncData]
-ExecutionSnapshotResponse = ApiSuccessEnvelope[ExecutionSnapshotData]
-
-
-class ExpiredInputUrlError(ValueError):
-    """One or more input URLs carry a presigned signature that has already expired.
-
-    Attaches ``details`` so :meth:`JsonResponseFormatter.format_error` surfaces both the minted ``request_id`` (clients
-    can poll ``GET /executions/{request_id}`` to inspect the persisted rejection row) and the per-URL diagnostic
-    payload alongside the standard error envelope.
-    """
-
-    def __init__(self, request_id: int, expired_urls: list[dict[str, str]]) -> None:
-        fields = [entry.get("field", "?") for entry in expired_urls]
-        super().__init__(f"One or more input URLs are expired: {fields}")
-        self.details = {
-            "request_id": request_id,
-            "expired_urls": expired_urls,
-        }
-
-
 @dataclass(frozen=True)
 class _ValidatedAdmission:
     """Cached health-probe + queue-build result, threaded from validation into finalization."""
@@ -595,249 +226,6 @@ async def check_service_health(
     return CheckerHealth(name=name, is_healthy=False)
 
 
-async def send_checker_request(
-    client: httpx.AsyncClient,
-    name: str,
-    url: str,
-    request_json: dict,
-    max_retries: int = 3,
-    retry_delay: float = 0.5,
-) -> CheckerResponse:
-    """
-    Send a POST request to a checker service with retry logic for 5xx errors and timeouts.
-
-    HTTP 503 (Service Unavailable, used by checkers to signal "at capacity") is propagated to the caller immediately
-    without inner retries. The waiting-room scheduler's per-checker, per-replica gate paces all 503 retries (see
-    :class:`services.arbitrator.waiting_room_queue.CheckerGate`); a second retry layer here would (a) hammer a
-    known-busy checker before yielding to the scheduler and (b) double-count attempts in monitoring.
-
-    Other 5xx codes (500/502/504) and timeouts indicate a checker fault rather than capacity backpressure, so they
-    are still retried here with a shorter budget.
-
-    Args:
-        client: The httpx async client to use
-        name: Checker name (for logging)
-        url: The URL to POST to
-        request_json: The JSON payload to send
-        max_retries: Maximum number of retries for 5xx (excluding 503) and timeouts
-        retry_delay: Base delay between retries (uses exponential backoff)
-
-    Returns:
-        A :class:`CheckerResponse` capturing the status code, parsed success envelope, or error text.
-
-    Raises:
-        httpx.TimeoutException: If all retries are exhausted due to timeouts
-        Exception: If a non-retryable error occurs
-    """
-    last_exception: Exception | None = None
-    response: httpx.Response | None = None
-
-    for attempt in range(max_retries + 1):
-        try:
-            response = await client.post(url, json=request_json)
-
-            if response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-                return CheckerResponse(status_code=503, error_text=response.text)
-
-            if response.status_code >= 500 and response.status_code < 600 and attempt < max_retries:
-                logger.warning(
-                    "Checker %s at %s returned %s, retrying (%s/%s)...",
-                    name,
-                    url,
-                    response.status_code,
-                    attempt + 1,
-                    max_retries,
-                )
-                await asyncio.sleep(retry_delay * (2**attempt))
-                continue
-
-            if response.status_code == status.HTTP_200_OK:
-                return CheckerResponse(status_code=200, response_json=response.json())
-            return CheckerResponse(status_code=response.status_code, error_text=response.text)
-
-        except httpx.TimeoutException as e:
-            last_exception = e
-            if attempt < max_retries:
-                logger.warning("Checker %s at %s timed out, retrying (%s/%s)...", name, url, attempt + 1, max_retries)
-                await asyncio.sleep(retry_delay * (2**attempt))
-                continue
-
-    if last_exception:
-        raise last_exception
-    # Mirror the original code path's fallthrough behavior (loop exited because retries were exhausted on a 5xx
-    # response that was never returned). ``response`` is set on the last iteration.
-    assert response is not None
-    if response.status_code == status.HTTP_200_OK:
-        return CheckerResponse(status_code=200, response_json=response.json())
-    return CheckerResponse(status_code=response.status_code, error_text=response.text)
-
-
-async def send_checker_request_streaming(
-    client: httpx.AsyncClient,
-    name: str,
-    url: str,
-    request_json: dict,
-    on_accepted: Callable[[], Awaitable[None]] | None = None,
-    timeout: httpx.Timeout | None = None,
-    max_retries: int = STREAMING_MAX_CONNECTION_RETRIES,
-    retry_delay: float = 0.5,
-) -> CheckerResponse:
-    """Consume a checker's ``/process/stream`` NDJSON response and produce a :class:`CheckerResponse`.
-
-    The streaming protocol observed by the arbitrator is::
-
-        accepted        -- exactly one, first event after HTTP 200
-        ( progress )*   -- zero or more, at >= 30 s intervals during processing
-        { completed | error }   -- exactly one terminal event
-
-    On HTTP 503 (returned **before** streaming begins by the checker's ConcurrencyLimiter), no events are consumed
-    and the waiting-room's per-checker gate is closed for the configured backoff window.
-
-    **Mid-stream connection drops are retried.** If the connection is severed by a connection-level fault
-    (``httpx.RemoteProtocolError`` such as "peer closed connection without sending complete message body", or an
-    ``httpx.NetworkError``) *before* a terminal ``completed``/``error`` event arrives, the request is re-dispatched up
-    to ``max_retries`` times with exponential backoff. This absorbs the platform/gateway connection recycle that
-    periodically resets all in-flight upstream streams (see ``STREAMING_MAX_CONNECTION_RETRIES``). Timeouts
-    (``httpx.TimeoutException``) are *not* retried — they signal a genuinely hung checker and propagate to the caller,
-    which the wave-loop records via ``record.timeout()``. Once retries are exhausted the last connection error is
-    re-raised so the scheduler still records a terminal failure.
-
-    ``on_accepted`` is invoked **at most once** across all attempts, when the first ``accepted`` event arrives. The
-    scheduler uses it to flip ``JobState DISPATCHED -> ACCEPTED``, open the gate (resetting the backoff window), and
-    refine the DB row's ``start_time`` + status via ``record.accepted()``; re-firing it on a retry would double-apply
-    that bookkeeping, so it is guarded.
-
-    The synthesized success envelope mirrors the non-streaming checker response shape so the scheduler's response
-    handling is dispatcher-agnostic. ``metadata.duration_ms`` is bookended on the ``accepted`` event (not the stream
-    open), matching today's checker-reported sync semantic and staying consistent with ``end_time - start_time`` once
-    ``record.accepted()`` overwrites ``start_time`` to the acceptance moment.
-    """
-    if timeout is None:
-        timeout = httpx.Timeout(connect=10.0, read=STREAMING_READ_TIMEOUT, write=60.0, pool=60.0)
-
-    accepted_fired = False
-
-    async def _fire_accepted_once() -> None:
-        # ``on_accepted`` must run exactly once even if an earlier attempt already reached the ``accepted`` event
-        # before its connection dropped; otherwise a retry would re-open the gate and re-refine ``start_time``.
-        nonlocal accepted_fired
-        if accepted_fired:
-            return
-        accepted_fired = True
-        if on_accepted is not None:
-            await on_accepted()
-
-    last_error: httpx.RemoteProtocolError | httpx.NetworkError | None = None
-    for attempt in range(max_retries + 1):
-        accepted_at: float | None = None
-        try:
-            async with client.stream("POST", url, json=request_json, timeout=timeout) as response:
-                if response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-                    text = (await response.aread()).decode(errors="replace")
-                    return CheckerResponse(status_code=503, error_text=text)
-                if response.status_code != status.HTTP_200_OK:
-                    text = (await response.aread()).decode(errors="replace")
-                    return CheckerResponse(status_code=response.status_code, error_text=text)
-
-                async for raw_line in response.aiter_lines():
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        logger.warning("Checker %s sent non-JSON stream line: %r", name, raw_line)
-                        continue
-
-                    event_type = event.get("event")
-                    if event_type == "accepted":
-                        accepted_at = time.monotonic()
-                        await _fire_accepted_once()
-                    elif event_type == "completed":
-                        # Bookend on accepted (not stream open) so duration_ms reflects post-accept work only. Matches
-                        # today's sync semantic and stays consistent with end_time - start_time once record.accepted()
-                        # refines start_time to the accept moment.
-                        if accepted_at is None:
-                            logger.warning("Checker %s sent 'completed' without prior 'accepted'", name)
-                            accepted_at = time.monotonic()
-                        duration_ms = int((time.monotonic() - accepted_at) * 1000)
-                        return CheckerResponse(
-                            status_code=200,
-                            response_json={
-                                "data": event.get("data"),
-                                "metadata": {"duration_ms": duration_ms},
-                            },
-                        )
-                    elif event_type == "error":
-                        return CheckerResponse(
-                            status_code=500,
-                            error_text=event.get("error", "Unknown streaming error"),
-                        )
-                    elif event_type == "progress":
-                        # Bytes-on-the-wire reset httpx's read-timer; that is the keepalive's whole job. No bookkeeping
-                        # needed — log at DEBUG for diagnostics only.
-                        logger.debug("Checker %s progress: %s", name, event.get("message", ""))
-                    else:
-                        logger.warning("Checker %s sent unknown stream event: %s", name, event_type)
-
-                # Connection closed cleanly at a line boundary without a terminal event. This is not a connection-level
-                # exception, so it is not retried here — surface it as a 500 like before.
-                return CheckerResponse(
-                    status_code=500,
-                    error_text="Stream ended without completed event",
-                )
-
-        except (httpx.RemoteProtocolError, httpx.NetworkError) as exc:
-            last_error = exc
-            if attempt < max_retries:
-                logger.warning(
-                    "Checker %s stream to %s dropped mid-response (%s); re-dispatching (%s/%s)...",
-                    name,
-                    url,
-                    exc.__class__.__name__,
-                    attempt + 1,
-                    max_retries,
-                )
-                await asyncio.sleep(retry_delay * (2**attempt))
-                continue
-            logger.error(
-                "Checker %s stream to %s failed after %s re-dispatch attempts: %r",
-                name,
-                url,
-                max_retries,
-                exc,
-            )
-            raise
-
-    # The loop body always returns a CheckerResponse or raises; this line only exists to satisfy the type checker
-    # (which cannot prove ``range(max_retries + 1)`` is non-empty).
-    assert last_error is not None
-    raise last_error
-
-
-def _extract_single_view_result_url(single_view_result: Any) -> str | None:
-    """Return the presigned URL of the dynamic single-view results JSON, if present.
-
-    The single-view objects service emits its results URL maps keyed by ``"objects.dynamic"`` / ``"objects.static"``
-    (see ``services/objects/single_view/rest_api_common.py``). Multi-view only consumes the dynamic results, so this
-    helper looks up that specific key. Presigned URLs are preferred over raw storage URLs.
-    """
-    if not isinstance(single_view_result, dict):
-        return None
-    presigned = single_view_result.get("results_json_presigned_urls") or {}
-    if isinstance(presigned, dict):
-        url = presigned.get(_SINGLE_VIEW_DYNAMIC_KEY)
-        if isinstance(url, str) and url:
-            return url
-    # Fall back to raw storage URLs
-    raw = single_view_result.get("results_json_urls") or {}
-    if isinstance(raw, dict):
-        url = raw.get(_SINGLE_VIEW_DYNAMIC_KEY)
-        if isinstance(url, str) and url:
-            return url
-    return None
-
-
 def _store_checker_result(
     results: dict[str, Any],
     job: CheckerJob,
@@ -868,6 +256,67 @@ def _store_checker_result(
         results[job.name] = value
 
 
+def _match_job(by_name: dict[str, CheckerJob], row: CheckerExecutionStateRow) -> CheckerJob | None:
+    """Find the rebuilt queue's job for a persisted row, or ``None`` if the graph no longer produces one.
+
+    A row records the checker and (for fan-out checkers) the camera, which is exactly the pair the queue derives a job
+    name from -- so the match is by identity rather than by position, and a graph that has gained or lost jobs since
+    admission cannot silently shift results onto the wrong job.
+    """
+    for job in by_name.values():
+        if job.base_name != row.checker_name:
+            continue
+        if (job.params.get("camera_name") if job.params else None) == row.camera_name:
+            return job
+    return None
+
+
+def _restore_job(
+    queue: CheckerQueue,
+    job: CheckerJob,
+    row: CheckerExecutionStateRow,
+    aggregated_results: dict[str, Any],
+    db_terminalized: set[str],
+    in_flight: dict[str, int],
+) -> None:
+    """Put one job back into the state its row says it reached, and record what that implies for the rebuild.
+
+    The mapping from row status to job state:
+
+    - ``success`` / ``fail`` / ``timeout`` / ``skipped`` — terminal. The result or error is folded into the aggregation
+      and the job is marked as already having its terminal row, so nothing rewrites it.
+    - ``in_progress`` with an owner — a pod is working on it. Restored as ``IN_PROGRESS`` and reported as in flight, so
+      the monitor watches the row instead of the scheduler publishing a second copy.
+    - anything else — a ``pending`` row that was never offered, or a ``queued`` row that nobody has claimed yet — left
+      as the freshly-built queue has it, so the scheduler publishes it in the ordinary way. Both are safe to re-offer:
+      ``enqueue`` rewrites the payload and the status together, so publishing a row that is already ``queued`` is an
+      idempotent restatement rather than a second copy of the job.
+    """
+    status_value = (row.status or "").lower()
+
+    if status_value == "success":
+        envelope = row.response_json or {}
+        data = envelope.get("data", envelope) if isinstance(envelope, dict) else {}
+        queue.restore(job.name, JobState.COMPLETED, result=data, attempt=row.attempt or 0)
+        _store_checker_result(aggregated_results, job, data)
+        db_terminalized.add(job.name)
+        return
+
+    if status_value in CHECKER_TERMINAL_STATUSES:
+        error = row.error_message or f"Checker reported status '{status_value}'"
+        if status_value == "skipped":
+            queue.restore(job.name, JobState.SKIPPED, error=error, attempt=row.attempt or 0)
+        else:
+            queue.restore(job.name, JobState.FAILED, error=error, attempt=row.attempt or 0)
+        _store_checker_result(aggregated_results, job, {"error": error})
+        db_terminalized.add(job.name)
+        return
+
+    if status_value == "in_progress" and row.claimed_by:
+        queue.restore(job.name, JobState.IN_PROGRESS, attempt=row.attempt or 0)
+        in_flight[job.name] = row.execution_id
+
+
 def _render_metrics(metrics: WaitingRoomMetrics) -> str:
     """Render a :class:`WaitingRoomMetrics` snapshot as Prometheus v0.0.4 text exposition.
 
@@ -877,19 +326,20 @@ def _render_metrics(metrics: WaitingRoomMetrics) -> str:
     lines: list[str] = [
         (
             "# HELP arbitrator_requests_in_progress Number of admitted requests on this replica where at least "
-            "one checker has accepted a job."
+            "one pod has claimed a job."
         ),
         "# TYPE arbitrator_requests_in_progress gauge",
         f"arbitrator_requests_in_progress {metrics.in_progress}",
         (
             "# HELP arbitrator_requests_queued Number of admitted requests on this replica waiting for the first "
-            "checker to accept a job."
+            "pod to claim a job."
         ),
         "# TYPE arbitrator_requests_queued gauge",
         f"arbitrator_requests_queued {metrics.queued}",
         (
-            "# HELP arbitrator_checker_jobs Per-checker count of jobs in each live state (pending, ready, dispatched, "
-            "accepted) across all admitted requests on this replica."
+            "# HELP arbitrator_checker_jobs Per-checker count of jobs in each live state (pending, ready, queued, "
+            "in_progress) across all admitted requests on this replica. The queued and in_progress states carry the "
+            "same names as checker_executions.status, so a gauge can be read against the rows behind it."
         ),
         "# TYPE arbitrator_checker_jobs gauge",
     ]
@@ -903,48 +353,62 @@ def _render_metrics(metrics: WaitingRoomMetrics) -> str:
 class ArbitratorApp:
     """Client-agnostic Arbitrator application.
 
-    Holds the per-replica orchestration state (Database API client, waiting-room scheduler, outbound HTTP client,
-    scheduler task) and builds the FastAPI app via :meth:`create_app`. Client overlays subclass this and override the
-    seam methods (``init_api_client`` / ``build_checker_request`` / ``resolve_dispatch`` / ``_build_result`` /
-    ``_on_finalize``) plus the ``request_model`` class attribute to add checkers and client-specific behavior.
+    Holds the per-replica orchestration state (Database API client, waiting-room scheduler, scheduler task) and builds
+    the FastAPI app via :meth:`create_app`. Subclasses override the seam methods (``init_api_client`` /
+    ``build_checker_request`` / ``_build_result`` / ``_on_finalize``) plus the ``request_model`` class attribute to add
+    checkers and deployment-specific behavior.
     """
 
-    # Request body model parsed by ``POST /process/async``. Overlays set a subclass adding their own input fields.
+    # Request body model parsed by ``POST /process/async``. Subclasses set a model adding their own input fields.
     request_model: type[ArbitratorRequest] = ArbitratorRequest
+
+    # How long a replica keeps working after SIGTERM before it lets the process exit regardless. A replica holds each
+    # admitted request's aggregation in its own memory, so one killed mid-flight strands those executions at
+    # ``in_progress`` with nobody left to finish them even though the checker work itself survives. Rollouts cause
+    # nearly all of these and rollouts are planned, which is what makes draining first worth so much: it turns the
+    # common case into no loss at all. Must stay under the platform's termination grace period, since past that the
+    # process is killed wherever it happens to be.
+    SHUTDOWN_DRAIN_TIMEOUT: ClassVar[float] = 120.0
+
+    # How long an admitting replica's claim on a request holds without renewal, and how often it renews. The lease
+    # survives two consecutive missed renewals, so a database blip or a busy event loop does not hand a live request to
+    # somebody else. The gap between them is also the recovery latency: a crashed replica's requests sit untouched for
+    # up to the lease before another replica can see them as adoptable.
+    EXECUTION_LEASE_SECONDS: ClassVar[float] = 90.0
+    OWNERSHIP_INTERVAL: ClassVar[float] = 30.0
+    OWNERSHIP_JITTER: ClassVar[float] = 0.3
+
+    # Most requests a single sweep will take on. Bounded so a fleet-wide restart is absorbed across several sweeps and
+    # replicas instead of landing entirely on whichever replica swept first.
+    ADOPTION_BATCH_LIMIT: ClassVar[int] = 5
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings: Settings = settings if settings is not None else self._build_settings()
         self._json_formatter = JsonResponseFormatter()
         self._api_client: ApiClient | None = None
         self._waiting_room: WaitingRoom | None = None
-        self._http_client: httpx.AsyncClient | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
+        self._job_monitor_task: asyncio.Task[None] | None = None
+        self._ownership_task: asyncio.Task[None] | None = None
+        self._drain_task: asyncio.Task[None] | None = None
         self._app: FastAPI | None = None
         self._version: str = ""
-        # Per-checker URL + dispatcher map for the client-agnostic base. Looked up by ``CheckerJob.base_name``. The
-        # default (``/process`` + sync dispatcher) covers any checker not listed here.
-        self._dispatch_table: dict[str, tuple[str, Callable[..., Awaitable[CheckerResponse]]]] = {
-            _SINGLE_VIEW_CHECKER: ("/process/stream", send_checker_request_streaming),
-            _HALLUCINATION_CHECKER: ("/process/stream", send_checker_request_streaming),
-            _ATTRIBUTE_VERIFICATION_CHECKER: ("/process/stream", send_checker_request_streaming),
-        }
-        self._default_dispatch: tuple[str, Callable[..., Awaitable[CheckerResponse]]] = (
-            "/process",
-            send_checker_request,
-        )
+        # Identity this replica claims its requests under. A fresh uuid per process rather than hostname alone: a
+        # restarted pod keeps its hostname, and must not be able to renew the lease its dead predecessor took.
+        self._replica_id: str = f"{socket.gethostname()}-{uuid.uuid4().hex[:12]}"
 
     # ------------------------------------------------------------------
-    # Seams (overridden by client overlays)
+    # Seams (overridden by subclasses)
     # ------------------------------------------------------------------
 
     def _build_settings(self) -> Settings:
-        """Return the settings instance. Overlays return their own (e.g. ``SettingsAg``)."""
+        """Return the settings instance. Subclasses return their own :class:`Settings` subclass."""
         return get_settings()
 
     def init_api_client(self) -> ApiClient | None:
         """Initialize the Database API client from settings, or ``None`` when no URL is configured.
 
-        Overlays return a client subclass (e.g. ``SdgClient``) carrying extra client-specific endpoints.
+        Subclasses return an :class:`ApiClient` subclass carrying extra deployment-specific endpoints.
         """
         if not self._settings.database_api_url:
             logger.info("No database_api_url configured, skipping API client initialization")
@@ -956,10 +420,6 @@ class ArbitratorApp:
         logger.info("Database API client initialized (url=%s)", self._settings.database_api_url)
         return client
 
-    def resolve_dispatch(self, base_name: str) -> tuple[str, Callable[..., Awaitable[CheckerResponse]]]:
-        """Return (process_path, dispatcher_callable) for a given checker base name."""
-        return self._dispatch_table.get(base_name, self._default_dispatch)
-
     def build_checker_request(
         self,
         job: CheckerJob,
@@ -968,9 +428,9 @@ class ArbitratorApp:
     ) -> dict:
         """Build the checker-specific request JSON from the arbitrator request and job.
 
-        The client-agnostic base knows how to build the ``av.objects_single_view``, ``metropolis.hallucination``, and
-        ``metropolis.attribute_verification`` payloads. Overlays override this (calling ``super()``) to add their own
-        checkers.
+        The client-agnostic base knows how to build the ``av.objects_single_view``, ``metropolis.hallucination``,
+        ``metropolis.attribute_verification``, and ``metropolis.physical_plausibility`` payloads. Subclasses override
+        this (calling ``super()``) to add their own checkers.
 
         Raises:
             NotImplementedError: If the checker type is not supported by this app.
@@ -982,6 +442,8 @@ class ArbitratorApp:
             return self._build_hallucination_request(job, request).model_dump(mode="json")
         if base_name == _ATTRIBUTE_VERIFICATION_CHECKER:
             return self._build_attribute_verification_request(job, request).model_dump(mode="json")
+        if base_name == _PHYSICAL_PLAUSIBILITY_CHECKER:
+            return self._build_physical_plausibility_request(job, request).model_dump(mode="json")
         raise NotImplementedError(f"Checker {base_name} not yet implemented")
 
     def _build_single_view_request(self, job: CheckerJob, request: ArbitratorRequest) -> ObjectsCloudRequest:
@@ -990,8 +452,9 @@ class ArbitratorApp:
         augmented_video_url = job.params["augmented_video_url"]
         # The static (CWIP) check needs the per-camera *perspective* control video. The dependency graph resolves it
         # per camera from ``world_model_video_urls`` during fan-out and bakes it into job.params — symmetric with
-        # ``augmented_video_url`` — so it is always present for single-view jobs.
-        world_model_video_url = job.params["world_model_video_url"]
+        # ``augmented_video_url`` — so it is present for two-stream single-view jobs. In camera-only mode there is no
+        # world-model video, so the param is absent.
+        world_model_video_url = job.params.get("world_model_video_url")
         return ObjectsCloudRequest(
             camera_name=camera_name,
             rds_hq_url=request.inputs.rds_hq_url,
@@ -1032,12 +495,34 @@ class ArbitratorApp:
             config=request.inputs.config,
         )
 
+    def _build_physical_plausibility_request(
+        self, job: CheckerJob, request: ArbitratorRequest
+    ) -> PhysicalPlausibilityCloudRequest:
+        """Build a per-camera physical-plausibility request from its augmented video."""
+        return PhysicalPlausibilityCloudRequest(
+            clip_id=str(uuid.uuid4()),
+            video_url=job.params["augmented_video_url"],
+            output_storage_prefix=request.output_storage_prefix,
+            config=request.inputs.config,
+        )
+
+    def _rds_hq_required_by(self) -> set[CheckerName]:
+        """Base names of the checkers this app cannot run without ``inputs.rds_hq_url``.
+
+        Which checkers those are is a property of the checker set an app builds requests for, not of the request shape,
+        so it belongs beside ``build_checker_request``: a subclass that adds a checker consuming the RDS-HQ dataset adds
+        it here in the same edit. Anything absent from this set may be requested with ``rds_hq_url`` omitted, which is
+        what lets a Metropolis-only request -- or an AV request for a checker that only reads the video -- skip
+        producing a dataset zip it would never open.
+        """
+        return {_SINGLE_VIEW_CHECKER}
+
     def _build_result(self, aggregated_results: dict[str, Any], request: ArbitratorRequest) -> ArbitratorResult:
-        """Build the arbitrator result model from the aggregated checker results. Overlays add a display widget."""
+        """Build the arbitrator result model from the aggregated checker results. Subclasses add a display widget."""
         return ArbitratorResult(checker_results=aggregated_results)
 
     async def _on_finalize(self, active: ActiveRequest) -> None:
-        """Hook run after the execution row is marked terminal. No-op in the base; overlays record extra rows."""
+        """Hook run after the execution row is marked terminal. No-op in the base; subclasses record extra rows."""
 
     def _read_version(self) -> str:
         """Read the service version string from runfiles (resolved against the build-root ``_main`` repo)."""
@@ -1093,12 +578,12 @@ class ArbitratorApp:
             if not result:
                 return None
 
-            logger.debug("Recorded client: %s (id: %s)", client_ip, result.get("client_id"))
+            logger.debug("Recorded client: %s (id: %s)", client_ip, result.client_id)
             return Client(
-                client_id=result.get("client_id"),
-                ip_address=str(result.get("ip_address", "")),
-                name=result.get("name"),
-                description=result.get("description"),
+                client_id=result.client_id,
+                ip_address=str(result.ip_address or ""),
+                name=result.name,
+                description=result.description,
             )
         except Exception:
             logger.exception("Failed to record client")
@@ -1121,10 +606,243 @@ class ArbitratorApp:
             request_json=request.model_dump(mode="json"),
             version=self._version,
             commit_sha=utils.get_git_sha() or "",
+            claimed_by=self._replica_id,
+            lease_seconds=self.EXECUTION_LEASE_SECONDS,
         )
         if not await execution.save():
             return None
         return execution
+
+    # ------------------------------------------------------------------
+    # Request ownership: leases, adoption
+    # ------------------------------------------------------------------
+
+    async def ownership_loop(self) -> None:
+        """Renew this replica's claim on the requests it is running, and take over requests nobody is running.
+
+        The counterpart, one level up, to the durable job monitor: that loop makes checker *work* survive a pod loss,
+        this one makes the *orchestration* survive it. A request's aggregation lives in one replica's memory, so a
+        replica lost mid-request leaves an execution that no longer has anybody assembling its answer even though the
+        checker jobs themselves carry on and finish. The lease is how that becomes visible from the outside, and the
+        sweep is how another replica picks the request back up from its rows.
+
+        Renewal and sweeping share one loop and one interval on purpose: they are both cheap single round trips, and
+        keeping them in step means one obvious knob relating recovery latency to database load. A pass that raises is
+        logged and retried on the next one -- the lease is long enough to survive several failures.
+
+        Public because tests drive a single pass directly rather than waiting out the sleep.
+        """
+        logger.info("Execution ownership loop started as %s", self._replica_id)
+        while True:
+            spread = self.OWNERSHIP_INTERVAL * self.OWNERSHIP_JITTER
+            await asyncio.sleep(self.OWNERSHIP_INTERVAL + random.uniform(-spread, spread))
+            try:
+                await self.renew_ownership()
+                await self.sweep_adoptable()
+            except Exception:
+                logger.exception("Execution ownership pass raised; continuing")
+
+    async def renew_ownership(self) -> None:
+        """Push forward the claim on every request this replica is still running, in a single round trip.
+
+        One call for the whole set rather than one per request, so the time a pass takes does not grow with how many
+        requests this replica is orchestrating. A pass that scaled with load would be slowest exactly when there is most
+        to lose, and long enough to let the leases it is renewing expire while it works through them.
+
+        A failure raises out of here rather than being absorbed per request, so the enclosing loop logs it and tries
+        again on the next pass. That is the conservative reading: an unreachable database is not evidence that anything
+        was adopted, and the lease is sized to outlive several passes.
+        """
+        if self._waiting_room is None or self._api_client is None:
+            return
+        active_by_id = {
+            request_id: active
+            for active in list(self._waiting_room.queue)
+            if (request_id := active.execution.request_id) is not None
+        }
+        if not active_by_id:
+            return
+
+        renewal = await self._api_client.heartbeat_executions(
+            request_ids=list(active_by_id),
+            claimed_by=self._replica_id,
+            lease_seconds=self.EXECUTION_LEASE_SECONDS,
+        )
+        for lost in renewal.lost:
+            active = active_by_id.get(lost.request_id)
+            if active is None:
+                continue
+            # This copy keeps running whichever reason applies -- stopping it mid-dispatch is not something the
+            # scheduler supports, and it is not what protects the outcome anyway. Standing the record down is: every
+            # write it could still make is refused locally, so its stale aggregation cannot land on top of the real one.
+            active.execution.stand_down()
+            self._log_lost_claim(lost)
+
+    def _log_lost_claim(self, lost: LostExecutionLease) -> None:
+        """Report one failed renewal as the specific thing that happened to it."""
+        if lost.claimed_by is None and lost.status is None:
+            logger.error(
+                "Execution row for request_id=%s no longer exists; nothing here can be recorded", lost.request_id
+            )
+        elif lost.claimed_by != self._replica_id:
+            # The ordinary case this machinery exists for: this replica stopped renewing long enough that another one
+            # took the request over and is rebuilding it from the rows. The cost is duplicated compute until this copy
+            # finishes, which is why the lease is long enough that it takes a real outage to get here.
+            logger.error(
+                "Lost the claim on request_id=%s to replica %s; its work here is now redundant",
+                lost.request_id,
+                lost.claimed_by,
+            )
+        else:
+            # Still claimed here, so nobody took it: the row reached a terminal status while this replica was still
+            # orchestrating it. That means two copies of one request were running here, which adoption is not
+            # supposed to be able to produce -- see the self-exclusion in ``adopt_executions``.
+            logger.error(
+                "request_id=%s is already terminal (status=%s) but was still being orchestrated here; this replica was "
+                "running a duplicate copy of it",
+                lost.request_id,
+                lost.status,
+            )
+
+    async def _reap_expired_jobs(self) -> list[RequeuedCheckerJob]:
+        """Return checker jobs whose owning pod stopped renewing to the queue.
+
+        Thin adapter so the waiting room can run the reap on its own schedule without knowing about the API client or
+        the batch size. Every replica does this, unconditionally: the jobs that most need reaping belong to requests
+        whose own replica is gone, so a reaper that only touched its own jobs would never reach them.
+        """
+        if self._api_client is None:
+            return []
+        return await self._api_client.requeue_expired_checker_jobs(limit=JOB_REAP_LIMIT)
+
+    async def sweep_adoptable(self) -> None:
+        """Claim requests whose orchestrating replica stopped renewing, and rebuild them here."""
+        if self._api_client is None or self._waiting_room is None:
+            return
+        free = self._waiting_room.free_capacity()
+        limit = self.ADOPTION_BATCH_LIMIT if free is None else min(self.ADOPTION_BATCH_LIMIT, free)
+        if limit <= 0:
+            return
+
+        rows = await self._api_client.adopt_executions(
+            claimed_by=self._replica_id, lease_seconds=self.EXECUTION_LEASE_SECONDS, limit=limit
+        )
+        for row in rows:
+            try:
+                await self._adopt(row)
+            except Exception:
+                logger.exception("Failed to adopt request_id=%s; its lease will expire again", row.request_id)
+
+    async def _adopt(self, row: AdoptedExecutionRow) -> None:
+        """Rebuild one adopted request and hand it to the scheduler."""
+        assert self._waiting_room is not None, "_adopt requires a running waiting_room"
+        # A request this replica is already running must never be rebuilt on top of itself: two copies would duplicate
+        # every dispatch, and the first to finish would strand the other on a terminal row. ``adopt_executions``
+        # excludes this replica's own rows so the ordinary path cannot get here, but a row adopted away and later left
+        # stranded by its new owner can come back, and the check is cheap next to the cost of getting it wrong. The
+        # lease this sweep just took is left to expire, at which point the request is swept again.
+        if any(active.execution.request_id == row.request_id for active in self._waiting_room.queue):
+            logger.warning(
+                "Adopted request_id=%s but it is already being orchestrated here; not rebuilding a second copy",
+                row.request_id,
+            )
+            return
+        if not self._waiting_room.try_admit():
+            logger.warning("Adopted request_id=%s but have no room for it; leaving it to expire again", row.request_id)
+            return
+        admitted = False
+        try:
+            active, in_flight = await self._rebuild_active_request(row)
+            self._waiting_room.adopt(active, in_flight)
+            admitted = True
+        finally:
+            if not admitted:
+                self._waiting_room.release()
+        logger.info(
+            "Adopted request_id=%s: %d job(s) already in flight, %d rebuilt from rows",
+            row.request_id,
+            len(in_flight),
+            len(active.aggregated_results),
+        )
+
+    async def _rebuild_active_request(self, row: AdoptedExecutionRow) -> tuple[ActiveRequest, dict[str, int]]:
+        """Reconstruct an in-flight request from its own row plus its ``checker_executions`` rows.
+
+        Everything needed is already persisted, which is the whole payoff of running work off rows: the submission is on
+        the parent row, and each job's state, result and current owner are on its own row. Nothing is re-probed and no
+        health check is repeated -- the set of checkers to run was decided at admission and is read back off the rows
+        rather than recomputed, so a checker that has since gone unhealthy does not silently drop out of a request that
+        was already admitted with it.
+
+        Returns the rebuilt request and the job-name-to-execution_id map of jobs a pod is still working on.
+        """
+        assert self._api_client is not None, "_rebuild_active_request requires a Database API client"
+        request = self.request_model.model_validate(row.request_json)
+        job_rows = await self._api_client.get_checker_execution_states_for_request(row.request_id)
+
+        queue = self._settings.dependency_graph.build_queue(
+            sorted({str(job_row.checker_name) for job_row in job_rows if job_row.checker_name}),
+            request.inputs.augmented_video_urls,
+            world_model_video_urls=request.inputs.world_model_video_urls,
+            original_video_urls=request.inputs.original_video_urls,
+        )
+
+        execution = ExecutionRecord(
+            api_client=self._api_client,
+            client_id=row.client_id,
+            request_json=row.request_json,
+            version=row.version or self._version,
+            commit_sha=row.commit_sha or (utils.get_git_sha() or ""),
+            claimed_by=self._replica_id,
+            lease_seconds=self.EXECUTION_LEASE_SECONDS,
+        )
+        execution.request_id = row.request_id
+
+        by_name = {job.name: job for job in queue.iter_jobs()}
+        checker_executions: dict[str, CheckerExecutionRecord] = {}
+        aggregated_results: dict[str, Any] = {}
+        db_terminalized: set[str] = set()
+        in_flight: dict[str, int] = {}
+
+        for job_row in job_rows:
+            job = _match_job(by_name, job_row)
+            if job is None:
+                # A row whose job the graph no longer produces (the dependency graph or camera config changed under a
+                # live request). Nothing can be done with it here; the rebuilt queue simply does not contain it.
+                logger.warning(
+                    "Adopted request_id=%s has a row for %s/%s that the rebuilt queue has no job for",
+                    row.request_id,
+                    job_row.checker_name,
+                    job_row.camera_name,
+                )
+                continue
+            checker_executions[job.name] = CheckerExecutionRecord.attach(
+                api_client=self._api_client,
+                request_id=row.request_id,
+                execution_id=job_row.execution_id,
+                checker_name=str(job_row.checker_name or job.base_name),
+                camera_name=job_row.camera_name,
+            )
+            _restore_job(queue, job, job_row, aggregated_results, db_terminalized, in_flight)
+
+        return (
+            ActiveRequest(
+                execution=execution,
+                request=request,
+                queue=queue,
+                checker_executions=checker_executions,
+                health_info={},
+                aggregated_results=aggregated_results,
+                completion_future=asyncio.get_running_loop().create_future(),
+                finalize=self._finalize_request,
+                # The parent row is past ``queued`` if any job ever got as far as a pod, so re-flipping it would be a
+                # no-op write. Taken from the row rather than assumed, so a request adopted before its first dispatch
+                # still gets the flip when one lands.
+                in_progress_marked=row.status == "in_progress",
+                db_terminalized=db_terminalized,
+            ),
+            in_flight,
+        )
 
     async def _gather_healthy_checkers(
         self,
@@ -1178,9 +896,13 @@ class ArbitratorApp:
         queue: CheckerQueue,
         request: ArbitratorRequest,
         execution: ExecutionRecord,
-        checker_health_info: dict[str, CheckerHealth],
     ) -> dict[str, CheckerExecutionRecord]:
-        """Eagerly insert one ``checker_executions`` row per non-terminal job, all born ``queued``."""
+        """Eagerly insert one ``checker_executions`` row per non-terminal job, all born ``pending``.
+
+        ``pending`` rather than ``queued`` because these rows exist to be *found* -- by the snapshot endpoint, and by a
+        replica rebuilding this request after an adoption -- not yet to be run. The scheduler offers each job
+        separately, via ``record.enqueue``, once it can supply the payload.
+        """
         records: dict[str, CheckerExecutionRecord] = {}
         if not (execution.request_id and self._api_client):
             return records
@@ -1188,27 +910,32 @@ class ArbitratorApp:
         for job in queue.iter_jobs():
             if job.state in (JobState.SKIPPED, JobState.FAILED, JobState.COMPLETED):
                 continue
-            try:
-                request_json = self.build_checker_request(job, request, queue)
-            except (KeyError, NotImplementedError):
-                # Expected at admission time: deps may not yet be satisfied (missing dep-resolved params -> KeyError)
-                # or the checker is built by an overlay that cannot assemble the payload yet (NotImplementedError).
+            if job.state == JobState.PENDING:
+                # Dependency-blocked, so its payload is a function of results that do not exist yet. Asking for one
+                # raises by construction -- and an aggregator's builder raises ``ValueError`` naming the dependencies
+                # it is missing, which the catch-all below would report as an unexpected failure, with a traceback, on
+                # every request that includes such a checker. There is simply nothing to record here: ``enqueue``
+                # supplies the real payload once the dependencies have produced results.
                 request_json = {}
-            except Exception:
-                # The row's ``request_json`` is purely informational and the scheduler rebuilds the real payload on
-                # dispatch, so any other construction failure must never break admission — log it and carry on.
-                logger.exception("Unexpected error building informational request_json for %s", job.name)
-                request_json = {}
+            else:
+                try:
+                    request_json = self.build_checker_request(job, request, queue)
+                except (KeyError, NotImplementedError):
+                    # Still expected for a job whose deps are met: a dep-resolved param may be absent (KeyError), or
+                    # the checker is built by a subclass that cannot assemble the payload yet (NotImplementedError).
+                    request_json = {}
+                except Exception:
+                    # The row's ``request_json`` is purely informational and the scheduler rebuilds the real payload on
+                    # dispatch, so any other construction failure must never break admission — log it and carry on.
+                    logger.exception("Unexpected error building informational request_json for %s", job.name)
+                    request_json = {}
 
-            health_info = checker_health_info.get(job.base_name)
             camera_name = job.params.get("camera_name") if job.params else None
             record = CheckerExecutionRecord(
                 api_client=self._api_client,
                 request_id=execution.request_id,
                 checker_name=job.base_name,
                 request_json=request_json,
-                version=health_info.version if health_info else "",
-                commit_sha=health_info.commit_sha if health_info else "",
                 camera_name=camera_name,
             )
             if await record.save():
@@ -1225,8 +952,8 @@ class ArbitratorApp:
         """Build the final JSONResponse and update ``arbitrator_executions`` to its terminal state.
 
         Invoked by :class:`WaitingRoom` once every job in the request's queue has reached a terminal state. Aggregates
-        SKIPPED-job result entries into ``active.aggregated_results``, builds the result model (overlays attach a
-        display widget), finalizes the execution row, and runs the :meth:`_on_finalize` hook (overlays record extra
+        SKIPPED-job result entries into ``active.aggregated_results``, builds the result model (subclasses attach a
+        display widget), finalizes the execution row, and runs the :meth:`_on_finalize` hook (subclasses record extra
         rows there).
         """
         request = active.request
@@ -1293,13 +1020,13 @@ class ArbitratorApp:
             original_video_urls=request.inputs.original_video_urls,
         )
 
-        # ``rds_hq_url`` is consumed only by the single-view (AV) check. Validate against the *resolved* queue rather
-        # than the pre-resolution ``checkers_to_run`` so transitively auto-included single-view jobs (e.g. pulled in as
-        # a multi-view dependency) are also covered. Require it when any single-view job is present, but allow
-        # Metropolis-only requests (hallucination, attribute_verification) to omit it.
-        if not request.inputs.rds_hq_url and any(j.base_name == _SINGLE_VIEW_CHECKER for j in queue.iter_jobs()):
+        # ``rds_hq_url`` is consumed by some checkers and not others, so it is validated against the checkers this
+        # request actually resolved to. The *resolved* queue rather than the pre-resolution ``checkers_to_run``, so
+        # transitively auto-included jobs (e.g. single-view pulled in as an aggregator's dependency) are covered too.
+        requested = {job.base_name for job in queue.iter_jobs()} & self._rds_hq_required_by()
+        if not request.inputs.rds_hq_url and requested:
             error_response = await self._json_formatter.format_error(
-                ValueError(f"rds_hq_url is required when the {_SINGLE_VIEW_CHECKER} checker is requested"),
+                ValueError(f"rds_hq_url is required when these checkers are requested: {sorted(requested)}"),
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
             return None, error_response
@@ -1349,9 +1076,7 @@ class ArbitratorApp:
     ) -> ActiveRequest:
         """Create ``checker_executions`` rows, build the :class:`ActiveRequest`, and consume the reserved slot."""
         assert self._waiting_room is not None, "_finalize_admission requires a running waiting_room"
-        checker_executions = await self._create_checker_execution_records(
-            validated.queue, request, execution, validated.checker_health_info
-        )
+        checker_executions = await self._create_checker_execution_records(validated.queue, request, execution)
         active = ActiveRequest(
             execution=execution,
             request=request,
@@ -1369,6 +1094,13 @@ class ArbitratorApp:
         """503 envelope returned when the waiting-room queue is at capacity."""
         return await self._json_formatter.format_error(
             asyncio.QueueFull("Arbitrator queue is at capacity; retry later."),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    async def _format_draining_response(self) -> JSONResponse:
+        """503 envelope returned while this replica is shutting down and no longer taking work."""
+        return await self._json_formatter.format_error(
+            RuntimeError("Arbitrator replica is shutting down; retry to reach another replica."),
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
@@ -1451,6 +1183,12 @@ class ArbitratorApp:
 
     async def _health_check(self) -> JSONResponse:
         assert self._app is not None
+        # Additive DB-reachability signal: a caller can see the database isn't wired *before* submitting an async
+        # request that would otherwise 503 at gate 3. The top-level ``status`` stays ``healthy`` so this endpoint's
+        # liveness semantics are unchanged. ``ping`` is best-effort with a short timeout and never raises.
+        database_status = "unavailable"
+        if self._api_client is not None and await self._api_client.ping():
+            database_status = "ok"
         return await self._json_formatter.format_success(
             {
                 "service": self._app.title,
@@ -1458,6 +1196,8 @@ class ArbitratorApp:
                 "version": self._app.version,
                 "git_sha": utils.get_git_sha(),
                 "environment": self._settings.env.value,
+                "database": database_status,
+                "draining": self._waiting_room is not None and self._waiting_room.is_draining,
             }
         )
 
@@ -1477,8 +1217,11 @@ class ArbitratorApp:
         if self._waiting_room is None:
             return await self._format_scheduler_not_initialized_response()
 
-        # Gate 1: capacity. No DB writes if rejected.
+        # Gate 1: this replica is still taking work, and has room for it. No DB writes if rejected.
         if not self._waiting_room.try_admit():
+            if self._waiting_room.is_draining:
+                logger.info("Replica is draining; rejecting async request so it lands on another one")
+                return await self._format_draining_response()
             logger.warning(
                 "Arbitrator queue at capacity (%s); rejecting async request",
                 self._waiting_room.capacity,
@@ -1566,23 +1309,23 @@ class ArbitratorApp:
             logger.exception("Failed to fetch checker executions for %s", request_id)
             return await self._json_formatter.format_error(e, status_code=status.HTTP_502_BAD_GATEWAY)
 
-        parent_status = str(execution.get("status") or "pending")
-        is_terminal = parent_status in _TERMINAL_STATUSES
+        parent_status = str(execution.status or "pending")
+        is_terminal = parent_status in EXECUTION_TERMINAL_STATUSES
 
-        completed = sum(1 for row in checker_rows if str(row.get("status") or "") in _TERMINAL_STATUSES)
+        completed = sum(1 for row in checker_rows if str(row.status or "") in CHECKER_TERMINAL_STATUSES)
         total = len(checker_rows)
-        response_json: Any = execution.get("response_json") if is_terminal else None
-        projected_checker_rows = [{k: v for k, v in row.items() if k != "response_json"} for row in checker_rows]
+        response_json: Any = execution.response_json if is_terminal else None
+        projected_checker_rows = [row.model_dump(exclude={"response_json"}) for row in checker_rows]
 
         snapshot = {
             "execution": {
-                "request_id": execution.get("request_id", request_id),
+                "request_id": execution.request_id,
                 "status": parent_status,
                 "is_terminal": is_terminal,
-                "timestamp": execution.get("timestamp"),
-                "duration_ms": execution.get("duration_ms"),
-                "version": execution.get("version"),
-                "commit_sha": execution.get("commit_sha"),
+                "timestamp": execution.timestamp,
+                "duration_ms": execution.duration_ms,
+                "version": execution.version,
+                "commit_sha": execution.commit_sha,
                 "response_json": response_json,
             },
             "checkers": {
@@ -1598,6 +1341,98 @@ class ArbitratorApp:
     # Lifespan + app assembly
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def _stop_task(task: asyncio.Task[None] | None, label: str) -> None:
+        """Cancel one of the replica's long-running loops and wait for it to unwind."""
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("%s task raised during shutdown", label)
+
+    def _install_drain_on_sigterm(self) -> Callable[[], None]:
+        """Take over SIGTERM so a rollout drains this replica before the server stops listening.
+
+        Returns a callable that undoes the installation, so the process is left as it was found. Draining here rather
+        than from the lifespan's teardown is the whole point: by the time teardown runs the listener is already closed,
+        so a client polling ``GET /executions/{id}`` for a request this replica is still finishing would be refused for
+        the length of the drain. Once the drain is done the signal goes on to whoever held it before us, which under
+        uvicorn is ``Server.handle_exit`` -- so the ordinary shutdown then proceeds exactly as it would have.
+
+        A second SIGTERM means somebody wants this over with now, so it passes straight through.
+        """
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(signal.SIGTERM)
+        forwarded = False
+
+        def _forward() -> None:
+            """Hand the shutdown on, exactly once however many signals or drains arrive at this."""
+            nonlocal forwarded
+            if forwarded:
+                return
+            forwarded = True
+            if callable(previous):
+                previous(signal.SIGTERM, None)
+            else:
+                # Nothing to defer to (SIG_DFL / SIG_IGN): re-raise against the default disposition so the process
+                # still dies from its own SIGTERM rather than sitting there having swallowed it.
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.raise_signal(signal.SIGTERM)
+
+        def _on_sigterm() -> None:
+            if self._drain_task is not None:
+                logger.warning("Second SIGTERM during drain; exiting without finishing the remaining requests")
+                self._drain_task.cancel()
+                _forward()
+                return
+            logger.info("SIGTERM received; draining before shutdown")
+            self._drain_task = loop.create_task(self._drain_then(_forward))
+
+        def _restore() -> None:
+            loop.remove_signal_handler(signal.SIGTERM)
+            if callable(previous) or isinstance(previous, signal.Handlers):
+                signal.signal(signal.SIGTERM, previous)
+
+        try:
+            # Not ``signal.signal``: this routes the signal through asyncio's wakeup pipe, so the callback runs as an
+            # ordinary loop callback rather than between bytecodes, where starting a task would not be safe.
+            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+        except (NotImplementedError, RuntimeError, ValueError):
+            # No signal handling available here (not the main thread, or a platform without it). Nothing to take over,
+            # and the lifespan's own bounded drain remains as the safety net.
+            logger.info("SIGTERM draining is unavailable in this process; relying on the lifespan drain")
+            return lambda: None
+        return _restore
+
+    async def _drain_then(self, resume_shutdown: Callable[[], None]) -> None:
+        """Stop admitting, wait out the in-flight requests, then let the interrupted shutdown proceed."""
+        try:
+            await self._drain()
+        finally:
+            resume_shutdown()
+
+    async def _drain(self) -> None:
+        """Stop admitting and give everything already admitted a bounded chance to finish. Idempotent."""
+        room = self._waiting_room
+        if room is None or room.is_draining:
+            return
+        room.begin_draining()
+        if not room.has_work_in_flight():
+            return
+        logger.info("Waiting up to %.0fs for in-flight requests to finish", self.SHUTDOWN_DRAIN_TIMEOUT)
+        if await room.wait_until_drained(self.SHUTDOWN_DRAIN_TIMEOUT):
+            logger.info("All in-flight requests finished; shutting down cleanly")
+        else:
+            logger.error(
+                "Drain budget of %.0fs expired with requests still in flight; their executions will be left at "
+                "in_progress with no replica finishing them",
+                self.SHUTDOWN_DRAIN_TIMEOUT,
+            )
+
     @asynccontextmanager
     async def _lifespan(self, _: FastAPI) -> AsyncGenerator[None]:
         """Application lifespan manager for service initialization and cleanup."""
@@ -1609,37 +1444,63 @@ class ArbitratorApp:
             logger.exception("Failed to initialize Database API client. Client tracking will be disabled.")
             self._api_client = None
 
-        async with httpx.AsyncClient(timeout=WaitingRoom.CHECKER_TIMEOUT, headers=self._checker_headers()) as client:
-            self._http_client = client
-            raw_capacity = getattr(self._settings, "queue_capacity", None)
-            capacity = raw_capacity if isinstance(raw_capacity, int) else None
-            self._waiting_room = WaitingRoom(
-                client=client,
-                build_request=self.build_checker_request,
-                resolve_dispatch=self.resolve_dispatch,
-                store_result=_store_checker_result,
-                resolve_endpoint=lambda base_name: self._settings.checker_endpoints.get(base_name),
-                streaming_dispatcher=send_checker_request_streaming,
-                capacity=capacity,
+        # Without a reachable Database REST API the arbitrator still serves /health and the checker /process paths, but
+        # POST /process/async 503s at gate 3 because no request_id can be minted.
+        if self._api_client is None:
+            logger.warning(
+                "Database API client is not configured (COSMOS_EVALUATOR_DATABASE_API_URL is unset or client init "
+                "failed). POST /process/async will fail with 503 'Database is not available' until the database is "
+                "reachable."
             )
-            self._scheduler_task = asyncio.create_task(self._waiting_room.scheduler_loop())
-            logger.info("Service initialized successfully")
+        elif not await self._api_client.ping():
+            logger.warning(
+                "Database REST API at %s failed a startup health probe; it may not have finished initializing. While "
+                "unreachable, POST /process/async will return 503 'Database is not available'.",
+                self._settings.database_api_url,
+            )
 
-            try:
-                yield
-            finally:
-                logger.info("Shutting down service...")
-                if self._scheduler_task is not None:
-                    self._scheduler_task.cancel()
-                    try:
-                        await self._scheduler_task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        logger.exception("Scheduler task raised during shutdown")
-                    self._scheduler_task = None
-                self._waiting_room = None
-                self._http_client = None
+        raw_capacity = getattr(self._settings, "queue_capacity", None)
+        capacity = raw_capacity if isinstance(raw_capacity, int) else None
+        self._waiting_room = WaitingRoom(
+            build_request=self.build_checker_request,
+            store_result=_store_checker_result,
+            capacity=capacity,
+            read_job_states=self._api_client.get_checker_execution_states if self._api_client else None,
+            request_job_cancel=self._api_client.request_checker_cancel if self._api_client else None,
+            requeue_expired_jobs=self._reap_expired_jobs if self._api_client else None,
+            record_claims=self._api_client.mark_checker_executions_in_progress if self._api_client else None,
+        )
+        self._scheduler_task = asyncio.create_task(self._waiting_room.scheduler_loop())
+        self._job_monitor_task = asyncio.create_task(self._waiting_room.job_monitor_loop())
+        if self._api_client is not None:
+            self._ownership_task = asyncio.create_task(self.ownership_loop())
+        restore_sigterm = self._install_drain_on_sigterm()
+        logger.info("Service initialized successfully")
+
+        try:
+            yield
+        finally:
+            logger.info("Shutting down service...")
+            restore_sigterm()
+            # Teardown that did not come through SIGTERM (SIGINT, an embedded app, a test client) stops admitting but
+            # does not wait. The drain budget is sized to fit inside the platform's termination grace period, and
+            # nothing off the signal path is bounded by that period -- blocking a Ctrl-C or a test client for two
+            # minutes would be a bug, not politeness.
+            if self._waiting_room is not None:
+                self._waiting_room.begin_draining()
+            await self._stop_task(self._drain_task, "Drain")
+            self._drain_task = None
+            # Stopped after the drain, not before it: a draining replica has to keep renewing its claims or the
+            # requests it is in the middle of finishing look abandoned and get adopted out from under it. Adoption is
+            # already off while draining, since ``free_capacity`` reports nothing free. Once the drain is over anything
+            # still unfinished *should* lapse, so another replica picks it up.
+            await self._stop_task(self._ownership_task, "Execution ownership")
+            self._ownership_task = None
+            await self._stop_task(self._scheduler_task, "Scheduler")
+            self._scheduler_task = None
+            await self._stop_task(self._job_monitor_task, "Job monitor")
+            self._job_monitor_task = None
+            self._waiting_room = None
         await self._close_api_client()
         logger.info("Service shutdown complete")
 
@@ -1669,10 +1530,10 @@ class ArbitratorApp:
         # Enforce the per-environment API key on inbound requests (no-op unless settings.active_api_key is set).
         install_api_key_auth(app, self._settings.active_api_key)
 
-        # The request body model is resolved from the instance so overlays can supply a richer model. The
+        # The request body model is resolved from the instance so a subclass can supply a richer model. The
         # ``process_async`` handler is annotated with the base ``ArbitratorRequest`` for the static type checker, then
         # its runtime ``__annotations__`` are rebound to the concrete model and the route is registered explicitly (not
-        # via the decorator) so FastAPI parses each request body against the overlay's model while mypy stays happy.
+        # via the decorator) so FastAPI parses each request body against the subclass's model while mypy stays happy.
         request_model = self.request_model
 
         @app.get(
@@ -1737,7 +1598,7 @@ class ArbitratorApp:
         async def process_async(request: ArbitratorRequest, http_request: Request) -> JSONResponse:
             return await self._process_async(request, http_request)
 
-        # Rebind the runtime annotation to the overlay-provided concrete model so FastAPI parses the full request body
+        # Rebind the runtime annotation to the concrete model the instance supplied so FastAPI parses the full body
         # and then register the route explicitly.
         process_async.__annotations__["request"] = request_model
         app.post(
@@ -1841,3 +1702,47 @@ def _find_expired_urls(request: ArbitratorRequest) -> list[dict[str, str]]:
                 }
             )
     return expired
+
+
+def main() -> None:
+    """Build the client-agnostic Arbitrator app and run it under uvicorn.
+
+    Shared entry point for both the local (:rest_api) and container (:rest_api_deployment) binaries; the two differ
+    only in whether //utils:git_sha is on the binary's runfiles, controlled in the BUILD file. The app is assembled
+    here rather than at module import so that code importing :class:`ArbitratorApp` from this module to subclass it
+    does not build a base app as a side effect.
+    """
+    settings = get_settings()
+    app = ArbitratorApp(settings=settings).create_app()
+
+    parser = argparse.ArgumentParser(
+        description="Run the Arbitrator API",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--host", default=os.getenv("UVICORN_HOST", "0.0.0.0"), help="Host to bind to")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("UVICORN_PORT", "8080")),
+        choices=range(1, 65536),
+        help="Port to bind to",
+        metavar="[1-65535]",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=settings.log_level.value,
+        choices=[log_level.value for log_level in LogLevel],
+        help="Log level",
+    )
+
+    args = parser.parse_args()
+
+    logging.basicConfig(level=args.log_level, format=LOG_FORMAT)
+    logger.info("Starting Arbitrator API on %s:%s", args.host, args.port)
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level=args.log_level.lower(),
+        log_config=build_log_config(args.log_level),
+    )

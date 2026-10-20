@@ -15,12 +15,16 @@
 
 """RBAC authentication dependencies for the Database REST API.
 
-Provides two FastAPI dependency functions:
+Provides three FastAPI dependency functions:
 - require_read_key: accepts read key or admin key
 - require_admin_key: accepts only admin key, returns 403 for read-only keys
+- require_worker_key: accepts a worker key or admin key, returns 403 for read-only keys
 
-The active read/admin keys are resolved per request from ``request.app.state.settings`` (set by the app builder
+The active keys are resolved per request from ``request.app.state.settings`` (set by the app builder
 ``app.DatabaseRestApi``) rather than a module-global ``get_settings()`` call.
+
+The worker role exists so checker pods can coordinate their own job rows without holding a secret that authorizes
+writes to every other table. It is not a subset of read: a worker writes, it just writes to one narrow surface.
 """
 
 import secrets
@@ -50,6 +54,19 @@ def _is_valid_admin_key(settings: Settings, api_key: str) -> bool:
     return bool(settings.admin_key) and secrets.compare_digest(api_key, settings.admin_key)
 
 
+def _is_valid_worker_key(settings: Settings, api_key: str) -> bool:
+    """Check if the key matches any configured worker key.
+
+    Every candidate is compared even after a match so the running time does not depend on the key's position in the
+    list, keeping the constant-time guarantee ``compare_digest`` provides for a single comparison.
+    """
+    matched = False
+    for worker_key in settings.worker_keys:
+        if worker_key and secrets.compare_digest(api_key, worker_key):
+            matched = True
+    return matched
+
+
 async def require_read_key(request: Request, api_key: str | None = Security(api_key_header)) -> str:
     """Require a read key or admin key. Rejects with 401 if missing/invalid."""
     settings = _get_settings(request)
@@ -74,3 +91,24 @@ async def require_admin_key(request: Request, api_key: str | None = Security(api
             raise HTTPException(status_code=403, detail="Admin API key required")
         raise HTTPException(status_code=401, detail="Invalid API key")
     return "admin"
+
+
+async def require_worker_key(request: Request, api_key: str | None = Security(api_key_header)) -> str:
+    """Require a worker key or the admin key. Rejects with 401 if missing/unknown, 403 for a read-only key.
+
+    Deployments that have not provisioned worker keys yet still authenticate the admin key, so the checker-work
+    surface is never wider than the admin surface already is; it only ever narrows access for the pods that hold a
+    worker key. As with the other two roles, a deployment with no keys configured at all is unauthenticated.
+    """
+    settings = _get_settings(request)
+    if not settings.worker_keys and not settings.admin_key:
+        return "no-auth"
+    if not api_key:
+        raise HTTPException(status_code=401, detail="API key required")
+    if _is_valid_admin_key(settings, api_key):
+        return "admin"
+    if _is_valid_worker_key(settings, api_key):
+        return "worker"
+    if _is_valid_read_key(settings, api_key):
+        raise HTTPException(status_code=403, detail="Worker API key required")
+    raise HTTPException(status_code=401, detail="Invalid API key")

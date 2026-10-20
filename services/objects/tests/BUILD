@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
@@ -22,7 +21,8 @@ py_library(
     srcs = ["image_test_mixin.py"],
     visibility = ["//visibility:public"],
     deps = [
-        "//utils:bazel",
-        requirement("testcontainers"),
+        "//utils:container_images",
+        "@pypi//docker",
+        "@pypi//testcontainers",
     ],
 )

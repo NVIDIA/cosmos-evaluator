@@ -15,16 +15,25 @@
 
 """Anchor binary for the shared GPU core OCI layer.
 
-This module is never executed. It exists only so that the //services:gpu_core_deps py_binary depends on torch, which
-materializes the byte-identical torch/triton/CUDA wheel closure in its runfiles. //services:gpu_core (gpu_core_layer)
-then packages that closure into the shared gpu_core_layer reused across every GPU image.
+This module exists only so that the //services:gpu_core_deps py_binary depends on torch, which materializes the
+byte-identical torch/triton/CUDA wheel closure in its runfiles. //services:gpu_core (gpu_core_layer) then packages that
+closure into the shared gpu_core_layer reused across every GPU image. The ``import torch`` below is what pulls in that
+closure: it is a real, statically analyzable dependency (so Gazelle keeps @pypi//torch on the target automatically),
+not a hidden or build-only one. The binary is not run in production; main() merely confirms the import resolved.
 """
 
 from __future__ import annotations
 
+import logging
+
+import torch
+
+logger = logging.getLogger(__name__)
+
 
 def main() -> None:
-    """No-op; the binary is only a build-time runfiles anchor and is never run."""
+    """Confirm torch imported. The binary is a build-time runfiles anchor for the GPU core layer, not a service."""
+    logger.info("gpu_core_deps anchor: torch %s import OK", torch.__version__)
 
 
 if __name__ == "__main__":

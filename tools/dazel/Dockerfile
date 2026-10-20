@@ -15,7 +15,9 @@
 
 # Use base image that includes CUDA 12.8 with Ubuntu 22.04 and cuDNN
 # https://gitlab.com/nvidia/container-images/cuda/-/blob/master/doc/supported-tags.md
-FROM nvcr.io/nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04
+# Pinned by digest so every machine builds from the same base; the tag names what the digest tracks. To take updates,
+# resolve the tag with `docker buildx imagetools inspect` and replace the digest.
+FROM nvcr.io/nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04@sha256:ad6d59a3bbf3e82c1c849c9ac09cfc2a3e0bbb8655042fd899be6681b3fe2a85
 
 # Set root user to install packages
 USER root
@@ -46,7 +48,7 @@ RUN apt-get update && \
 
 RUN apt update && \
     # Upgrade system NCCL from 2.25.1 (base image) to 2.27.5 to match the version
-    # required by torch 2.9+cu128. The base image holds NCCL at 2.25.1 which is missing
+    # required by torch 2.10+cu128. The base image holds NCCL at 2.25.1 which is missing
     # ncclCommWindowRegister and other symbols needed by the newer PyTorch.
     # First remove libnccl-dev which pins libnccl2 to the base image version.
     apt remove --yes --allow-change-held-packages libnccl-dev && \
@@ -72,7 +74,7 @@ RUN apt update && \
         openssl \
         sudo && \
     # Register libnvshmem (installed to non-standard path) with the dynamic linker.
-    # Required by torch 2.9+ which links against libnvshmem_host.so.3.
+    # Required by torch 2.10+ which links against libnvshmem_host.so.3.
     echo "/usr/lib/x86_64-linux-gnu/nvshmem/12" > /etc/ld.so.conf.d/nvshmem-cuda-12.conf && \
     ldconfig && \
     # Clean up apt cache to reduce image size
@@ -101,11 +103,10 @@ RUN ARCH=$(dpkg --print-architecture) && \
     ln -sf /usr/local/bin/bazelisk /usr/local/bin/bazel && \
     /usr/local/bin/bazel version
 
-# Install pre-built LGPL FFmpeg 8.1.2 with NVENC/CUVID hardware acceleration and OpenH264 CPU H.264 encoding. The
-# tarball is packaged as an OCI image layer (paths prefixed with usr/local/) and passed in via Docker's
-# `--build-context ffmpeg=...` (configured in cosmos_eval/.dazelrc). See cosmos_eval/third_party/ffmpeg/tar.sh to
-# rebuild the tarball.
-COPY --from=ffmpeg ffmpeg-8.1.2-lgpl-nvenc-openh264-linux-amd64.tar.gz /tmp/ffmpeg.tar.gz
+# Install pre-built LGPL FFmpeg 9.0.1 with NVENC/CUVID hardware acceleration and SVT-AV1 CPU AV1 encoding. The tarball
+# is packaged as an OCI image layer (paths prefixed with usr/local/) and passed in via Docker's
+# `--build-context ffmpeg=...` (configured in .dazelrc). See third_party/ffmpeg/tar.sh to rebuild the tarball.
+COPY --from=ffmpeg ffmpeg-9.0.1-lgpl-nvenc-svtav1-linux-amd64.tar.gz /tmp/ffmpeg.tar.gz
 RUN tar -xzf /tmp/ffmpeg.tar.gz -C / && \
     rm /tmp/ffmpeg.tar.gz && \
     ldconfig

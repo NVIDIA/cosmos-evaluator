@@ -17,10 +17,8 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 from pathlib import Path
 import re
-import sys
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -28,17 +26,10 @@ from third_party.cosmos_drive_dreams_toolkits.utils.camera.ftheta import FThetaC
 from webdataset import WebDataset  # type: ignore[attr-defined]
 
 from checks.utils.cuboid import Cuboid
+from checks.utils.frame_rates import RDS_INDEX_STRIDE
 from checks.utils.object_class_names import OBJECT_CLASS_TO_RDS_TYPES
-from checks.utils.perturbation_schema import (
-    AddObjectPerturbation,
-    CuboidGeometry,
-    DeleteObjectPerturbation,
-    PerturbationSpec,
-    PolylineGeometry,
-    SurfaceGeometry,
-    is_dynamic_object_type,
-)
 from checks.utils.polyline import Polyline
+from checks.utils.rds_geometry import RDSGeometry
 from checks.utils.static_object_tracker import assign_static_track_ids
 from checks.utils.surface import Surface
 
@@ -50,8 +41,16 @@ logger = logging.getLogger(__name__)
 # pattern as a matcher to skip per-frame entries when picking the canonical key.
 _PER_FRAME_LABEL_KEY_PATTERN = re.compile(r"^(\d{6,})\.[^.]+\.json$")
 
+# State a traffic light reads at RDS indices no per-frame label covers, when its state is built from per-frame labels.
+# ``"unknown"`` is the status vocabulary's no-determinable-color value, so such an index asserts no color while keeping
+# every list entry a string, as in a ``3d_traffic_lights_status`` list.
+_UNLABELED_TRAFFIC_LIGHT_STATE = "unknown"
+
 
 class RdsDataLoader:
+    # Camera whose pose stream is used as the ego-vehicle reference frame (camera-to-vehicle extrinsic ~= identity).
+    EGO_REFERENCE_CAMERA: ClassVar[str] = "camera_front_wide_120fov"
+
     # Mapping from our high-level classes to dataset object types (for filtering objects)
     CLASS_TO_OBJECT_TYPES: ClassVar[dict[str, list[str]]] = {
         class_name: list(object_types) for class_name, object_types in OBJECT_CLASS_TO_RDS_TYPES.items()
@@ -95,13 +94,18 @@ class RdsDataLoader:
         # Traffic light status tar: (raw top-level JSON dict, tar-entry key).
         self._raw_tl_status_container: tuple[dict[str, Any], str] | None = None
         # Cached frame-index axis for canonical-only static types. Populated on first access
-        # (during _get_static_objects) and reused by perturbation additions so they don't re-read the all_object_info
-        # tar each time.
+        # (during _get_static_objects) and reused by callers that synthesize extra static objects so they don't
+        # re-read the all_object_info tar each time.
         self._cached_canonical_static_frame_axis: list[int] | None = None
         # Cached per-frame static labels per folder. Populated lazily by ``get_per_frame_labels`` so the same tar isn't
         # decoded twice when both ``_frame_indices_from_per_frame_static`` and the per-type loop in
         # ``_get_static_objects`` query the same folder.
         self._cached_per_frame_labels: dict[str, dict[int, list[dict[str, Any]]]] = {}
+        # Per-frame per-object ego ground distance (m), recorded lazily by _stamp_ego_distances (the single source of
+        # truth for object->ego distance) and stamped onto each get_object_data_for_frame view as ``ego_distance_m``.
+        self._object_ego_distances: dict[int, dict[Any, float | None]] = {}
+        # Cached ego pose map, loaded once by _stamp_ego_distances (get_camera_poses re-reads the pose tar per call).
+        self._ego_poses_cache: dict[int, np.ndarray] | None = None
         self.all_dynamic_objects, self.object_count = self._get_dynamic_object_data_all_frames()
         self.all_static_objects = self._get_static_objects()
         self.CAMERA_RESCALED_RESOLUTION_WIDTH = 1280
@@ -230,13 +234,52 @@ class RdsDataLoader:
         pose_data_this_cam = {int(k.split(".")[0]): v for k, v in pose_data.items() if camera_key in k}
         return pose_data_this_cam
 
+    def load_camera_data(self, camera_name: str) -> tuple[dict[int, np.ndarray], FThetaCamera | None]:
+        """Load camera poses and the ftheta intrinsics model for a camera.
+
+        Args:
+            camera_name: Name of the camera stream to load.
+
+        Returns:
+            Tuple of ``(camera_poses, camera_model)`` where ``camera_poses`` maps frame index to a 4x4 pose matrix and
+            ``camera_model`` is the ftheta intrinsics model (``None`` if unavailable for the model type).
+        """
+        camera_poses = self.get_camera_poses(camera_name)
+        camera_model = self.get_camera_intrinsics(camera_name, "ftheta")
+        return camera_poses, camera_model
+
+    def load_ego_poses(self) -> dict[int, np.ndarray]:
+        """Load ego-vehicle reference poses from the front-wide camera pose stream.
+
+        The front-wide camera pose stream is used as the ego-vehicle reference frame because its camera-to-vehicle
+        extrinsic is approximately identity.
+
+        Returns:
+            Mapping from frame index to a 4x4 pose matrix.
+
+        Raises:
+            Propagates any error from ``get_camera_poses`` (e.g. missing pose file) so callers decide how to degrade.
+        """
+        return self.get_camera_poses(self.EGO_REFERENCE_CAMERA)
+
     def _get_dynamic_object_data_all_frames(self) -> tuple[dict[int, dict], int]:
         """Load object annotations for all frames in the clip.
 
         Returns:
-            Mapping from frame index to per-frame object annotation structures.
+            The mapping from frame index to per-frame object annotation structures, and the first ID *past*
+            every dynamic object's — the seed for ``object_count``, which the static-object allocator and any
+            other ID allocator consume as "next free ID". Returning the maximum rather than one
+            past it made the first allocated static reuse the highest dynamic object's ID; because
+            ``get_object_data_for_frame(include_static=True)`` merges statics over dynamics under a shared
+            key space, that static then silently replaced the dynamic object for every occlusion-aware
+            consumer (``SceneRasterizer`` and everything reading through it).
+
+            A clip with no dynamic objects returns ``0``: there is nothing to clear, so the statics start
+            where they always did rather than being shifted past an ID nobody holds.
         """
-        max_object_id = 0
+        # -1 so the "+1" below lands on 0 for a clip with no dynamic objects, and on max+1 otherwise. A
+        # 0 start would make the empty case return 1 and skip a free ID.
+        max_object_id = -1
         object_file = Path(self.dataset_dir) / self.OBJECT_FOLDER / f"{self.clip_id}.tar"
         object_data_raw = self.get_sample(object_file)
         object_data: dict[int, dict] = {}
@@ -254,7 +297,61 @@ class RdsDataLoader:
                     continue
                 object_info["geometry"] = Cuboid(object_info["object_to_world"], object_info["object_lwh"])
                 object_info["is_static"] = False
-        return object_data, max_object_id
+        return object_data, max_object_id + 1
+
+    def get_object_ego_distances(self) -> dict[int, dict[Any, float | None]]:
+        """Per-frame ego ground-plane distance (m) for every object (dynamic and static) in the clip.
+
+        Recorded by the loader — the single source of truth for object->ego distance — so downstream consumers
+        (importance filtering, distance-bucketed reports, KPIs) read the distance instead of each recomputing the
+        geometry. For each frame and object the distance is ``RDSGeometry.ego_ground_distance_m`` against that frame's
+        ego pose (``Cuboid`` returns the ground-plane hypotenuse; centroid-less geometry such as lanelines yields
+        ``None``). ``get_object_data_for_frame`` stamps the same values onto each per-frame object view as
+        ``ego_distance_m``; this method forces the full map by visiting every annotated frame.
+
+        Returns:
+            ``{frame_id: {object_id: distance_m_or_None}}`` covering every frame that carries object annotations.
+        """
+        # Union of dynamic frames and every static object's per-frame frame IDs, so static-only frames (a static
+        # object present on a frame with no dynamic objects) are visited too, not just frames in all_dynamic_objects.
+        frame_ids = set(self.all_dynamic_objects)
+        for static_obj in self.all_static_objects.values():
+            geometry_per_frame = static_obj.get("geometry_per_frame")
+            if geometry_per_frame:
+                frame_ids.update(geometry_per_frame)
+        for frame_id in sorted(frame_ids):
+            # Side effect: _stamp_ego_distances populates self._object_ego_distances[frame_id] (dynamic + static).
+            self.get_object_data_for_frame(frame_id, include_static=True)
+        return self._object_ego_distances
+
+    def _stamp_ego_distances(self, frame_id: int, objects: dict[Any, dict[str, Any]]) -> None:
+        """Record each object's ego ground distance for ``frame_id`` and stamp it onto the per-frame views.
+
+        Each (frame, object) distance is computed once via ``RDSGeometry.ego_ground_distance_m`` against the frame's
+        ego pose and cached in ``self._object_ego_distances``; later calls reuse the cache (and extend it when a call
+        includes objects — e.g. static ones — not seen before for the frame). Every object view gets an
+        ``ego_distance_m`` field (``None`` for centroid-less geometry or a missing ego pose) so the importance filter
+        and other consumers read the recorded distance rather than recomputing it.
+        """
+        frame_cache = self._object_ego_distances.setdefault(frame_id, {})
+        ego_pose: np.ndarray | None = None
+        ego_pose_loaded = False
+        for object_id, info in objects.items():
+            if object_id not in frame_cache:
+                geometry = info.get("geometry")
+                if isinstance(geometry, RDSGeometry):
+                    # Look up the frame's ego pose lazily and only when a real geometry needs it (centroid-less
+                    # geometry and non-geometry sentinels take the None branch without touching the pose map). The
+                    # pose map is loaded once and cached, so stamping every frame reads one tar, not one per frame.
+                    if not ego_pose_loaded:
+                        if self._ego_poses_cache is None:
+                            self._ego_poses_cache = self.load_ego_poses()
+                        ego_pose = self._ego_poses_cache.get(frame_id)
+                        ego_pose_loaded = True
+                    frame_cache[object_id] = geometry.ego_ground_distance_m(ego_pose) if ego_pose is not None else None
+                else:
+                    frame_cache[object_id] = None
+            info["ego_distance_m"] = frame_cache[object_id]
 
     @staticmethod
     def get_objects_by_class(frame_objects: dict[str, Any], class_name: str) -> dict[str, Any]:
@@ -288,7 +385,9 @@ class RdsDataLoader:
               clip-wide structural axis when the type is canonical-only.
             - ``attributes_per_frame``: Mapping of frame index to per-frame attributes dict (only present when the
               source data carries attributes). Same key set as ``geometry_per_frame``.
-            - ``state_per_frame``: (TrafficLight only) list of per-frame states.
+            - ``state_per_frame``: (TrafficLight only) list of states indexed by RDS frame index. Read from the
+              light's ``3d_traffic_lights_status`` entry; a light without one has it built from the ``state``
+              attribute of its per-frame labels (see ``_state_per_frame_from_labels``).
 
         Per-frame matching: when a type's tar contains per-frame label files, per-frame detections are matched to
         canonical objects via the static-object tracker (``assign_static_track_ids``). The tracker allocates canonical
@@ -307,9 +406,11 @@ class RdsDataLoader:
         ]
 
         all_traffic_light_states = self._get_all_traffic_light_status()
+        ego_poses = self._ego_poses_for_synthesized_canonical()
+        label_state_num_frames = self._label_state_num_frames(ego_poses)
 
         # Phase 1 fallback axis used when a type has no per-frame label files.
-        canonical_frame_axis = self._get_canonical_static_frame_axis()
+        canonical_frame_axis = self.get_canonical_static_frame_axis()
 
         # Build canonical descriptors (flat, in the order LaneLine, RoadBoundary, WaitLine, TrafficLight, TrafficSign,
         # Crosswalk). The tracker walks this list to allocate canonical IDs upfront, so this ordering pins the existing
@@ -365,11 +466,12 @@ class RdsDataLoader:
                 canonical_track_ids.append(nid)
             return nid
 
-        tracker_result = assign_static_track_ids(
+        assignment = assign_static_track_ids(
             canonical_descriptors,
             per_frame_detections,
             allocator,
         )
+        tracker_result = assignment.per_frame
 
         static_objects: dict[str, dict[str, Any]] = {}
 
@@ -378,11 +480,22 @@ class RdsDataLoader:
         canonical_id_set: set[str] = set(canonical_track_ids)
         for i, meta in enumerate(canonical_meta):
             track_id = canonical_track_ids[i]
+            # Connectivity grouping puts every fragment of one physical line into a single track, so the
+            # fragments that did not win the ID are already represented by the one that did. Emitting them
+            # would add objects with no per-frame geometry that still look enumerable to callers reading
+            # ``all_static_objects`` directly (KPI target selection does exactly that). A canonical that is
+            # merely never observed is *not* in this set and is still emitted -- it is the only record of
+            # its geometry.
+            if track_id in assignment.absorbed_canonical_ids:
+                continue
             obj: dict[str, Any] = {
                 "object_type": meta["object_type"],
                 "is_static": True,
                 "object_type_index": meta["object_type_index"],
-                "geometry": meta["geometry"],
+                # For a grouped polyline track the clip-level stand-in is the greatest-coverage observation of
+                # the whole line rather than this one fragment, so ``geometry`` and ``geometry_per_frame``
+                # describe the same object.
+                "geometry": assignment.clip_geometry.get(track_id, meta["geometry"]),
             }
             if meta["attributes"] is not None:
                 obj["attributes"] = meta["attributes"]
@@ -407,8 +520,11 @@ class RdsDataLoader:
                 if meta["attributes"] is not None:
                     obj["attributes_per_frame"] = {fi: meta["attributes"] for fi in canonical_frame_axis}
 
-            if meta["object_type"] == "TrafficLight" and str(meta["object_type_index"]) in all_traffic_light_states:
-                state_per_frame = all_traffic_light_states[str(meta["object_type_index"])].get("state")
+            if meta["object_type"] == "TrafficLight":
+                status_entry = all_traffic_light_states.get(str(meta["object_type_index"]), {})
+                state_per_frame = status_entry.get("state")
+                if state_per_frame is None and label_state_num_frames is not None:
+                    state_per_frame = self._state_per_frame_from_labels(obj, label_state_num_frames)
                 if state_per_frame is not None:
                     obj["state_per_frame"] = state_per_frame
 
@@ -428,14 +544,13 @@ class RdsDataLoader:
                     continue
                 synthesized_observations.setdefault(tid, []).append((fi, det))
 
-        ego_poses_for_canonical = self._ego_poses_for_synthesized_canonical()
         for tid, observations in synthesized_observations.items():
-            _canonical_fi, canonical_det = self._pick_closest_to_ego_observation(observations, ego_poses_for_canonical)
+            _canonical_fi, canonical_det = self._pick_closest_to_ego_observation(observations, ego_poses)
             new_obj: dict[str, Any] = {
                 "object_type": canonical_det["object_type"],
                 "is_static": True,
                 "object_type_index": None,
-                "geometry": canonical_det["geometry"],
+                "geometry": assignment.clip_geometry.get(tid, canonical_det["geometry"]),
                 "geometry_per_frame": {fi: det["geometry"] for fi, det in observations},
             }
             if "attributes" in canonical_det:
@@ -443,6 +558,11 @@ class RdsDataLoader:
             attrs_per_frame = {fi: det["attributes"] for fi, det in observations if "attributes" in det}
             if attrs_per_frame:
                 new_obj["attributes_per_frame"] = attrs_per_frame
+            # A synthesized light has no ordinal in the canonical label list, so no status entry can key to it.
+            if new_obj["object_type"] == "TrafficLight" and label_state_num_frames is not None:
+                state_per_frame = self._state_per_frame_from_labels(new_obj, label_state_num_frames)
+                if state_per_frame is not None:
+                    new_obj["state_per_frame"] = state_per_frame
             static_objects[tid] = new_obj
 
         return static_objects
@@ -533,7 +653,7 @@ class RdsDataLoader:
             return None
         return None
 
-    def _get_canonical_static_frame_axis(self) -> list[int]:
+    def get_canonical_static_frame_axis(self) -> list[int]:
         """Return the sorted list of frame indices used for canonical-only static types.
 
         Phase 1 fallback for static types that do not have per-frame label files yet (poles, road_markings,
@@ -550,7 +670,8 @@ class RdsDataLoader:
         TODO(static-per-frame): step 1 becomes a no-op until ``get_labels`` starts emitting per-frame indices; today
         only step 2 contributes.
 
-        The result is cached on the loader so repeated calls (e.g. from perturbation adds) do not re-read the tar.
+        The result is cached on the loader so repeated calls (e.g. from callers synthesizing extra static objects)
+        do not re-read the tar.
         """
         if self._cached_canonical_static_frame_axis is not None:
             return self._cached_canonical_static_frame_axis
@@ -567,7 +688,7 @@ class RdsDataLoader:
         Each static label folder may contribute zero or more per-frame ``NNNNNN.<type>.json`` entries; this method
         aggregates their frame indices so canonical-only static types (e.g. poles, road markings, traffic lights/signs)
         inherit the same frame axis as the types whose tars do carry per-frame data. Returns ``[]`` when no static
-        type in the dataset has per-frame entries; ``_get_canonical_static_frame_axis`` then falls back to the
+        type in the dataset has per-frame entries; ``get_canonical_static_frame_axis`` then falls back to the
         all_object_info tar's structural axis.
         """
         folders = (
@@ -632,6 +753,68 @@ class RdsDataLoader:
         all_traffic_light_states = top_level.get("traffic_light_states", {}) if isinstance(top_level, dict) else {}
         return all_traffic_light_states
 
+    def _label_state_num_frames(self, poses: dict[int, np.ndarray]) -> int | None:
+        """Length of a ``state_per_frame`` list built from per-frame traffic-light labels.
+
+        One entry per pose index, the length of a ``3d_traffic_lights_status`` list. Without poses the list ends where
+        the hold of the last labeled frame ends.
+
+        Returns:
+            The list length, or ``None`` when no list may be built: the clip has no per-frame traffic-light labels, or
+            a label sits off the ``RDS_INDEX_STRIDE`` grid. A canonical-only light carries its clip-level ``state``
+            attribute on every frame, which is a summary rather than a per-frame observation, and an off-grid label
+            held forward would cover RDS indices other than the ones it was recorded at.
+        """
+        label_frames = sorted(self.get_per_frame_labels(self.TRAFFIC_LIGHT_FOLDER))
+        if not label_frames:
+            return None
+        off_grid = [frame for frame in label_frames if frame % RDS_INDEX_STRIDE != 0]
+        if off_grid:
+            logger.warning(
+                "Clip %s: %d per-frame traffic-light label(s) are off the every-%d RDS index grid (first: %s); "
+                "traffic-light state is not read from per-frame labels",
+                self.clip_id,
+                len(off_grid),
+                RDS_INDEX_STRIDE,
+                off_grid[:5],
+            )
+            return None
+        return max(poses) + 1 if poses else label_frames[-1] + RDS_INDEX_STRIDE
+
+    @staticmethod
+    def _state_per_frame_from_labels(static_obj: dict[str, Any], num_frames: int) -> list[str] | None:
+        """Build a traffic light's ``state_per_frame`` from the ``state`` attribute of its per-frame labels.
+
+        Labels are recorded every ``RDS_INDEX_STRIDE`` RDS indices. The state labeled at index ``f`` is held forward
+        over ``f`` .. ``f + RDS_INDEX_STRIDE - 1``, so the entry at every labeled index is that label's own state.
+        An index no label covers, including a 10 Hz slot in which the light went unlabeled, reads
+        ``_UNLABELED_TRAFFIC_LIGHT_STATE``; a state never carries across such a gap.
+
+        Args:
+            static_obj: Static-object dict with ``geometry_per_frame`` and ``attributes_per_frame``.
+            num_frames: Length of the returned list; labels at or beyond it are dropped.
+
+        Returns:
+            The state per RDS index, or ``None`` when the light has no per-frame observation or any observation lacks
+            a non-empty string ``state``. A partially labeled light is left without a state rather than read as
+            ``"unknown"`` at the observations whose state was not recorded.
+        """
+        geometry_per_frame = static_obj.get("geometry_per_frame") or {}
+        attributes_per_frame = static_obj.get("attributes_per_frame") or {}
+        if not geometry_per_frame:
+            return None
+        labeled_states: dict[int, str] = {}
+        for frame in geometry_per_frame:
+            state = (attributes_per_frame.get(frame) or {}).get("state")
+            if not isinstance(state, str) or not state.strip():
+                return None
+            labeled_states[frame] = state
+        state_per_frame = [_UNLABELED_TRAFFIC_LIGHT_STATE] * num_frames
+        for frame, state in labeled_states.items():
+            for index in range(frame, min(frame + RDS_INDEX_STRIDE, num_frames)):
+                state_per_frame[index] = state
+        return state_per_frame
+
     def get_object_data_for_frame(self, frame_id: int, include_static: bool = False) -> dict:
         """Get raw object annotations for a frame.
 
@@ -644,14 +827,30 @@ class RdsDataLoader:
                 ``geometry_per_frame`` does not include ``frame_id`` are omitted entirely.
 
         Returns:
-            A dictionary containing the per-frame object annotations.
+            A dictionary containing the per-frame object annotations. Each object view carries an ``ego_distance_m``
+            field (the loader-recorded ego ground-plane distance for this frame, ``None`` for centroid-less geometry).
         """
         all_objects = copy.deepcopy(self.all_dynamic_objects.get(frame_id, {}))
         if include_static:
             for tid, static_obj in self.all_static_objects.items():
                 per_frame_view = self._static_object_view_for_frame(static_obj, frame_id)
-                if per_frame_view is not None:
-                    all_objects[tid] = per_frame_view
+                if per_frame_view is None:
+                    continue
+                # Dynamic and static objects share one key space here, so a duplicate ID means the static
+                # view replaces a real dynamic object and every occlusion-aware consumer silently measures
+                # the wrong thing. That is always an ID-allocation bug upstream, never legitimate, so say so
+                # rather than letting it corrupt results quietly.
+                if tid in all_objects:
+                    logger.warning(
+                        "Frame %s: static object %s (%s) shadows a dynamic object (%s) sharing its ID; "
+                        "the dynamic object will be invisible to occlusion-aware consumers",
+                        frame_id,
+                        tid,
+                        static_obj.get("object_type"),
+                        all_objects[tid].get("object_type"),
+                    )
+                all_objects[tid] = per_frame_view
+        self._stamp_ego_distances(frame_id, all_objects)
         return all_objects
 
     @staticmethod
@@ -1033,439 +1232,3 @@ class RdsDataLoader:
         fmt = ["%d"] + ["%d"] + ["%.8f"] * (len(rows[0]) - 2) if rows else ["%d"]
         header = "frame,timestamp_us,R00,R10,R20,R01,R11,R21,R02,R12,R22,t0,t1,t2"
         np.savetxt(output_file, rows, delimiter=",", fmt=fmt, header=header, comments="")
-
-    def apply_perturbations(self, spec: PerturbationSpec) -> dict[str, str]:
-        """Apply a perturbation specification to this loader in place.
-
-        Modifies ``all_dynamic_objects`` and ``all_static_objects`` in place. The image-space analysis cache (SegFormer
-        masks, CWIP results) is unaffected — perturbations only modify world model object data, not video content.
-
-        Cross-reference validation is performed before any mutations:
-
-        - ``spec.clip_id`` must match this loader's ``clip_id``.
-        - All ``delete_object`` track IDs must exist in the loaded data.
-        - All ``add_object`` track IDs must not collide with existing IDs or with each other.
-
-        Each added object is assigned a new numerical string ID by incrementing ``object_count``, consistent with the
-        static object ID assignment in ``_get_static_objects``.
-
-        When any ``add_object`` entry has an effective ``coordinate_frame_camera`` (from the entry or spec), the ego
-        pose at the first available frame is fetched from ``get_camera_poses`` and converted from RDF to FLU convention
-        automatically.
-
-        Args:
-            spec: A validated ``PerturbationSpec`` from
-                ``checks.utils.perturbation_schema.load_perturbation_file``.
-
-        Returns:
-            Mapping from each ``add_object`` YAML track ID (e.g. ``"kpi_add_0"``)
-            to the numerical string ID assigned in the loader (e.g. ``"207"``).
-
-        Raises:
-            ValueError: If cross-reference validation fails, or if a
-                ``coordinate_frame_camera`` is specified but no poses are found.
-        """
-        # Collect all distinct camera names needed before any mutations are applied.
-        needed_cameras: set[str] = set()
-        for p in spec.perturbations:
-            if isinstance(p, AddObjectPerturbation):
-                effective_camera = (
-                    p.coordinate_frame_camera if p.coordinate_frame_camera is not None else spec.coordinate_frame_camera
-                )
-                if effective_camera is not None:
-                    needed_cameras.add(effective_camera)
-
-        camera_transforms: dict[str, np.ndarray] = {}
-        for cam_name in needed_cameras:
-            camera_poses = self.get_camera_poses(cam_name)
-            if not camera_poses:
-                raise ValueError(
-                    f"coordinate_frame_camera '{cam_name}' is specified but no poses were found "
-                    f"for that camera in the data loader."
-                )
-            first_frame = min(camera_poses)
-            camera_transforms[cam_name] = _rdf_to_flu(np.array(camera_poses[first_frame], dtype=np.float64))
-
-        dynamic_ids = _get_all_dynamic_track_ids(self)
-        _validate_cross_references(spec, self, dynamic_ids)
-
-        track_id_mapping: dict[str, str] = {}
-        for p in spec.perturbations:
-            if isinstance(p, DeleteObjectPerturbation):
-                _apply_delete(p, self)
-            elif isinstance(p, AddObjectPerturbation):
-                _apply_add(p, self, track_id_mapping, spec.coordinate_frame_camera, camera_transforms)
-
-        n_deletes = sum(1 for p in spec.perturbations if isinstance(p, DeleteObjectPerturbation))
-        n_adds = sum(1 for p in spec.perturbations if isinstance(p, AddObjectPerturbation))
-        logging.getLogger(__name__).info(
-            "Applied %d perturbation(s) to clip '%s' (%d delete(s), %d add(s))",
-            len(spec.perturbations),
-            spec.clip_id,
-            n_deletes,
-            n_adds,
-        )
-        return track_id_mapping
-
-
-# ---------------------------------------------------------------------------
-# Private helpers for apply_perturbations
-# ---------------------------------------------------------------------------
-
-
-def _rdf_to_flu(cam_rdf: np.ndarray) -> np.ndarray:
-    """Convert a 4×4 camera-to-world pose from RDF to FLU convention.
-
-    RDS camera poses are in Right-Down-Forward (RDF) convention; perturbation positions use Forward-Left-Up (FLU).
-    The column mapping is:
-        FLU X (forward) = RDF Z  (col 2)
-        FLU Y (left)    = -RDF X (col 0)
-        FLU Z (up)      = -RDF Y (col 1)
-        translation     = unchanged (col 3)
-    """
-    return np.concatenate(
-        [cam_rdf[:, 2:3], -cam_rdf[:, 0:1], -cam_rdf[:, 1:2], cam_rdf[:, 3:]],
-        axis=1,
-    )
-
-
-def _get_all_dynamic_track_ids(data_loader: RdsDataLoader) -> set[str]:
-    """Collect every track ID present in any frame of all_dynamic_objects."""
-    ids: set[str] = set()
-    for frame_objects in data_loader.all_dynamic_objects.values():
-        ids.update(frame_objects.keys())
-    return ids
-
-
-def _build_pose(position: list[float], yaw_deg: float) -> np.ndarray:
-    """Build a 4×4 object-to-world pose from position and yaw.
-
-    Zero roll and zero pitch (object assumed to be upright). Yaw is counter-clockwise from world X axis in the XY plane
-    (FLU convention).
-    """
-    yaw_rad = math.radians(yaw_deg)
-    cos_y = math.cos(yaw_rad)
-    sin_y = math.sin(yaw_rad)
-    pose = np.eye(4, dtype=np.float64)
-    pose[0, 0] = cos_y
-    pose[0, 1] = -sin_y
-    pose[1, 0] = sin_y
-    pose[1, 1] = cos_y
-    pose[0, 3] = position[0]
-    pose[1, 3] = position[1]
-    pose[2, 3] = position[2]
-    return pose
-
-
-def _transform_position(pos: list[float], transform: np.ndarray) -> list[float]:
-    """Apply a 4×4 homogeneous transform to a 3D position."""
-    p = transform @ np.array([pos[0], pos[1], pos[2], 1.0], dtype=np.float64)
-    return [float(p[0]), float(p[1]), float(p[2])]
-
-
-def _transform_yaw(yaw_deg: float, transform: np.ndarray) -> float:
-    """Adjust a yaw angle by the yaw component of a transform's rotation."""
-    frame_yaw_rad = math.atan2(float(transform[1, 0]), float(transform[0, 0]))
-    return yaw_deg + math.degrees(frame_yaw_rad)
-
-
-def _transform_vertices(vertices: list[list[float]], transform: np.ndarray) -> list[list[float]]:
-    return [_transform_position(v, transform) for v in vertices]
-
-
-def _validate_cross_references(
-    spec: PerturbationSpec,
-    data_loader: RdsDataLoader,
-    dynamic_ids: set[str],
-) -> None:
-    """Validate all cross-references between spec and the loaded data.
-
-    Raises:
-        ValueError: If clip_id mismatches, a delete target is missing, or an add_object track_id collides with an
-            existing ID.
-    """
-    if spec.clip_id != data_loader.clip_id:
-        raise ValueError(
-            f"Perturbation clip_id '{spec.clip_id}' does not match data_loader clip_id '{data_loader.clip_id}'"
-        )
-
-    all_existing_ids = dynamic_ids | set(data_loader.all_static_objects.keys())
-
-    # Accumulate add_object IDs to catch cross-entry collisions as we go
-    pending_add_ids: set[str] = set()
-    for p in spec.perturbations:
-        if isinstance(p, DeleteObjectPerturbation):
-            if p.track_id not in all_existing_ids:
-                raise ValueError(
-                    f"delete_object track_id '{p.track_id}' not found in loaded RDS data "
-                    f"({len(dynamic_ids)} dynamic track(s), "
-                    f"{len(data_loader.all_static_objects)} static object(s))"
-                )
-        elif isinstance(p, AddObjectPerturbation):
-            if p.track_id in all_existing_ids:
-                raise ValueError(f"add_object track_id '{p.track_id}' collides with an existing RDS track ID")
-            if p.track_id in pending_add_ids:
-                raise ValueError(f"add_object track_id '{p.track_id}' collides with another add_object entry")
-            pending_add_ids.add(p.track_id)
-
-
-def _apply_delete(p: DeleteObjectPerturbation, data_loader: RdsDataLoader) -> None:
-    if p.track_id in data_loader.all_static_objects:
-        if p.frame_range is not None:
-            logging.getLogger(__name__).warning(
-                "frame_range specified for static object delete_object (track_id=%s) — "
-                "static objects are always clip-level; frame_range will be ignored.",
-                p.track_id,
-            )
-        del data_loader.all_static_objects[p.track_id]
-        logging.getLogger(__name__).debug("Deleted static object track_id=%s", p.track_id)
-        return
-
-    # Dynamic deletion: remove from frames within the specified range
-    start = p.frame_range.start if p.frame_range is not None else 0
-    end = p.frame_range.end if p.frame_range is not None else sys.maxsize
-    removed = 0
-    for frame_idx, frame_objects in data_loader.all_dynamic_objects.items():
-        if start <= frame_idx <= end and p.track_id in frame_objects:
-            del frame_objects[p.track_id]
-            removed += 1
-    logging.getLogger(__name__).debug(
-        "Deleted dynamic object track_id=%s from %d frame(s) (range [%s, %s])",
-        p.track_id,
-        removed,
-        start,
-        end if end != sys.maxsize else "end",
-    )
-
-
-def _apply_add_dynamic(
-    p: AddObjectPerturbation,
-    data_loader: RdsDataLoader,
-    assigned_id: str,
-    transform: np.ndarray | None,
-) -> None:
-    """Insert a ghost dynamic object so it rides on the loader's native frame grid.
-
-    YAML ``frame_index`` values use the object-data (label) FPS — typically 10 in RDS-HQ — but
-    ``all_dynamic_objects`` is keyed at the pose FPS (typically 30, so existing keys are at stride 3). Inserting
-    at the literal YAML index creates ghost-only frame entries between real-track frames, which the downstream
-    cosmos renderer treats as authoritative ground truth and uses to drop every real track for that render frame
-    (see ``interpolate_bbox`` in ``cosmos-drive-dreams-toolkits/utils/bbox_utils.py``: it intersects tracking-id
-    sets across the bracketing real frames).
-
-    To avoid that flicker, we instead insert the ghost into every existing native frame between the first and last
-    YAML keyframe, linearly interpolating position and yaw between consecutive YAML entries.
-
-    When the loader has no native frames yet (e.g. unit-test fixtures with empty ``all_dynamic_objects``) we fall
-    back to inserting at the literal YAML indices so existing tests keep their "creates new frame if absent"
-    behavior.
-    """
-    assert p.track is not None
-    assert isinstance(p.geometry, CuboidGeometry)
-    lwh = np.array(p.geometry.lwh, dtype=np.float64)
-
-    # Resolve and transform each YAML entry once.
-    yaml_keyframes: list[tuple[int, list[float], float]] = []
-    for pose_entry in p.track:
-        position = (
-            _transform_position(pose_entry.position, transform) if transform is not None else list(pose_entry.position)
-        )
-        yaw_deg = (
-            _transform_yaw(pose_entry.rotation_yaw_deg, transform)
-            if transform is not None
-            else pose_entry.rotation_yaw_deg
-        )
-        yaml_keyframes.append((pose_entry.frame_index, list(position), float(yaw_deg)))
-    yaml_keyframes.sort(key=lambda e: e[0])
-
-    insertion_keys = _resolve_dynamic_insertion_keys(data_loader, yaml_keyframes)
-
-    for native_key, position, yaw_deg in insertion_keys:
-        pose_matrix = _build_pose(position, yaw_deg)
-        obj: dict[str, Any] = {
-            "object_type": p.object_type,
-            "object_to_world": pose_matrix,
-            "object_lwh": lwh,
-            # Matches the RDS schema for dynamic entries. Cosmos-drive-dreams-toolkits reads this key with a bare [] in
-            # fix_static_objects / interpolate_bbox, so it must be present for downstream world-model rendering to work.
-            # Default True (moving) since ghost entries inserted for KPI purposes represent intended-visible objects
-            # rather than parked background clutter.
-            "object_is_moving": True,
-            "geometry": Cuboid(pose_matrix, lwh),
-            "is_static": False,
-        }
-        if native_key not in data_loader.all_dynamic_objects:
-            data_loader.all_dynamic_objects[native_key] = {}
-        data_loader.all_dynamic_objects[native_key][assigned_id] = obj
-    logging.getLogger(__name__).debug(
-        "Added dynamic object track_id=%s (assigned_id=%s, object_type=%s, native_frames=%s)",
-        p.track_id,
-        assigned_id,
-        p.object_type,
-        sorted(k for k, _, _ in insertion_keys),
-    )
-
-
-def _detect_object_frame_stride(data_loader: RdsDataLoader) -> int:
-    """Return the stride between adjacent native object_info frame keys.
-
-    RDS-HQ stores object_info at the pose FPS (e.g. 30) but only carries label rows at the lidar/object FPS
-    (e.g. 10), so existing keys appear at a fixed stride (e.g. 3). When fewer than two keys are available we
-    cannot infer the stride, so return 1 — appropriate for synthetic fixtures with dense keys.
-    """
-    keys = sorted(data_loader.all_dynamic_objects)
-    if len(keys) < 2:
-        return 1
-    return max(1, keys[1] - keys[0])
-
-
-def _interpolate_yaml_pose(
-    native_key: int,
-    yaml_keyframes: list[tuple[int, list[float], float]],
-    stride: int,
-) -> tuple[list[float], float]:
-    """Linearly interpolate position and yaw at ``native_key`` from YAML keyframes.
-
-    YAML keyframes carry indices in object-data (label) FPS units; we project each onto the native key axis by
-    multiplying by ``stride`` so distances are consistent with ``native_key``. Yaw is interpolated along the
-    shortest arc so wraparound at ±180° is handled gracefully.
-    """
-    # Project YAML indices onto the native axis once.
-    projected = [(idx * stride, pos, yaw) for idx, pos, yaw in yaml_keyframes]
-    if native_key <= projected[0][0]:
-        return list(projected[0][1]), projected[0][2]
-    if native_key >= projected[-1][0]:
-        return list(projected[-1][1]), projected[-1][2]
-    for i in range(len(projected) - 1):
-        a_key, a_pos, a_yaw = projected[i]
-        b_key, b_pos, b_yaw = projected[i + 1]
-        if a_key <= native_key <= b_key:
-            if a_key == b_key:
-                return list(a_pos), a_yaw
-            t = (native_key - a_key) / (b_key - a_key)
-            pos = [(1.0 - t) * a + t * b for a, b in zip(a_pos, b_pos)]
-            # Shortest-arc yaw interpolation: wrap the difference into (-180, 180].
-            diff = ((b_yaw - a_yaw + 180.0) % 360.0) - 180.0
-            yaw = a_yaw + t * diff
-            return pos, yaw
-    return list(projected[-1][1]), projected[-1][2]
-
-
-def _resolve_dynamic_insertion_keys(
-    data_loader: RdsDataLoader,
-    yaml_keyframes: list[tuple[int, list[float], float]],
-) -> list[tuple[int, list[float], float]]:
-    """Decide which native frame keys to populate and the pose at each.
-
-    Two cases:
-
-    1. ``all_dynamic_objects`` is non-empty — insert at every existing native
-       key in the projected YAML range so the ghost rides on the same grid as
-       real tracks (no flicker through ``interpolate_bbox``).
-    2. ``all_dynamic_objects`` is empty — fall back to the literal YAML indices
-       so synthetic fixtures and unit tests still get the requested frames.
-    """
-    stride = _detect_object_frame_stride(data_loader)
-    existing_keys = sorted(data_loader.all_dynamic_objects)
-
-    if not existing_keys:
-        # Empty loader: honor the YAML's literal indices (test-fixture path).
-        return [(idx, list(pos), yaw) for idx, pos, yaw in yaml_keyframes]
-
-    first_native = yaml_keyframes[0][0] * stride
-    last_native = yaml_keyframes[-1][0] * stride
-    insertion: list[tuple[int, list[float], float]] = []
-    for key in existing_keys:
-        if key < first_native or key > last_native:
-            continue
-        position, yaw = _interpolate_yaml_pose(key, yaml_keyframes, stride)
-        insertion.append((key, position, yaw))
-    return insertion
-
-
-def _apply_add_static(
-    p: AddObjectPerturbation,
-    data_loader: RdsDataLoader,
-    assigned_id: str,
-    transform: np.ndarray | None,
-) -> None:
-    geom = p.geometry
-    geometry_obj: Cuboid | Polyline | Surface
-    if isinstance(geom, CuboidGeometry):
-        assert geom.position is not None
-        assert geom.rotation_yaw_deg is not None
-        position = _transform_position(geom.position, transform) if transform is not None else geom.position
-        yaw_deg = _transform_yaw(geom.rotation_yaw_deg, transform) if transform is not None else geom.rotation_yaw_deg
-        geometry_obj = Cuboid(_build_pose(position, yaw_deg), np.array(geom.lwh, dtype=np.float64))
-    elif isinstance(geom, PolylineGeometry):
-        vertices = _transform_vertices(geom.vertices_world, transform) if transform is not None else geom.vertices_world
-        geometry_obj = Polyline(
-            np.array(vertices, dtype=np.float64),
-            half_width_meters=geom.half_width_meters,
-            min_cutoff_distance=geom.min_cutoff_distance,
-            max_cutoff_distance=geom.max_cutoff_distance,
-        )
-    elif isinstance(geom, SurfaceGeometry):
-        vertices = _transform_vertices(geom.vertices_world, transform) if transform is not None else geom.vertices_world
-        geometry_obj = Surface(
-            np.array(vertices, dtype=np.float64),
-            min_cutoff_distance=geom.min_cutoff_distance,
-            max_cutoff_distance=geom.max_cutoff_distance,
-        )
-    else:
-        raise TypeError(f"Unknown geometry type: {type(geom).__name__}")
-
-    # Mirror the per-frame layout used by data-loaded static objects: replicate the canonical perturbation geometry
-    # across the same frame axis derived from the static-data side of the dataset (independent of dynamic-object
-    # content). The top-level ``geometry`` / ``attributes`` fields carry the same canonical instance for clip-level
-    # callers. Phase 2 may extend the perturbation schema with per-frame geometry; for now perturbations are
-    # clip-level.
-    frame_axis = data_loader._get_canonical_static_frame_axis()
-    obj: dict[str, Any] = {
-        "object_type": p.object_type,
-        "is_static": True,
-        "object_type_index": None,
-        "geometry": geometry_obj,
-        "geometry_per_frame": {fi: geometry_obj for fi in frame_axis},
-    }
-    if p.attributes is not None:
-        obj["attributes"] = p.attributes
-        obj["attributes_per_frame"] = {fi: p.attributes for fi in frame_axis}
-    data_loader.all_static_objects[assigned_id] = obj
-    logging.getLogger(__name__).debug(
-        "Added static object track_id=%s (assigned_id=%s, object_type=%s)",
-        p.track_id,
-        assigned_id,
-        p.object_type,
-    )
-
-
-def _resolve_transform(
-    p: AddObjectPerturbation,
-    spec_coordinate_frame_camera: str | None,
-    camera_transforms: dict[str, np.ndarray],
-) -> np.ndarray | None:
-    """Return the FLU transform for this entry, or None for world-frame coordinates."""
-    effective_camera = (
-        p.coordinate_frame_camera if p.coordinate_frame_camera is not None else spec_coordinate_frame_camera
-    )
-    if effective_camera is None:
-        return None
-    return camera_transforms[effective_camera]
-
-
-def _apply_add(
-    p: AddObjectPerturbation,
-    data_loader: RdsDataLoader,
-    track_id_mapping: dict[str, str],
-    spec_coordinate_frame_camera: str | None,
-    camera_transforms: dict[str, np.ndarray],
-) -> None:
-    transform = _resolve_transform(p, spec_coordinate_frame_camera, camera_transforms)
-    assigned_id = str(data_loader.object_count)
-    data_loader.object_count += 1
-    track_id_mapping[p.track_id] = assigned_id
-    if is_dynamic_object_type(p.object_type):
-        _apply_add_dynamic(p, data_loader, assigned_id, transform)
-    else:
-        _apply_add_static(p, data_loader, assigned_id, transform)

@@ -15,11 +15,11 @@
 
 """Local database configuration loader for Cosmos Evaluator.
 
-Reads a section from ``cosmos_eval/database/config.yaml`` and resolves it into the fully-populated ``db_config``
-mapping consumed by the Database REST API service (``services/database/service.py``): ``host`` / ``port`` /
-``database`` / ``user`` / ``password`` plus any passthrough knobs such as ``connect_timeout``. Credentials are never
-stored in the YAML - the section names the env vars (``user_env_var`` / ``password_env_var``) that hold them, and this
-loader resolves those from the process environment.
+Reads a section from ``database/config.yaml`` and resolves it into the fully-populated ``db_config`` mapping consumed by
+the Database REST API service (``services/database/service.py``): ``host`` / ``port`` / ``database`` / ``user`` /
+``password`` plus any passthrough knobs such as ``connect_timeout``. Credentials are never stored in the YAML - the
+section names the env vars (``user_env_var`` / ``password_env_var``) that hold them, and this loader resolves those from
+the process environment.
 
 This is intentionally local-only: there is no proxy/tunnel handling, because the only section is ``local`` (a direct
 localhost connection to the cosmos-eval-local-db container).

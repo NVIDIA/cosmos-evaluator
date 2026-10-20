@@ -13,12 +13,8 @@ common --@rules_python//python/config_settings:bootstrap_impl=script
 # declared symlink to the hermetic interpreter This is the upstream-supported mode for packaging py_binary venvs into
 # tar/OCI images.
 common --@rules_python//python/config_settings:venvs_use_declare_symlink=no
-
-## Forward-compat flags (will become defaults in future Bazel versions; opt in early to ease migration).
-# Require explicit __init__.py for python packages
-common --incompatible_default_to_explicit_init_py=true
-# Isolate actions from host env for better hermeticity
-common --incompatible_strict_action_env=true
+# Require explicit __init__.py for python packages instead of letting Bazel synthesize empty ones into runfiles.
+common --@rules_python//python/config_settings:incompatible_default_to_explicit_init_py=true
 
 
 ### Build Configuration ###

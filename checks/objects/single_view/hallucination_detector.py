@@ -20,15 +20,110 @@ Detects per-frame hallucinated instances: clusters of class-labeled pixels that 
 object of the same class.
 """
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 import logging
+from pathlib import Path
 from typing import Any, Protocol
 
 import cv2
 import numpy as np
+from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
 
+from checks.utils.ground_plane import backproject_to_ground
 from checks.utils.object_class_names import class_name_to_rds_label
 from checks.utils.rds_data_loader import RdsDataLoader
 from checks.utils.scene_rasterizer import SceneRasterizer
+
+# Classes whose GT support is the exact pixels of the intersecting segmentation components, rather than the
+# axis-aligned box enclosing them. A box is a fair stand-in for a compact object's extent and fills the gaps
+# between, say, a traffic light's separate bulb blobs — but for anything long or diagonal it covers a region far
+# larger than the object, and because the per-class masks are OR'd into one shared mask that over-coverage
+# suppresses detections of every other class inside it.
+_COMPONENT_UNION_CLASSES: frozenset[str] = frozenset({"vehicle", "lane_line", "road_boundary"})
+
+# Classes exempt from the ego-body filter. That filter drops any cluster touching the bottom of the frame to
+# reject the ego's own hood, which is the wrong question for ground-plane geometry: a lane line runs from under
+# the bumper to the vanishing point, so its nearest — and best resolved — portion is always in the band, and a
+# wait line a few meters ahead may lie entirely inside it. Safe to skip because the static path scores the CWIP
+# EXTRA mask, and the hood appears in both the camera and world videos, so it is labeled MATCH and never
+# reaches the unmatched pool at all. ``wait_line`` is listed for when it is enabled; it has no class entry yet.
+_EGO_BODY_FILTER_EXEMPT_CLASSES: frozenset[str] = frozenset({"lane_line", "road_boundary", "wait_line"})
+
+# Classes whose detections carry an image-space centerline (``spine_px``) alongside the bounding box. A box is a
+# poor description of a long diagonal shape, and the overlay draws the centerline instead when it is present.
+_CENTERLINE_CLASSES: frozenset[str] = frozenset({"lane_line", "road_boundary", "wait_line"})
+
+# Cap on centerline vertices per detection, so the results JSON stays a readable size on a clip that emits
+# hundreds of fragments.
+_MAX_CENTERLINE_POINTS: int = 16
+
+# Range beyond which a ground-plane back-projection is not trusted. Toward the horizon a pixel of vertical
+# error is meters of range, so the far field smears along the viewing ray; this is the same window the polyline
+# geometry itself is rasterized over.
+_GROUND_MAX_RANGE_M: float = 60.0
+
+
+@dataclass(frozen=True)
+class _Component:
+    """One connected component of the unmatched mask, with the label that locates its pixels."""
+
+    label: int
+    x: int
+    y: int
+    width: int
+    height: int
+    area: int
+
+
+def component_centerline_px(component_mask: np.ndarray, max_points: int = _MAX_CENTERLINE_POINTS) -> list[list[int]]:
+    """Ordered image-space centerline of a thin component, as ``[[x, y], ...]``.
+
+    Scans along whichever image axis the component spans further and takes the median of the other coordinate on
+    each scanline. That needs no global axis, so unlike a PCA fit or an oriented box it follows a curve exactly,
+    which matters because a lane line is only straight in image space when the road is: a real one bends, and an
+    f-theta lens bends it further. A road marking receding from the camera is monotonic in image row, so one x
+    per row is well defined; a wait line crossing the view is the transpose, which picking the longer axis
+    handles. A shape that doubles back in the chosen axis — a boundary hooking through an intersection — has its
+    two branches averaged into a midpoint, which degrades the path rather than corrupting it.
+
+    Taking the median rather than the mean keeps a stray pixel from dragging the line off the mark, and the
+    scan axis is picked from a percentile span for the same reason.
+
+    Args:
+        component_mask: Boolean mask of a single component.
+        max_points: Cap on returned vertices; the polyline is subsampled evenly to fit.
+
+    Returns:
+        Vertices ordered along the component, or ``[]`` for an empty mask.
+    """
+    ys, xs = np.nonzero(component_mask)
+    if ys.size == 0:
+        return []
+
+    # Choose the scan axis from a percentile span rather than the bounding box: the box is decided by its two
+    # most extreme pixels, so a single stray one can flip a near-square component onto the wrong axis and
+    # transpose the whole path.
+    row_span = float(np.subtract(*np.percentile(ys, [95, 5])))
+    col_span = float(np.subtract(*np.percentile(xs, [95, 5])))
+    row_major = row_span >= col_span
+    keys, values = (ys, xs) if row_major else (xs, ys)
+    order = np.argsort(keys, kind="stable")
+    keys, values = keys[order], values[order]
+
+    # One median per scanline. ``np.unique`` gives the group boundaries in the already-sorted keys.
+    unique_keys, starts = np.unique(keys, return_index=True)
+    ends = np.append(starts[1:], len(values))
+    medians = [int(np.median(values[start:end])) for start, end in zip(starts, ends)]
+
+    if len(unique_keys) > max_points:
+        picks = np.linspace(0, len(unique_keys) - 1, max_points).astype(int)
+    else:
+        picks = np.arange(len(unique_keys))
+
+    if row_major:
+        return [[medians[i], int(unique_keys[i])] for i in picks]
+    return [[int(unique_keys[i]), medians[i]] for i in picks]
 
 
 class _SegHelperLike(Protocol):
@@ -41,7 +136,7 @@ class _SegHelperLike(Protocol):
     Protocol is the type-safe match here without forcing the two helpers into an inheritance graph.
     """
 
-    def get_class_mask(self, masks: Any, class_name: str) -> np.ndarray: ...
+    def get_class_mask(self, masks: Any, class_name: str) -> np.ndarray | None: ...
 
 
 class HallucinationDetector:
@@ -58,22 +153,38 @@ class HallucinationDetector:
     4) Cluster unmatched regions into hallucination detections.
 
     Class-specific GT policy:
-    - vehicle: For each projected cuboid, select the single largest connected component (by pixel area) that intersects
-      the cuboid, and add that full component to the GT.
-    - non-vehicle: For each projected cuboid, collect all intersecting components and fill the tightest axis-aligned
-      rectangle that encloses them into the GT.
+    - ``_COMPONENT_UNION_CLASSES``: for each projected object, add every intersecting component's exact pixels.
+    - every other class: for each projected object, collect all intersecting components and fill the tightest
+      axis-aligned rectangle that encloses them (plus a margin) into the GT.
+
+    Note the GT support mask is built only from the *configured* classes, not from every annotated object in the
+    frame, so a pixel of a real object whose class is not enabled here has nothing to vouch for it and can be
+    reported as a hallucination of whichever class the segmentation assigned it.
     """
 
-    def __init__(self, config: dict[str, Any], seg_helper: _SegHelperLike, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        seg_helper: _SegHelperLike,
+        logger: logging.Logger,
+        mask_debug_dir: Path | None = None,
+    ) -> None:
         """
         Args:
             config: Dict with keys {enabled, classes (map), max_cluster_per_frame}
             seg_helper: SegHelper instance for class mask extraction
             logger: Logger for diagnostics
+            mask_debug_dir: When set, ``detect`` persists the per-frame intermediate masks (the shared GT support
+                mask plus, per class, the raw class mask and the unmatched mask) to
+                ``<mask_debug_dir>/frame_<idx>.npz``. Off by default (``None``) so production runs pay nothing;
+                intended only for offline recall/misclassification analysis of hallucination false negatives.
         """
         self.config = config or {}
         self.seg_helper = seg_helper
         self.logger = logger
+        self.mask_debug_dir = mask_debug_dir
+        if self.mask_debug_dir:
+            self.mask_debug_dir.mkdir(parents=True, exist_ok=True)
 
         # External config (strict) — all fields must be provided by caller
         if "enabled" not in self.config:
@@ -97,10 +208,11 @@ class HallucinationDetector:
         resized_masks: Any,
         frame_objects: dict[str, Any],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         image_width: int,
         image_height: int,
         scene_rasterizer: SceneRasterizer | None = None,
+        min_cluster_area: Mapping[str, int] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """
         Run hallucination detection for a single frame.
@@ -124,6 +236,9 @@ class HallucinationDetector:
             scene_rasterizer: Optional pre-computed SceneRasterizer with visibility masks.
                               If provided, uses cached masks for efficient O(1) lookup.
                               If None, computes masks directly.
+            min_cluster_area: Optional per-class minimum cluster area (pixels), keyed by class name, that takes
+                precedence over the configured ``classes.<name>.min_cluster_area`` for this call only. The configured
+                values are left unchanged.
 
         Returns:
             Dict[str, List[Dict[str, Any]]]: class_name -> list of detections with keys:
@@ -153,6 +268,9 @@ class HallucinationDetector:
             if class_gt_mask is not None:
                 gt_mask |= class_gt_mask
 
+        # Per-class (class_mask, unmatched_mask) captured only when mask debugging is on (see _dump_debug_masks).
+        debug_class_masks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
         for class_name in self.classes_cfg:
             try:
                 class_mask = self.seg_helper.get_class_mask(resized_masks, class_name)
@@ -160,13 +278,19 @@ class HallucinationDetector:
                 self.logger.warning("Skipping unknown class %s in hallucination detection: %s", class_name, exc)
                 continue
 
-            if class_mask is None:
+            if class_mask is None:  # get_class_mask returns None when the class has no mask this frame -> nothing to do
                 continue
+
             if class_mask.dtype != bool:
                 class_mask = class_mask.astype(bool)
 
             # Compute unmatched regions: pixels labeled as this class but not supported by GT
             unmatched_mask = class_mask & (~gt_mask)
+
+            # Capture the raw class mask + unmatched mask before any clustering/area/ego filtering, so offline
+            # analysis can tell "segmentation never saw this class" from "saw it but GT-subtracted / filtered".
+            if self.mask_debug_dir is not None:
+                debug_class_masks[class_name] = (class_mask, unmatched_mask)
 
             if not unmatched_mask.any():
                 continue
@@ -175,35 +299,101 @@ class HallucinationDetector:
             unmatched = unmatched_mask
 
             # Cluster unmatched regions with a per-class minimum area threshold
-            min_area = int(self._get_min_cluster_area_for_class(class_name))
-            comps = self._cluster_components(unmatched, min_area=min_area)
-            if not comps:
+            if min_cluster_area is not None and class_name in min_cluster_area:
+                min_area = int(min_cluster_area[class_name])
+            else:
+                min_area = int(self._get_min_cluster_area_for_class(class_name))
+            comps, labels = self._cluster_components(unmatched, min_area=min_area)
+            if not comps or labels is None:
                 continue
 
             # Cap clusters per frame per class
             comps = comps[: self.max_clusters_per_frame]
+            wants_centerline = class_name in _CENTERLINE_CLASSES
 
             for comp in comps:
-                x, y, w, h, area, _, _ = comp
-                # Ego-body filter: skip clusters intersecting bottom band
-                if self._is_in_ego_body_region(x, y, w, h, image_width, image_height):
+                # Ego-body filter: skip clusters intersecting bottom band (see _EGO_BODY_FILTER_EXEMPT_CLASSES).
+                if class_name not in _EGO_BODY_FILTER_EXEMPT_CLASSES and self._is_in_ego_body_region(
+                    comp.x, comp.y, comp.width, comp.height, image_width, image_height
+                ):
                     continue
-                detections[class_name].append(
-                    {
-                        "frame_idx": int(frame_idx),
-                        "bbox_xywh": [int(x), int(y), int(w), int(h)],
-                        "mask_ratio": float(area / max(w * h, 1)),
-                    }
-                )
+                detection: dict[str, Any] = {
+                    "frame_idx": int(frame_idx),
+                    "bbox_xywh": [comp.x, comp.y, comp.width, comp.height],
+                    "mask_ratio": float(comp.area / max(comp.width * comp.height, 1)),
+                }
+                if wants_centerline:
+                    # A bounding box says very little about a long diagonal shape; the centerline is what the
+                    # overlay draws for these classes and what a reader can compare against a projected line.
+                    spine_px = component_centerline_px(labels == comp.label)
+                    detection["spine_px"] = spine_px
+                    # The same centerline placed on the ground plane. This is the frame the BEV tracker groups
+                    # in: a static hallucination does not move in the world, however far the ego has driven.
+                    if spine_px:
+                        try:
+                            ground = backproject_to_ground(
+                                np.asarray(spine_px, dtype=float), camera_pose, camera_model, _GROUND_MAX_RANGE_M
+                            )
+                        except Exception as exc:  # noqa: BLE001 - a camera that cannot unproject loses the
+                            # world-space position, not the detection itself.
+                            self.logger.debug("Ground back-projection failed for %s: %s", class_name, exc)
+                        else:
+                            detection["ground_xy"] = [[round(float(px), 2), round(float(py), 2)] for px, py in ground]
+                detections[class_name].append(detection)
+
+        if self.mask_debug_dir is not None:
+            self._dump_debug_masks(int(frame_idx), image_height, image_width, gt_mask, debug_class_masks)
 
         return {class_name_to_rds_label(cls): dets for cls, dets in detections.items()}
+
+    def _dump_debug_masks(
+        self,
+        frame_idx: int,
+        image_height: int,
+        image_width: int,
+        gt_mask: np.ndarray,
+        class_masks: dict[str, tuple[np.ndarray, np.ndarray]],
+    ) -> None:
+        """Persist a frame's intermediate hallucination masks for offline recall/misclassification analysis.
+
+        Writes ``<mask_debug_dir>/frame_<idx>.npz`` holding the shared GT support mask and, per class, the raw
+        class mask and the unmatched (``class AND NOT GT``) mask. Class keys use the same RDS labels as
+        ``detect()``'s returned ``hallucination_detections`` (via ``class_name_to_rds_label``), so a single
+        class name matches both these masks and ``static.results.json``. Boolean masks are bit-packed with
+        ``np.packbits`` to keep artifacts small; unpack with
+        ``np.unpackbits(a)[: h * w].reshape(h, w).astype(bool)`` using the stored ``shape``. A class absent from
+        the archive had no segmented pixels that frame. Best-effort: a write failure is logged, never fatal.
+        """
+        if not self.mask_debug_dir:
+            return
+        try:
+            labels = {name: class_name_to_rds_label(name) for name in class_masks}
+            arrays: dict[str, np.ndarray] = {
+                "shape": np.asarray([image_height, image_width], dtype=np.int32),
+                "classes": np.asarray(list(labels.values())),
+                "gt": np.packbits(gt_mask.ravel()),
+            }
+            for name, (class_mask, unmatched_mask) in class_masks.items():
+                label = labels[name]
+                arrays[f"cls__{label}"] = np.packbits(class_mask.ravel())
+                arrays[f"unm__{label}"] = np.packbits(unmatched_mask.ravel())
+            # allow_pickle=False keeps these dumps to plain packed arrays (no pickled objects, safe to load) and, by
+            # pinning the bool kwarg explicitly, lets the type checker resolve the remaining ``**arrays`` as archive
+            # entries rather than a candidate value for ``allow_pickle``.
+            np.savez_compressed(
+                self.mask_debug_dir / f"frame_{frame_idx:04d}.npz",
+                allow_pickle=False,
+                **arrays,
+            )
+        except Exception as exc:  # noqa: BLE001 - debug dump is best-effort; never abort detection
+            self.logger.warning("Failed to dump hallucination debug masks for frame %d: %s", frame_idx, exc)
 
     def _build_gt_mask(
         self,
         resized_masks: Any,
         frame_objects: dict[str, Any],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         image_width: int,
         image_height: int,
         class_name: str,
@@ -242,7 +432,7 @@ class HallucinationDetector:
         except Exception as exc:  # noqa: BLE001 - missing class mask yields an empty GT mask
             self.logger.warning("Failed to get class mask for %s in GT mask build: %s", class_name, exc)
             return np.zeros((image_height, image_width), dtype=bool)
-        if class_mask is None:
+        if class_mask is None:  # get_class_mask returns None when this class has no mask in the frame -> empty GT
             return np.zeros((image_height, image_width), dtype=bool)
         if class_mask.dtype != bool:
             class_mask = class_mask.astype(bool)
@@ -281,8 +471,8 @@ class HallucinationDetector:
                 # No intersecting clusters; skip (no fallback)
                 continue
 
-            if class_name == "vehicle":
-                # Include all components that intersect with the projected cuboid
+            if class_name in _COMPONENT_UNION_CLASSES:
+                # Exactly the intersecting components, with no enclosing box (see _COMPONENT_UNION_CLASSES).
                 comp_full = np.isin(labels, seed_labels)  # boolean mask of all selected components
                 class_union |= comp_full
             else:
@@ -311,39 +501,40 @@ class HallucinationDetector:
 
         return class_union
 
-    def _cluster_components(
-        self, mask: np.ndarray | None, min_area: int
-    ) -> list[tuple[int, int, int, int, int, float, float]]:
+    def _cluster_components(self, mask: np.ndarray | None, min_area: int) -> tuple[list[_Component], np.ndarray | None]:
         """
-        Cluster a binary mask into connected components and return bounding boxes.
+        Cluster a binary mask into connected components.
 
         Args:
             mask: Binary mask to cluster
             min_area: Minimum area (in pixels) to keep a component
 
         Returns:
-            List of components as ``(x, y, w, h, area, cx, cy)`` tuples sorted by ``area`` desc,
-            where ``x``, ``y``, ``w``, ``h``, ``area`` are ``int`` pixel measurements and
-            ``cx``, ``cy`` are ``float`` sub-pixel centroid coordinates from
-            ``cv2.connectedComponentsWithStats``.
+            ``(components, labels)`` where ``components`` are :class:`_Component` records sorted by area
+            descending and ``labels`` is the per-pixel label image the caller uses to recover each component's
+            pixels (``labels == component.label``). ``labels`` is ``None`` for an empty or absent mask.
         """
-        comps: list[tuple[int, int, int, int, int, float, float]] = []
         if mask is None or not mask.any():
-            return comps
-        num, _, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+            return [], None
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        comps: list[_Component] = []
         for lab in range(1, num):
-            x = int(stats[lab, cv2.CC_STAT_LEFT])
-            y = int(stats[lab, cv2.CC_STAT_TOP])
-            w = int(stats[lab, cv2.CC_STAT_WIDTH])
-            h = int(stats[lab, cv2.CC_STAT_HEIGHT])
             area = int(stats[lab, cv2.CC_STAT_AREA])
             if area < min_area:
                 continue
-            cx, cy = centroids[lab]
-            comps.append((x, y, w, h, area, float(cx), float(cy)))
+            comps.append(
+                _Component(
+                    label=lab,
+                    x=int(stats[lab, cv2.CC_STAT_LEFT]),
+                    y=int(stats[lab, cv2.CC_STAT_TOP]),
+                    width=int(stats[lab, cv2.CC_STAT_WIDTH]),
+                    height=int(stats[lab, cv2.CC_STAT_HEIGHT]),
+                    area=area,
+                )
+            )
         # Sort largest-first to keep strongest clusters when capping
-        comps.sort(key=lambda c: c[4], reverse=True)
-        return comps
+        comps.sort(key=lambda c: c.area, reverse=True)
+        return comps, labels
 
     def _get_min_cluster_area_for_class(self, class_name: str) -> int:
         """

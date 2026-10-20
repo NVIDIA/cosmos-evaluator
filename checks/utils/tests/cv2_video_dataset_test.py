@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
-
 """Unit tests for cv2_video_dataset module."""
 
 from collections.abc import Callable, Generator

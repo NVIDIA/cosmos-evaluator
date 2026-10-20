@@ -13,34 +13,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the Objects REST API entry point (rest_api.py).
+"""Tests for the Objects REST API app + entry point (rest_api_common.py)."""
 
-This test depends on //services/objects/single_view:rest_api which has @cosmos_eval//utils:git_sha
-in its data attribute, so get_git_sha() reads from Bazel runfiles without mocking.
-"""
-
+import sys
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from services.objects.single_view.rest_api import app
+from services.objects.single_view.rest_api import main
+from services.objects.single_view.rest_api_common import app
 
 
-class TestGetGitSha(unittest.TestCase):
-    """Test that the /health endpoint returns a valid git SHA from Bazel runfiles."""
+class TestHealthEndpoint(unittest.TestCase):
+    """The /health endpoint surfaces the service git SHA."""
 
-    def test_health_endpoint_returns_valid_git_sha(self) -> None:
-        """The /health endpoint should return a real 40-character hex git SHA."""
-        client = TestClient(app)
-        response = client.get("/health")
+    def test_health_endpoint_returns_git_sha(self) -> None:
+        """/health returns the SHA from get_git_sha, which is mocked so no git_sha runfile is needed."""
+        with patch("services.utils.get_git_sha", return_value="a" * 40):
+            client = TestClient(app)
+            self.addCleanup(client.close)
+            response = client.get("/health")
 
         self.assertEqual(response.status_code, 200)
-        data = response.json()
-        git_sha = data["data"]["git_sha"]
+        self.assertEqual(response.json()["data"]["git_sha"], "a" * 40)
 
-        self.assertIsInstance(git_sha, str)
-        self.assertEqual(len(git_sha), 40, f"Expected 40-char hex SHA, got: {git_sha}")
-        int(git_sha, 16)  # Raises ValueError if not valid hex
+
+class TestRestApiMain(unittest.TestCase):
+    """Tests for main() that boots the Objects Single-View API under uvicorn."""
+
+    def test_main_parses_args_and_runs_uvicorn(self) -> None:
+        """main() parses CLI args and hands the FastAPI app to uvicorn.run."""
+        argv = ["rest_api", "--port", "8085"]
+        with (
+            patch("uvicorn.run") as mock_run,
+            patch.object(sys, "argv", argv),
+        ):
+            main()
+        # The server is launched exactly once with the configured port.
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.kwargs["port"], 8085)
 
 
 if __name__ == "__main__":

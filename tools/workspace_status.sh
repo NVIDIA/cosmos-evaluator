@@ -20,7 +20,7 @@
 
 ### STABLE VALUES - These will invalidate cache when changed
 
-# Allow GIT_SHA to be set explicitly (e.g. CI pipelines pinning a specific commit for reproducibility tests); otherwise
+# Allow GIT_SHA to be set explicitly (e.g. a pipeline pinning a specific commit for reproducibility tests); otherwise
 # fall back to `git rev-parse HEAD` against the workspace's git tree, and finally to "unknown" so the stamp line is
 # never a key with an empty value.
 sha="${GIT_SHA:-$(git rev-parse HEAD 2>/dev/null)}"

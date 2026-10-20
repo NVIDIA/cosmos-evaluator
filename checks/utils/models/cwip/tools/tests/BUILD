@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
@@ -21,6 +20,17 @@ py_test(
     srcs = ["batch_utils_test.py"],
     deps = [
         "//checks/utils/models/cwip/tools:batch_utils",
-        requirement("torch"),
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "inference_test",
+    srcs = ["inference_test.py"],
+    tags = ["gpu"],
+    deps = [
+        "//checks/utils/models/cwip/modules:presence",
+        "//checks/utils/models/cwip/tools:inference",
+        "@pypi//torch",
     ],
 )

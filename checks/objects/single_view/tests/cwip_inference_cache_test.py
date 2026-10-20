@@ -107,6 +107,31 @@ class TestCwipInferenceCache(unittest.TestCase):
         self.assertTrue(cache_ab.has())
         self.assertFalse(cache_ba.has())
 
+    def test_different_sampling_is_isolated(self) -> None:
+        """Same video pair but different sampling (extra_key) must not share an entry.
+
+        Guards the regression where a ``--trial N`` run (few frames) poisoned a later full run: the cached
+        inference only covers the sampled frames, so different samplings must map to different cache entries.
+        """
+        cam, world = os.path.join(self.temp_dir, "cam.mp4"), os.path.join(self.temp_dir, "world.mp4")
+        trial = CwipInferenceCache(self.temp_dir, cam, world, extra_key="trial=10|sample=first")
+        full = CwipInferenceCache(self.temp_dir, cam, world, extra_key="trial=None|sample=uniform")
+
+        trial.save({"num_frames": 3}, None, None, None)
+        self.assertTrue(trial.has())
+        self.assertFalse(full.has())  # full run does NOT see the 3-frame trial cache
+
+    def test_same_sampling_reuses_cache(self) -> None:
+        """Same video pair and same extra_key share the cache entry."""
+        cam, world = os.path.join(self.temp_dir, "cam.mp4"), os.path.join(self.temp_dir, "world.mp4")
+        a = CwipInferenceCache(self.temp_dir, cam, world, extra_key="trial=None|sample=uniform")
+        a.save({"num_frames": 91}, None, None, None)
+        b = CwipInferenceCache(self.temp_dir, cam, world, extra_key="trial=None|sample=uniform")
+        self.assertTrue(b.has())
+        result = b.load()
+        assert result is not None
+        self.assertEqual(result[0]["num_frames"], 91)
+
     def test_corrupt_file_returns_none(self) -> None:
         cache = self._make_cache()
         cache.save({"num_frames": 1}, None, None, None)

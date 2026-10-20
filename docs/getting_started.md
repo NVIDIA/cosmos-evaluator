@@ -8,7 +8,7 @@
 - **NGC API Key** — Required to pull the prebuilt docker images for the checkers
   - Click links for [create or login to an NGC account](https://ngc.nvidia.com/signin), and [create an API key](https://org.ngc.nvidia.com/setup/api-keys).
   - Docker login to nvcr.io by following the steps found in [create an API key](https://org.ngc.nvidia.com/setup/api-keys).
-- **NVIDIA GPU with CUDA** (objects check only) — Required for the Objects check's segmentation models. CPU mode is available but significantly slower.
+- **NVIDIA GPU with CUDA** — Required for the default Objects and Physical Plausibility configurations. CPU mode is available but significantly slower.
 - **Git** — To clone the repository
 - **Git LFS** — Required for the repo’s sample data under `checks/sample_data/` **and the Objects check models** (SegFormer under `checks/utils/models/segformer/` and CWIP under `checks/utils/models/cwip/checkpoints/`). Those files are stored as LFS pointers; without `git lfs pull`, checkers see small pointer files instead of the real assets and fail with opaque errors (e.g. FFmpeg “moov atom not found” for videos, or a checkpoint-loading error for the models).
 - **Storage Provider Credentials** — Checkers require a connection to a storage provider (S3 is recommended) to store video and data inputs. Ensure you have an S3 bucket set up and have credentials with read access to S3.
@@ -44,10 +44,10 @@ Without this step, those files remain LFS pointers and checks will fail (e.g. �
 | **Docker** | 28.1.1+ | [Docker Engine](https://docs.docker.com/engine/install/) on Linux, [Colima](https://github.com/abiosoft/colima) on macOS |
 | **Git** | 2.49.0 (recommended) | For cloning and LFS support. Not a hard minimum — older versions (e.g. 2.34.1 on the stock AWS Deep Learning GPU AMI) clone and build fine; `env_setup.sh` only *warns* below this version. |
 | **Git LFS** | 3.0+ | Required for `checks/sample_data/` (video and other binaries) and the Objects check models (SegFormer + CWIP) |
-| **NVIDIA GPU Driver** | 570.124.06+ | Required for GPU-accelerated checks (Objects) |
+| **NVIDIA GPU Driver** | 570.124.06+ | Required for GPU-accelerated checks (Objects and Physical Plausibility) |
 | **NVIDIA Container Toolkit** | 1.16.2+ | Required for `--gpus` flag in Docker |
 
-GPU-related requirements are only needed for checks that use GPU inference (e.g., Objects). The Hallucination and Attribute Verification checks can run without a GPU.
+GPU-related requirements are only needed for checks that use GPU inference (Objects and Physical Plausibility by default). The Hallucination and Attribute Verification checks can run without a GPU.
 
 ### Build Environment
 
@@ -101,20 +101,20 @@ dazel test //...
 
 ## Run the Full Local Stack
 
-The fastest way to exercise every checker together — behind the Arbitrator, with results recorded to a local database — is the bundled multi-service target. It builds and launches all Cosmos Evaluator REST APIs on `localhost` in a single command, using the local machine's CPU/GPU.
+The bundled multi-service target launches the Arbitrator, Database REST API, and its included checker services on `localhost` in a single command, using the local machine's CPU/GPU.
 
 ```bash
 # One-time per shell: register the `dazel` command and bootstrap the local database image
 . tools/env_setup.sh
 
-# Launch every service concurrently
+# Launch the bundled services concurrently
 dazel run //services:rest_apis
 ```
 
 `. tools/env_setup.sh` also runs `dazel run //database:image_load` once (per version bump) to build the local PostgreSQL image that backs the Arbitrator's result recording.
 
 > **Before you launch — set two things in `~/.cosmos_evaluator/.env`:**
-> 1. **Storage type**, or Objects Single View won't start. With no storage configured it defaults to S3 and aborts at startup with `COSMOS_EVALUATOR_STORAGE_BUCKET must be set for S3 storage`, so the health loop below only ever reaches **4/5** services healthy. For a purely local run set `COSMOS_EVALUATOR_STORAGE_TYPE=local`; to read/write real S3 inputs instead, set `COSMOS_EVALUATOR_STORAGE_BUCKET` and `COSMOS_EVALUATOR_STORAGE_REGION` (credentials are optional — see the [storage credentials](#storage-and-credentials) appendix).
+> 1. **Storage type**, or Objects Single View won't start. With no storage configured it defaults to S3 and aborts at startup with `Storage URL is empty for 's3' storage`, so the health loop below only ever reaches **4/5** services healthy. For a purely local run set `COSMOS_EVALUATOR_STORAGE_TYPE=local`; to read/write real S3 inputs instead, set `COSMOS_EVALUATOR_STORAGE_URL` (credentials are optional — see the [storage credentials](#storage-and-credentials) appendix).
 > 2. **Local database credentials**, or the Arbitrator's `POST /process/async` returns `503 Database is not available` — see [Enable the local database](#enable-the-local-database-required-for-the-arbitrator) below.
 
 The services listen on the following ports (defined in `services/local_ports.bzl` and set per service via `UVICORN_PORT`):
@@ -211,6 +211,23 @@ The Objects check uses the SegFormer ONNX model (dynamic processor) and the CWIP
 
 See the [Objects Check docs](checks/objects.md) for more details of building and running this container.
 
+### Physical Plausibility Check
+
+The Physical Plausibility check uses a pinned V-JEPA video encoder and trained temporal classifier, and requires an
+NVIDIA GPU with the default configuration. The default classifier is hosted in a public Hugging Face repository
+and does not require `HF_TOKEN`; you can also provide your own compatible checkpoint. The pinned
+encoder source and weights are downloaded separately from GitHub and Meta. Input videos must contain at least
+64 frames. Remote video inputs also require `MULTISTORAGECLIENT_CONFIGURATION`.
+
+To run the published `nvcr.io/nvidia/cosmos/physical-plausibility-checker:1.1.1` image with your own classifier,
+export a compatible attention bundle using the [training notebook](tutorials/train_physical_plausibility_checker.ipynb),
+mount it into the container, and set `PHYSICAL_PLAUSIBILITY_CHECKPOINT_URI` to the mounted path. Follow
+[Run a Published Image with an S3 Video](checks/physical_plausibility.md#run-a-published-image-with-an-s3-video)
+for the environment file, Docker command, and example request. Access to the published image is required.
+
+See the [Physical Plausibility Check docs](checks/physical_plausibility.md) for model setup, configuration, CLI usage,
+result interpretation, and instructions for building and running the service container.
+
 ### Attribute Verification Check
 
 #### Setup Environment Variables
@@ -306,7 +323,7 @@ Cosmos Evaluator has **two independent storage stacks**, and which one a checker
 | Stack | Used by | Configured with |
 |-------|---------|-----------------|
 | `StorageProvider` framework | Objects, Arbitrator (AV orchestration) | `COSMOS_EVALUATOR_STORAGE_*` environment variables |
-| NVIDIA Multistorage client | Hallucination, Attribute Verification | `MULTISTORAGECLIENT_CONFIGURATION` (see [example](#multistorage-configuration-example)) |
+| NVIDIA Multistorage client | Hallucination, Attribute Verification, Physical Plausibility | `MULTISTORAGECLIENT_CONFIGURATION` (see [example](#multistorage-configuration-example)) |
 
 For local development, both stacks load settings from `~/.cosmos_evaluator/.env` and `~/.aws/.env` (in that order).
 
@@ -316,20 +333,19 @@ The Objects check and the Arbitrator download inputs and upload outputs through 
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `COSMOS_EVALUATOR_STORAGE_TYPE` | No | Backend: `s3` (default) or `local`. Split per direction with `COSMOS_EVALUATOR_INPUT_STORAGE_TYPE` / `COSMOS_EVALUATOR_OUTPUT_STORAGE_TYPE`. |
-| `COSMOS_EVALUATOR_STORAGE_BUCKET` | Yes (S3) | S3 bucket for outputs. |
-| `COSMOS_EVALUATOR_STORAGE_REGION` | Yes (S3) | AWS region (falls back to `AWS_DEFAULT_REGION`). |
-| `COSMOS_EVALUATOR_STORAGE_ACCESS_KEY` | No | AWS access key (falls back to `AWS_ACCESS_KEY_ID`). |
-| `COSMOS_EVALUATOR_STORAGE_SECRET_KEY` | No | AWS secret key (falls back to `AWS_SECRET_ACCESS_KEY`). |
-| `COSMOS_EVALUATOR_STORAGE_ENDPOINT` | No | Custom endpoint URL for S3-compatible stores (e.g. PBSS, SwiftStack, MinIO). |
+| `COSMOS_EVALUATOR_STORAGE_TYPE` | No | Backend: `s3` (default), `azure`, or `local`. The type is not inferred from the URL, so an Azure URL needs `azure` here. Split per direction with `COSMOS_EVALUATOR_INPUT_STORAGE_TYPE` / `COSMOS_EVALUATOR_OUTPUT_STORAGE_TYPE`. |
+| `COSMOS_EVALUATOR_STORAGE_URL` | Yes, unless `local` | Addresses the output bucket and how to reach it: `https://my-bucket.s3.us-west-2.amazonaws.com` for AWS, `https://pbss.s8k.io/my-bucket` for an S3-compatible store (PBSS, SwiftStack, MinIO), or `https://myacct.blob.core.windows.net/my-container` for Azure. Split per direction with `COSMOS_EVALUATOR_INPUT_STORAGE_URL` / `COSMOS_EVALUATOR_OUTPUT_STORAGE_URL`. |
+| `COSMOS_EVALUATOR_STORAGE_ACCESS_KEY` | No | S3 access key ID. Unused by Azure. |
+| `COSMOS_EVALUATOR_STORAGE_SECRET_KEY` | No | S3 secret access key, or, with `azure`, the Azure account key. |
+| `COSMOS_EVALUATOR_STORAGE_SESSION_TOKEN` | No | S3 session token, or, with `azure`, a SAS token used in place of an account key. Azure requires one of this or the account key. |
 
-Any storage field can be retargeted for a single service by prefixing it with that service's env prefix — e.g. `OBJECTS_STORAGE_BUCKET` overrides `COSMOS_EVALUATOR_STORAGE_BUCKET` for the Objects service only. See the [storage providers README](../services/framework/storage_providers/README.md) for the full alias precedence.
+Any storage field can be retargeted for a single service by prefixing it with that service's env prefix — e.g. `OBJECTS_STORAGE_URL` overrides `COSMOS_EVALUATOR_STORAGE_URL` for the Objects service only. See the [storage providers README](../services/framework/storage_providers/README.md) for the full alias precedence.
 
-**Authenticating to AWS without static keys.** The access/secret key variables are **optional**. When they are unset, the S3 provider falls back to boto3's default credential chain, so an EC2 instance profile, ECS task role, or EKS IRSA / IMDSv2 role is used automatically. This is the recommended pattern for cloud deployments — provide `COSMOS_EVALUATOR_STORAGE_BUCKET` and `COSMOS_EVALUATOR_STORAGE_REGION` and let the instance role supply credentials.
+**Authenticating to AWS without static keys.** The access/secret key variables are **optional**. When no `COSMOS_EVALUATOR_STORAGE_*` credential is set, S3 falls back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, including from `~/.aws/.env`; Azure never reads them. When those are unset too, the S3 provider leaves credentials out of its config entirely, which hands resolution to boto3's default credential chain — so the shared config files, an EC2 instance profile, an ECS task role, or an EKS IRSA / IMDSv2 role all work as they normally would. This is the recommended pattern for cloud deployments: provide `COSMOS_EVALUATOR_STORAGE_URL` and let the instance role supply credentials.
 
 #### Multistorage (`MULTISTORAGECLIENT_CONFIGURATION`)
 
-The Hallucination and Attribute Verification checks resolve remote video URIs with the [NVIDIA Multistorage client](https://nvidia.github.io/multi-storage-client/references/configuration.html) instead of the `StorageProvider` framework. There are two ways to supply the configuration:
+The Hallucination, Attribute Verification, and Physical Plausibility checks resolve remote video URIs with the [NVIDIA Multistorage client](https://nvidia.github.io/multi-storage-client/references/configuration.html) instead of the `StorageProvider` framework. There are two ways to supply the configuration:
 
 - **Inline JSON (`MULTISTORAGECLIENT_CONFIGURATION`)** — set it to a compact, single-quoted JSON string (see the [Multistorage Configuration Example](#multistorage-configuration-example) below). At startup each service materializes this JSON to a temporary file and points the client at it via `MSC_CONFIG`. This works for `docker run --env-file` (the deployment path). **However, when running via `dazel run`, the inline JSON is forwarded to the container as `docker -e MULTISTORAGECLIENT_CONFIGURATION=<value>` and its quoting is mangled.** For `dazel run`, use the file form below instead.
 - **Config file (`MSC_CONFIG`) — recommended for `dazel run`.** `multistorageclient` reads `MSC_CONFIG` (a path to a JSON file) natively, and the service leaves a pre-set `MSC_CONFIG` untouched when `MULTISTORAGECLIENT_CONFIGURATION` is unset. Because `~/.cosmos_evaluator/` is bind-mounted into the dazel container at the **same absolute path** as on the host, you can write the config to a file there and point `MSC_CONFIG` at that path (a plain, quote-free path survives env forwarding intact):
@@ -411,18 +427,29 @@ All checkers use OpenAI-compatible endpoints for the LLM and VLM endpoints. By d
 
 > **Important:** The key must be generated from the specific model's page, not from your NGC account settings. A key from account settings will authenticate to `GET /v1/models` (health checks pass) but return **403** on inference calls (`POST /v1/chat/completions`).
 
-To generate a key:
+Generate credentials for the configured LLM and VLM endpoints:
 
 1. Go to the model page on build.nvidia.com (e.g. [Qwen 3.5-397B](https://build.nvidia.com/qwen/qwen3.5-397b-a17b))
 2. Click **View Code**, then click **Generate API Key**
-3. Copy the key (it starts with `nvapi-`) and set it as `BUILD_NVIDIA_API_KEY`
+3. Copy the key (it starts with `nvapi-`) into `LLM_API_KEY` for an LLM or `VLM_API_KEY` for a VLM. Repeat for the
+   other role when it uses a different credential. If one key works for both endpoints, assign it to both variables.
+
+For example, in `~/.cosmos_evaluator/.env`:
+
+```dotenv
+LLM_API_KEY=<key-for-question-generation>
+VLM_API_KEY=<key-for-visual-verification>
+```
+
+`BUILD_NVIDIA_API_KEY` remains supported as a legacy shared fallback, but new configurations should use the
+role-specific variables.
 
 Verify the key works for inference (not just model listing):
 
 ```bash
 curl -s -w "\n%{http_code}\n" \
   -X POST https://integrate.api.nvidia.com/v1/chat/completions \
-  -H "Authorization: Bearer $BUILD_NVIDIA_API_KEY" \
+  -H "Authorization: Bearer $VLM_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "qwen/qwen3.5-397b-a17b", "messages": [{"role": "user", "content": "say hello"}], "max_tokens": 10}'
 ```

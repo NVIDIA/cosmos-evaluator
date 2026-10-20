@@ -21,11 +21,28 @@ import torch
 import torch.nn.functional as F
 
 from checks.utils.models.cwip.modules import class_mapping as class_mapping_module
+from checks.utils.models.cwip.visualization import world_model_utils
 
-# ``patch_vis_utils`` and ``metrics_utils`` import each other at module load time, so the Bazel
-# ``metrics_utils`` target cannot depend on ``patch_vis_utils`` (that would be a build cycle). mypy
-# therefore cannot resolve the submodule, hence the targeted ignore on ``patch_vis_utils``.
-from checks.utils.models.cwip.visualization import patch_vis_utils, world_model_utils  # type: ignore[attr-defined]
+
+def apply_logits_activation(logits: torch.Tensor, activation: str = "sigmoid") -> torch.Tensor:
+    """
+    Apply activation function to convert logits to probabilities.
+
+    Args:
+        logits: Raw logits tensor of shape (B, C, H, W) or (B, C).
+        activation: Activation function to apply:
+            - 'sigmoid': Independent per-class probabilities (multi-label)
+            - 'softmax': Mutually exclusive class probabilities (single-label)
+
+    Returns:
+        Probabilities tensor of same shape as logits.
+    """
+    if activation == "sigmoid":
+        return torch.sigmoid(logits)
+    elif activation == "softmax":
+        return torch.softmax(logits, dim=1)
+    else:
+        raise ValueError(f"activation must be 'sigmoid' or 'softmax', got '{activation}'")
 
 
 def get_class_name_from_mapping(
@@ -140,9 +157,7 @@ def compute_patch_predictions_and_percentages(
             - 'total_non_dont_care_pixels': Total pixels using default denominator
     """
     # Convert logits to probabilities
-    probabilities = patch_vis_utils.apply_logits_activation(
-        patch_similarity_logits, activation=activation
-    )  # (B, num_classes, H, W)
+    probabilities = apply_logits_activation(patch_similarity_logits, activation=activation)  # (B, num_classes, H, W)
 
     # Mask excluded classes before argmax (for combined visualization only)
     # Individual class visualizations show all classes, but combined argmax visualization excludes these

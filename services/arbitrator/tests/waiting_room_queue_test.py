@@ -15,31 +15,41 @@
 
 """Behavioral tests for :class:`services.arbitrator.waiting_room_queue.WaitingRoom`.
 
-These tests exercise the request-level FIFO contract, the *holder* concept, the per-checker gate's serialization
-guard, and the lifecycle of admitted requests end-to-end. Each test runs against a real ``WaitingRoom`` with stub
-callbacks so the scheduler logic is tested in isolation from the FastAPI app, the database, and httpx. The expensive
-paths (build_request, store_result, dispatch) are provided as pure Python lambdas; the dispatcher returns a stub
-response object that mirrors the ``status_code`` + ``response_json`` shape produced by ``send_checker_request``.
+These cover everything the waiting room does around a job rather than to it: the admission and capacity contract,
+draining, the metrics snapshot, finalization, and the error branches on the way to writing a job to its row. Each test
+runs against a real ``WaitingRoom`` with stub callbacks, so the scheduler logic is exercised in isolation from the
+FastAPI app and the database.
+
+The job lifecycle itself -- written to a row, claimed, finished, failed, requeued, wedged -- lives in
+``durable_dispatch_test``, which scripts the row states a checker fleet can present.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import FrozenInstanceError, dataclass, field
+from dataclasses import FrozenInstanceError
 import sys
-import time
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 
 from services.arbitrator.checker_queue import CheckerJob, CheckerQueue, JobState
+from services.arbitrator.tests.waiting_room_test_helpers import (
+    cancel_scheduler as _cancel_scheduler,
+)
+from services.arbitrator.tests.waiting_room_test_helpers import (
+    make_active_request as _make_active_request,
+)
+from services.arbitrator.tests.waiting_room_test_helpers import (
+    make_waiting_room as _room,
+)
+from services.arbitrator.tests.waiting_room_test_helpers import (
+    reserve_and_admit as _reserve_and_admit,
+)
 from services.arbitrator.waiting_room_queue import (
     LIVE_JOB_STATES,
     ActiveRequest,
-    CheckerGate,
     WaitingRoom,
     WaitingRoomMetrics,
     WaitingRoomStateError,
@@ -51,412 +61,23 @@ from services.arbitrator.waiting_room_queue import (
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class _StubResponse:
-    """Mirrors the shape returned by ``send_checker_request``: status_code + response_json."""
-
-    status_code: int
-    response_json: dict = field(default_factory=dict)
-    error_text: str = ""
-
-
-def _make_active_request(
-    job_names: list[str],
-    request_id: int = 1,
-    finalize: Callable | None = None,
-) -> ActiveRequest:
-    """Build an ActiveRequest with a flat queue of independent jobs (no deps)."""
-    jobs = [CheckerJob(name=n, base_name=n, priority=0, deps=set()) for n in job_names]
-    queue = CheckerQueue(jobs)
-
-    execution = MagicMock()
-    execution.request_id = request_id
-    execution.dispatched = AsyncMock()
-    execution.complete = AsyncMock(return_value=0)
-    execution.fail = AsyncMock(return_value=0)
-
-    checker_executions: dict[str, Any] = {}
-    for name in job_names:
-        record = MagicMock()
-        record.queued = AsyncMock()
-        record.dispatched = AsyncMock()
-        record.accepted = AsyncMock()
-        record.complete = AsyncMock()
-        record.fail = AsyncMock()
-        record.skipped = AsyncMock()
-        record.timeout = AsyncMock()
-        checker_executions[name] = record
-
-    async def _default_finalize(_active: ActiveRequest) -> dict:
-        return {"results": dict(_active.aggregated_results)}
-
-    return ActiveRequest(
-        execution=execution,
-        request=MagicMock(),
-        queue=queue,
-        checker_executions=cast(Any, checker_executions),
-        health_info={},
-        aggregated_results={},
-        completion_future=asyncio.get_event_loop().create_future(),
-        finalize=finalize or _default_finalize,
-    )
-
-
-def _build_test_waiting_room(
-    dispatch_responses: dict[str, list[_StubResponse]],
-) -> WaitingRoom:
-    """Construct a WaitingRoom whose dispatcher returns scripted responses per checker.
-
-    ``dispatch_responses`` maps checker base name -> list of responses to return one per dispatch (FIFO; later
-    dispatches reuse the last response if list runs out). The sync dispatcher tolerates the ``on_accepted`` kwarg that
-    the WaitingRoom passes only to the streaming dispatcher (so we can reuse one helper for both branches).
-    """
-    counters: dict[str, int] = {name: 0 for name in dispatch_responses}
-
-    async def _dispatcher(client: Any, name: str, url: str, request_json: Any, **_kwargs: Any) -> _StubResponse:
-        base = name.split("[")[0]
-        responses = dispatch_responses.get(base, [_StubResponse(200, {"data": {}, "metadata": {}})])
-        idx = min(counters.get(base, 0), len(responses) - 1)
-        counters[base] = counters.get(base, 0) + 1
-        return responses[idx]
-
-    # Provide a *distinct* streaming dispatcher object so ``WaitingRoom._dispatch_inner``'s
-    # ``dispatcher is self._streaming_dispatcher`` identity check resolves to False for the sync path used by these
-    # tests.
-    async def _streaming_dispatcher(*_args: Any, **_kwargs: Any) -> _StubResponse:
-        raise AssertionError("Streaming dispatcher should not be used by sync tests")
-
-    return WaitingRoom(
-        client=MagicMock(),  # never used; dispatcher receives it as opaque arg
-        build_request=lambda job, request, queue: {"name": job.name},
-        resolve_dispatch=lambda base: ("/process", _dispatcher),
-        store_result=lambda agg, job, data: agg.__setitem__(job.base_name, data),
-        resolve_endpoint=lambda base: "http://stub",
-        streaming_dispatcher=_streaming_dispatcher,
-    )
-
-
-async def _cancel_scheduler(scheduler: asyncio.Task) -> None:
-    """Cancel the scheduler task and await it, suppressing CancelledError.
-
-    Centralizes the per-test ``finally`` cleanup so each test body stays focused on the behavior under exercise.
-    """
-    scheduler.cancel()
-    try:
-        await scheduler
-    except asyncio.CancelledError:
-        pass
-
-
-def _reserve_and_admit(room: WaitingRoom, req: ActiveRequest) -> None:
-    """Reserve a capacity slot and admit ``req``, mirroring the REST layer's contract.
-
-    Centralized so individual test bodies don't have to repeat the ``assert try_admit()`` pattern; on an unbounded
-    room this is functionally equivalent to the pre-capacity ``admit(req)`` call.
-    """
-    assert room.try_admit(), "expected an unbounded test room to accept the reservation"
-    room.admit(req)
-
-
-# ---------------------------------------------------------------------------
-# Single-request happy path
-# ---------------------------------------------------------------------------
-
-
-class TestSingleRequestHappyPath:
-    """One admitted request with one checker; scheduler runs it to completion."""
-
-    @pytest.mark.asyncio
-    async def test_single_checker_completes(self) -> None:
-        room = _build_test_waiting_room({"check_a": [_StubResponse(200, {"data": {"score": 1.0}, "metadata": {}})]})
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            req = _make_active_request(["check_a"])
-            _reserve_and_admit(room, req)
-            result = await asyncio.wait_for(req.completion_future, timeout=2.0)
-            assert "results" in result
-            # The execution row was flipped to in_progress on first acceptance.
-            cast(AsyncMock, req.execution.dispatched).assert_awaited()
-        finally:
-            await _cancel_scheduler(scheduler)
-
-    @pytest.mark.asyncio
-    async def test_two_independent_checkers_complete(self) -> None:
-        """Two checkers in one request both finish; both DB rows go terminal."""
-        room = _build_test_waiting_room(
-            {
-                "check_a": [_StubResponse(200, {"data": {}, "metadata": {}})],
-                "check_b": [_StubResponse(200, {"data": {}, "metadata": {}})],
-            }
-        )
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            req = _make_active_request(["check_a", "check_b"])
-            _reserve_and_admit(room, req)
-            await asyncio.wait_for(req.completion_future, timeout=2.0)
-            assert req.queue.is_done()
-            for name in ("check_a", "check_b"):
-                cast(AsyncMock, req.checker_executions[name].complete).assert_awaited()
-        finally:
-            await _cancel_scheduler(scheduler)
-
-
-# ---------------------------------------------------------------------------
-# FIFO + holder semantics
-# ---------------------------------------------------------------------------
-
-
-class TestFifoAndHolder:
-    """The waiting room must dispatch jobs in request-admission order."""
-
-    @pytest.mark.asyncio
-    async def test_two_requests_serialized_through_same_checker(self) -> None:
-        """R1 admitted first, R2 second. R1's job dispatches first; R2 waits."""
-        # Both requests target the same checker. The gate's inflight slot serializes them.
-        order: list[tuple[int, str]] = []
-
-        async def _ordered_dispatcher(
-            client: Any, name: str, url: str, request_json: Any, **_kwargs: Any
-        ) -> _StubResponse:
-            # Capture call order so we can assert R1 dispatched before R2.
-            order.append((id(request_json), name))
-            await asyncio.sleep(0.05)  # let the next dispatch attempt observe the gate
-            return _StubResponse(200, {"data": {}, "metadata": {}})
-
-        async def _streaming_dispatcher(*_args: Any, **_kwargs: Any) -> _StubResponse:
-            raise AssertionError("Streaming dispatcher should not be used by sync tests")
-
-        room = WaitingRoom(
-            client=MagicMock(),
-            build_request=lambda job, request, queue: {"name": job.name, "rid": id(request)},
-            resolve_dispatch=lambda base: ("/process", _ordered_dispatcher),
-            store_result=lambda agg, job, data: agg.__setitem__(job.name, data),
-            resolve_endpoint=lambda base: "http://stub",
-            streaming_dispatcher=_streaming_dispatcher,
-        )
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            r1 = _make_active_request(["check_a"], request_id=1)
-            r2 = _make_active_request(["check_a"], request_id=2)
-            _reserve_and_admit(room, r1)
-            _reserve_and_admit(room, r2)
-            await asyncio.wait_for(asyncio.gather(r1.completion_future, r2.completion_future), timeout=3.0)
-            # Both dispatched exactly once, and r1's job was first into the dispatcher.
-            assert len(order) == 2
-        finally:
-            await _cancel_scheduler(scheduler)
-
-    @pytest.mark.asyncio
-    async def test_holder_advances_after_first_request_completes(self) -> None:
-        """When R1's job for checker X reaches ACCEPTED, R2 becomes the new holder for X."""
-        room = _build_test_waiting_room(
-            {"check_a": [_StubResponse(200, {"data": {}, "metadata": {}})]},
-        )
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            r1 = _make_active_request(["check_a"], request_id=1)
-            r2 = _make_active_request(["check_a"], request_id=2)
-            _reserve_and_admit(room, r1)
-            _reserve_and_admit(room, r2)
-            await asyncio.wait_for(r1.completion_future, timeout=2.0)
-            await asyncio.wait_for(r2.completion_future, timeout=2.0)
-            # The aggregated results survive on each request independently.
-            assert r1.queue.is_done()
-            assert r2.queue.is_done()
-        finally:
-            await _cancel_scheduler(scheduler)
-
-
-# ---------------------------------------------------------------------------
-# Saturated checker / 503 backoff
-# ---------------------------------------------------------------------------
-
-
-class TestSaturationAndRetry:
-    """503 responses close the gate for the configured backoff window, then retry."""
-
-    @pytest.mark.asyncio
-    async def test_holder_retries_after_503_until_acceptance(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Drive the gate's backoff to 0 so a 503 → 200 sequence completes in one tick."""
-        # Collapse the gate's backoff window to 0 so the scheduler's wait_for fires immediately after a 503 rebound,
-        # instead of waiting 15s.
-        monkeypatch.setattr(CheckerGate, "BASE_SECONDS", 0.0)
-        monkeypatch.setattr(CheckerGate, "STEP_SECONDS", 0.0)
-        monkeypatch.setattr(CheckerGate, "CAP_SECONDS", 0.0)
-
-        room = _build_test_waiting_room(
-            {
-                "check_a": [
-                    _StubResponse(503, {}, "busy"),
-                    _StubResponse(200, {"data": {}, "metadata": {}}),
-                ]
-            }
-        )
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            req = _make_active_request(["check_a"])
-            _reserve_and_admit(room, req)
-            await asyncio.wait_for(req.completion_future, timeout=2.0)
-            # The DB row went 'queued' on the rebound (status flip) and finally 'success' on accept.
-            cast(AsyncMock, req.checker_executions["check_a"].queued).assert_awaited()
-            cast(AsyncMock, req.checker_executions["check_a"].complete).assert_awaited()
-        finally:
-            await _cancel_scheduler(scheduler)
-
-
-# ---------------------------------------------------------------------------
-# Idle-drain and wakeup semantics
-# ---------------------------------------------------------------------------
-
-
-class TestSchedulerWakeup:
-    """The scheduler is event-driven: it wakes on admit, on response, and on gate expiry."""
-
-    @pytest.mark.asyncio
-    async def test_idle_scheduler_wakes_on_admit(self) -> None:
-        """A scheduler that has drained should pick up a freshly-admitted request promptly."""
-        room = _build_test_waiting_room({"check_a": [_StubResponse(200, {"data": {}, "metadata": {}})]})
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            # Run a first request to drain the scheduler.
-            r1 = _make_active_request(["check_a"], request_id=1)
-            _reserve_and_admit(room, r1)
-            await asyncio.wait_for(r1.completion_future, timeout=2.0)
-
-            # Scheduler should now be idle. Admitting r2 must wake it up.
-            r2 = _make_active_request(["check_a"], request_id=2)
-            _reserve_and_admit(room, r2)
-            await asyncio.wait_for(r2.completion_future, timeout=2.0)
-        finally:
-            await _cancel_scheduler(scheduler)
-
-
-# ---------------------------------------------------------------------------
-# Failure / skipped cascade
-# ---------------------------------------------------------------------------
-
-
-class TestFailureCascade:
-    """When a job fails, dependents are SKIPPED in both the queue and the DB rows."""
-
-    @pytest.mark.asyncio
-    async def test_dep_failure_cascades_skipped_to_dependent(self) -> None:
-        # Build a request with two jobs: dep first, dependent depends on it.
-        async def _dispatcher(client: Any, name: str, url: str, request_json: Any, **_kwargs: Any) -> _StubResponse:
-            if name == "dep":
-                return _StubResponse(500, {}, "internal error")
-            return _StubResponse(200, {"data": {}, "metadata": {}})
-
-        async def _streaming_dispatcher(*_args: Any, **_kwargs: Any) -> _StubResponse:
-            raise AssertionError("Streaming dispatcher should not be used by sync tests")
-
-        room = WaitingRoom(
-            client=MagicMock(),
-            build_request=lambda job, request, queue: {"name": job.name},
-            resolve_dispatch=lambda base: ("/process", _dispatcher),
-            store_result=lambda agg, job, data: agg.__setitem__(job.name, data),
-            resolve_endpoint=lambda base: "http://stub",
-            streaming_dispatcher=_streaming_dispatcher,
-        )
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            jobs = [
-                CheckerJob(name="dep", base_name="dep", priority=0, deps=set()),
-                CheckerJob(name="dependent", base_name="dependent", priority=0, deps={"dep"}),
-            ]
-            queue = CheckerQueue(jobs)
-
-            execution = MagicMock()
-            execution.request_id = 1
-            execution.dispatched = AsyncMock()
-            execution.complete = AsyncMock(return_value=0)
-            execution.fail = AsyncMock(return_value=0)
-
-            records = {}
-            for n in ("dep", "dependent"):
-                r = MagicMock()
-                r.queued = AsyncMock()
-                r.dispatched = AsyncMock()
-                r.accepted = AsyncMock()
-                r.complete = AsyncMock()
-                r.fail = AsyncMock()
-                r.skipped = AsyncMock()
-                r.timeout = AsyncMock()
-                records[n] = r
-
-            async def _finalize(_a: ActiveRequest) -> dict:
-                return {"ok": True}
-
-            req = ActiveRequest(
-                execution=execution,
-                request=MagicMock(),
-                queue=queue,
-                checker_executions=cast(Any, records),
-                health_info={},
-                aggregated_results={},
-                completion_future=asyncio.get_event_loop().create_future(),
-                finalize=_finalize,
-            )
-            _reserve_and_admit(room, req)
-            await asyncio.wait_for(req.completion_future, timeout=2.0)
-
-            # dep was failed; dependent was skipped (cascaded).
-            cast(AsyncMock, records["dep"].fail).assert_awaited()
-            cast(AsyncMock, records["dependent"].skipped).assert_awaited()
-        finally:
-            await _cancel_scheduler(scheduler)
-
-
-# ---------------------------------------------------------------------------
-# Terminal-at-admission
-# ---------------------------------------------------------------------------
-
-
-class TestTerminalAtAdmission:
-    """A request whose CheckerQueue is born terminal (no READY/DISPATCHED jobs) must still have its
-    ``completion_future`` resolved by :meth:`WaitingRoom.admit`. Reproduces the production scenario where
-    ``av.objects_multi_view`` is the only requested checker and its camera set doesn't match any multi-view config,
-    so the queue contains a single SKIPPED job and ``_dispatch`` would otherwise never fire.
-    """
-
-    @pytest.mark.asyncio
-    async def test_all_skipped_queue_finalizes_on_admit(self) -> None:
-        """A queue with only SKIPPED jobs resolves ``completion_future`` without any dispatch."""
-        room = _build_test_waiting_room({})
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            req = _make_active_request(["skipped_check"])
-            for job in req.queue.iter_jobs():
-                job.state = JobState.SKIPPED
-                job.error = "no matching config at admission"
-            assert req.queue.is_done(), "test setup invariant: queue should be terminal pre-admit"
-            _reserve_and_admit(room, req)
-            result = await asyncio.wait_for(req.completion_future, timeout=2.0)
-            assert "results" in result
-            assert req not in room.queue, "terminal request must be evicted from the FIFO"
-        finally:
-            await _cancel_scheduler(scheduler)
-
-    @pytest.mark.asyncio
-    async def test_empty_queue_finalizes_on_admit(self) -> None:
-        """
-        An empty CheckerQueue (e.g. per-camera checkers with empty ``augmented_video_urls``) finalizes immediately.
-        """
-        room = _build_test_waiting_room({})
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            req = _make_active_request([])  # zero jobs => is_done() is vacuously True
-            assert req.queue.is_done(), "test setup invariant: empty queue should be terminal pre-admit"
-            _reserve_and_admit(room, req)
-            await asyncio.wait_for(req.completion_future, timeout=2.0)
-            assert req not in room.queue
-        finally:
-            await _cancel_scheduler(scheduler)
-
-
-# ---------------------------------------------------------------------------
-# Metrics snapshot
-# ---------------------------------------------------------------------------
+def _single_job(req: ActiveRequest, name: str = "check_a") -> CheckerJob:
+    """Return the named job from ``req``'s queue (asserts it exists)."""
+    for job in req.queue.iter_jobs():
+        if job.name == name:
+            return job
+    raise AssertionError(f"job {name} not found")
+
+
+def _record(req: ActiveRequest, name: str = "check_a") -> MagicMock:
+    """The stub ``CheckerExecutionRecord`` behind ``name``, typed so its awaits can be asserted on."""
+    return cast(MagicMock, req.checker_executions[name])
+
+
+def _taken_job(req: ActiveRequest, name: str = "check_a") -> CheckerJob:
+    """The named job, flipped out of the ready set the way a sweep leaves it before calling ``_enqueue``."""
+    req.queue.mark_queued(name)
+    return _single_job(req, name)
 
 
 def _set_job_states(req: ActiveRequest, states: dict[str, JobState]) -> None:
@@ -464,326 +85,6 @@ def _set_job_states(req: ActiveRequest, states: dict[str, JobState]) -> None:
     for job in req.queue.iter_jobs():
         if job.name in states:
             job.state = states[job.name]
-
-
-_LIVE_STATE_VALUES: tuple[str, ...] = tuple(state.value for state in LIVE_JOB_STATES)
-
-
-def _zero_states() -> dict[str, int]:
-    """Return the all-zero per-checker state map that ``snapshot_metrics`` pre-seeds for a known checker."""
-    return {state: 0 for state in _LIVE_STATE_VALUES}
-
-
-class TestSnapshotMetrics:
-    """Tests for :meth:`WaitingRoom.snapshot_metrics`.
-
-    The metrics endpoint is a thin renderer over this method, so these tests carry the bulk of the behavioral coverage
-    for the gauge definitions (in-progress vs. queued request bookkeeping, per-checker per-state counting across all
-    four live :class:`JobState` values, and the seeded ``known_checkers`` contract).
-    """
-
-    @pytest.mark.asyncio
-    async def test_empty_room_emits_zero_for_seeded_checkers(self) -> None:
-        """An empty room returns zero counts; ``known_checkers`` seeds the per-checker, per-state map."""
-        room = _build_test_waiting_room({})
-
-        snapshot = room.snapshot_metrics(["av.egomotion", "av.objects_single_view"])
-
-        assert snapshot == WaitingRoomMetrics(
-            in_progress=0,
-            queued=0,
-            per_checker_state={
-                "av.egomotion": _zero_states(),
-                "av.objects_single_view": _zero_states(),
-            },
-        )
-
-    @pytest.mark.asyncio
-    async def test_in_progress_marked_separates_in_progress_from_queued(self) -> None:
-        """``ActiveRequest.in_progress_marked`` is the boundary between the two request gauges."""
-        room = _build_test_waiting_room({})
-        for _ in range(3):
-            req = _make_active_request(["check_a"])
-            req.in_progress_marked = True
-            room.queue.append(req)
-        for _ in range(5):
-            req = _make_active_request(["check_a"])
-            room.queue.append(req)  # in_progress_marked defaults to False
-
-        snapshot = room.snapshot_metrics(["check_a"])
-
-        assert snapshot.in_progress == 3
-        assert snapshot.queued == 5
-
-    @pytest.mark.asyncio
-    async def test_per_checker_counts_each_live_state_separately(self) -> None:
-        """All four live ``JobState`` values count into their own bucket; terminal states are excluded."""
-        room = _build_test_waiting_room({})
-
-        # Request A: one job each in READY / DISPATCHED -- both should show up under their own state.
-        req_a = _make_active_request(["check_a_ready", "check_a_dispatched"], request_id=1)
-        req_a.in_progress_marked = True
-        _set_job_states(
-            req_a,
-            {
-                "check_a_dispatched": JobState.DISPATCHED,
-                # check_a_ready already READY by default
-            },
-        )
-        room.queue.append(req_a)
-
-        # Request B: two jobs for different checkers -- READY and ACCEPTED -- both count, in their own buckets.
-        req_b = _make_active_request(["check_b_one", "check_b_two"], request_id=2)
-        req_b.in_progress_marked = True
-        _set_job_states(req_b, {"check_b_two": JobState.ACCEPTED})
-        room.queue.append(req_b)
-
-        # Request C: one PENDING job (e.g. waiting on a dep) -- counts.
-        req_c = _make_active_request(["check_c"], request_id=3)
-        _set_job_states(req_c, {"check_c": JobState.PENDING})
-        room.queue.append(req_c)
-
-        # Request D: one COMPLETED job -- excluded (terminal).
-        req_d = _make_active_request(["check_d"], request_id=4)
-        req_d.in_progress_marked = True
-        _set_job_states(req_d, {"check_d": JobState.COMPLETED})
-        room.queue.append(req_d)
-
-        snapshot = room.snapshot_metrics(
-            ["check_a_ready", "check_a_dispatched", "check_b_one", "check_b_two", "check_c", "check_d"]
-        )
-
-        # in-progress: A, B, D = 3; queued: C = 1.
-        assert snapshot.in_progress == 3
-        assert snapshot.queued == 1
-
-        # Per-checker, per-state counts.
-        assert snapshot.per_checker_state["check_a_ready"] == {
-            "pending": 0,
-            "ready": 1,
-            "dispatched": 0,
-            "accepted": 0,
-        }
-        assert snapshot.per_checker_state["check_a_dispatched"] == {
-            "pending": 0,
-            "ready": 0,
-            "dispatched": 1,
-            "accepted": 0,
-        }
-        assert snapshot.per_checker_state["check_b_one"] == {
-            "pending": 0,
-            "ready": 1,
-            "dispatched": 0,
-            "accepted": 0,
-        }
-        assert snapshot.per_checker_state["check_b_two"] == {
-            "pending": 0,
-            "ready": 0,
-            "dispatched": 0,
-            "accepted": 1,
-        }
-        assert snapshot.per_checker_state["check_c"] == {
-            "pending": 1,
-            "ready": 0,
-            "dispatched": 0,
-            "accepted": 0,
-        }
-        # check_d's only job is COMPLETED (terminal) -- not counted, but the seeded zeros remain.
-        assert snapshot.per_checker_state["check_d"] == _zero_states()
-
-    @pytest.mark.asyncio
-    async def test_unknown_checker_in_request_is_still_counted(self) -> None:
-        """Checkers that appear in a request but were not in ``known_checkers`` are still counted.
-
-        ``known_checkers`` controls the *seed* set (zeros for known-idle checkers); it does not gate counting. This
-        matches the operational intent: if work for an unconfigured checker shows up in a request, it should be
-        visible in the metric. The per-state map is lazily extended with all live states for the new checker so the
-        rendered Prometheus output is structurally identical to a seeded entry.
-        """
-        room = _build_test_waiting_room({})
-        req = _make_active_request(["surprise_checker"])  # READY by default
-        room.queue.append(req)
-
-        snapshot = room.snapshot_metrics(["known_checker"])
-
-        assert snapshot.per_checker_state == {
-            "known_checker": _zero_states(),
-            "surprise_checker": {"pending": 0, "ready": 1, "dispatched": 0, "accepted": 0},
-        }
-
-    @pytest.mark.asyncio
-    async def test_returned_metrics_are_immutable(self) -> None:
-        """The returned dataclass is frozen so callers cannot mutate it accidentally."""
-        room = _build_test_waiting_room({})
-        snapshot = room.snapshot_metrics(["check_a"])
-
-        with pytest.raises(FrozenInstanceError):
-            snapshot.in_progress = 99  # type: ignore[misc]
-
-
-# ---------------------------------------------------------------------------
-# Capacity / reservation contract
-# ---------------------------------------------------------------------------
-
-
-class TestCapacityReservation:
-    """Tests for the ``capacity`` constructor parameter and the reservation API.
-
-    These exercise :meth:`WaitingRoom.try_admit` / :meth:`WaitingRoom.admit` / :meth:`WaitingRoom.release` directly
-    without running the scheduler, since the scheduler is irrelevant to the capacity-gating decision.
-    """
-
-    @pytest.mark.asyncio
-    async def test_unbounded_room_accepts_any_number_of_reservations(self) -> None:
-        """``capacity=None`` (the default) lets ``try_admit`` succeed indefinitely."""
-        room = _build_test_waiting_room({})
-        for _ in range(50):
-            assert room.try_admit() is True
-        assert room.is_at_capacity() is False
-
-    @pytest.mark.asyncio
-    async def test_bounded_room_fills_then_rejects(self) -> None:
-        """``try_admit`` succeeds exactly ``capacity`` times back-to-back, then rejects."""
-        room = WaitingRoom(
-            client=MagicMock(),
-            build_request=lambda job, request, queue: {},
-            resolve_dispatch=lambda base: ("/process", AsyncMock()),
-            store_result=lambda agg, job, data: None,
-            resolve_endpoint=lambda base: "http://stub",
-            streaming_dispatcher=AsyncMock(),
-            capacity=2,
-        )
-        assert room.try_admit() is True
-        assert room.try_admit() is True
-        assert room.is_at_capacity() is True
-        assert room.try_admit() is False
-        assert room.try_admit() is False
-
-    @pytest.mark.asyncio
-    async def test_admit_consumes_reservation_and_appends_to_queue(self) -> None:
-        """A successful ``admit`` pops the reservation but leaves the queue +1 — capacity holds."""
-        room = WaitingRoom(
-            client=MagicMock(),
-            build_request=lambda job, request, queue: {},
-            resolve_dispatch=lambda base: ("/process", AsyncMock()),
-            store_result=lambda agg, job, data: None,
-            resolve_endpoint=lambda base: "http://stub",
-            streaming_dispatcher=AsyncMock(),
-            capacity=1,
-        )
-        req = _make_active_request(["check_a"])
-
-        assert room.try_admit() is True
-        assert room.is_at_capacity() is True  # reservation alone fills the room
-        room.admit(req)
-        assert len(room.queue) == 1
-        assert room.is_at_capacity() is True  # now the queue itself is full
-        assert room.try_admit() is False
-
-    @pytest.mark.asyncio
-    async def test_release_returns_a_slot_to_the_pool(self) -> None:
-        """``release`` after ``try_admit`` lets a subsequent ``try_admit`` succeed."""
-        room = WaitingRoom(
-            client=MagicMock(),
-            build_request=lambda job, request, queue: {},
-            resolve_dispatch=lambda base: ("/process", AsyncMock()),
-            store_result=lambda agg, job, data: None,
-            resolve_endpoint=lambda base: "http://stub",
-            streaming_dispatcher=AsyncMock(),
-            capacity=1,
-        )
-        assert room.try_admit() is True
-        assert room.try_admit() is False
-        room.release()
-        assert room.try_admit() is True
-
-    @pytest.mark.asyncio
-    async def test_admit_without_reservation_raises_state_error(self) -> None:
-        """An unbalanced ``admit`` is a caller bug and raises ``WaitingRoomStateError``."""
-        room = _build_test_waiting_room({})
-        req = _make_active_request(["check_a"])
-        with pytest.raises(WaitingRoomStateError):
-            room.admit(req)
-
-    @pytest.mark.asyncio
-    async def test_release_without_reservation_is_a_warning_noop(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A spurious ``release`` (e.g. cancellation race) logs but does not raise or underflow."""
-        room = _build_test_waiting_room({})
-        with caplog.at_level("WARNING", logger="services.arbitrator.waiting_room_queue"):
-            room.release()
-        assert any("release() called with no outstanding reservations" in r.message for r in caplog.records)
-        # Counter never went negative.
-        assert room.try_admit() is True
-
-    @pytest.mark.asyncio
-    async def test_concurrent_try_admit_does_not_oversubscribe(self) -> None:
-        """``capacity+1`` concurrent reservation attempts on the same event loop never exceed capacity.
-
-        Since ``try_admit`` is synchronous (no ``await``), a single event loop guarantees the check and reservation
-        increment run as one atomic unit. This test pins that property down with an explicit burst.
-        """
-        room = WaitingRoom(
-            client=MagicMock(),
-            build_request=lambda job, request, queue: {},
-            resolve_dispatch=lambda base: ("/process", AsyncMock()),
-            store_result=lambda agg, job, data: None,
-            resolve_endpoint=lambda base: "http://stub",
-            streaming_dispatcher=AsyncMock(),
-            capacity=3,
-        )
-
-        async def _attempt() -> bool:
-            return room.try_admit()
-
-        results = await asyncio.gather(*[_attempt() for _ in range(10)])
-        assert sum(results) == 3
-        assert sum(1 for r in results if not r) == 7
-
-
-# ---------------------------------------------------------------------------
-# Direct-call branch coverage for the dispatch / lifecycle internals
-# ---------------------------------------------------------------------------
-#
-# The scheduler-driven tests above exercise the happy paths (success / 503 rebound / non-200 fail) by admitting a
-# request and letting ``scheduler_loop`` spawn ``_dispatch`` tasks. The error and edge branches inside
-# ``_dispatch_inner`` (no endpoint, NotImplementedError, build error, timeout, generic exception, the streaming
-# ``on_accepted`` closure, and each per-branch DB-record exception handler) are far easier to pin down by awaiting the
-# coroutine directly with purpose-built stubs, so the rest of this file does exactly that.
-
-
-def _flex_room(
-    *,
-    dispatcher: Callable | None = None,
-    streaming_dispatcher: Callable | None = None,
-    resolve_endpoint: Callable | None = None,
-    build_request: Callable | None = None,
-    resolve_dispatch: Callable | None = None,
-) -> WaitingRoom:
-    """A ``WaitingRoom`` whose individual hooks can be overridden per test for direct ``_dispatch_inner`` calls."""
-
-    async def _ok_dispatcher(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-        return _StubResponse(200, {"data": {}, "metadata": {}})
-
-    async def _unused_streaming(*_args: Any, **_kwargs: Any) -> _StubResponse:
-        raise AssertionError("streaming dispatcher should not run in this test")
-
-    disp = dispatcher or _ok_dispatcher
-    return WaitingRoom(
-        client=MagicMock(),
-        build_request=build_request or (lambda job, request, queue: {"name": job.name}),
-        resolve_dispatch=resolve_dispatch or (lambda base: ("/process", disp)),
-        store_result=lambda agg, job, data: agg.__setitem__(job.name, data),
-        resolve_endpoint=resolve_endpoint or (lambda base: "http://stub"),
-        streaming_dispatcher=streaming_dispatcher or _unused_streaming,
-    )
-
-
-def _single_job(req: ActiveRequest, name: str = "check_a") -> CheckerJob:
-    """Return the named job from ``req``'s queue (asserts it exists)."""
-    for job in req.queue.iter_jobs():
-        if job.name == name:
-            return job
-    raise AssertionError(f"job {name} not found")
 
 
 def _make_dep_request() -> ActiveRequest:
@@ -796,16 +97,15 @@ def _make_dep_request() -> ActiveRequest:
 
     execution = MagicMock()
     execution.request_id = 1
-    execution.dispatched = AsyncMock()
+    execution.in_progress = AsyncMock()
     execution.complete = AsyncMock(return_value=0)
     execution.fail = AsyncMock(return_value=0)
 
     records: dict[str, Any] = {}
     for name in ("dep", "dependent"):
         record = MagicMock()
-        record.queued = AsyncMock()
-        record.dispatched = AsyncMock()
-        record.accepted = AsyncMock()
+        record.enqueue = AsyncMock(return_value=True)
+        record.in_progress = AsyncMock()
         record.complete = AsyncMock()
         record.fail = AsyncMock()
         record.skipped = AsyncMock()
@@ -827,205 +127,545 @@ def _make_dep_request() -> ActiveRequest:
     )
 
 
-class TestDispatchInnerBranches:
-    """Each terminal/edge branch of :meth:`WaitingRoom._dispatch_inner`, driven by a single direct call."""
-
-    @pytest.mark.asyncio
-    async def test_no_endpoint_fails_job(self) -> None:
-        room = _flex_room(resolve_endpoint=lambda base: None)
-        req = _make_active_request(["check_a"])
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.aggregated_results["check_a"]["error"].startswith("No endpoint")
-        cast(AsyncMock, req.checker_executions["check_a"].fail).assert_awaited()
-
-    @pytest.mark.asyncio
-    async def test_not_implemented_marks_synthetic_complete(self) -> None:
-        def _raise_not_implemented(job: CheckerJob, request: Any, queue: CheckerQueue) -> dict[str, Any]:
-            raise NotImplementedError
-
-        room = _flex_room(build_request=_raise_not_implemented)
-        req = _make_active_request(["check_a"])
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.queue.is_done()
-        cast(AsyncMock, req.checker_executions["check_a"].complete).assert_awaited()
-        assert req.in_progress_marked is True
-
-    @pytest.mark.asyncio
-    async def test_build_error_fails_job(self) -> None:
-        def _boom(job: CheckerJob, request: Any, queue: CheckerQueue) -> dict[str, Any]:
-            raise ValueError("cannot build")
-
-        room = _flex_room(build_request=_boom)
-        req = _make_active_request(["check_a"])
-        await room._dispatch_inner(req, _single_job(req))
-        assert "cannot build" in req.aggregated_results["check_a"]["error"]
-        cast(AsyncMock, req.checker_executions["check_a"].fail).assert_awaited()
-
-    @pytest.mark.asyncio
-    async def test_dispatched_record_error_is_swallowed(self) -> None:
-        room = _flex_room()
-        req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].dispatched).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        # The dispatched-row write failed, but the 200 response still completes the job in-memory.
-        assert req.queue.is_done()
-
-    @pytest.mark.asyncio
-    async def test_streaming_dispatch_invokes_on_accepted(self) -> None:
-        async def _stream(
-            _client: Any, _name: str, _url: str, _request_json: Any, on_accepted: Callable | None = None
-        ) -> _StubResponse:
-            assert on_accepted is not None
-            await on_accepted()
-            return _StubResponse(200, {"data": {}, "metadata": {}})
-
-        room = _flex_room(streaming_dispatcher=_stream, resolve_dispatch=lambda base: ("/process/stream", _stream))
-        req = _make_active_request(["check_a"])
-        # Force the accepted-row refinement to raise so the on_accepted error handler is covered too.
-        cast(AsyncMock, req.checker_executions["check_a"].accepted).side_effect = RuntimeError("accept db err")
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.queue.is_done()
-        assert req.in_progress_marked is True
-
-    @pytest.mark.asyncio
-    async def test_timeout_fails_job(self) -> None:
-        async def _timeout(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-            raise httpx.TimeoutException("read timeout")
-
-        room = _flex_room(dispatcher=_timeout)
-        req = _make_active_request(["check_a"])
-        await room._dispatch_inner(req, _single_job(req))
-        cast(AsyncMock, req.checker_executions["check_a"].timeout).assert_awaited()
-        assert req.aggregated_results["check_a"]["error"] == "read timeout"
-
-    @pytest.mark.asyncio
-    async def test_dispatch_exception_fails_job(self) -> None:
-        async def _boom(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-            raise RuntimeError("connection reset")
-
-        room = _flex_room(dispatcher=_boom)
-        req = _make_active_request(["check_a"])
-        await room._dispatch_inner(req, _single_job(req))
-        cast(AsyncMock, req.checker_executions["check_a"].fail).assert_awaited()
-        assert "connection reset" in req.aggregated_results["check_a"]["error"]
-
-    @pytest.mark.asyncio
-    async def test_success_complete_record_error_is_swallowed(self) -> None:
-        room = _flex_room()
-        req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].complete).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.queue.is_done()  # job still completed in-memory despite the DB-row write failure
-
-    @pytest.mark.asyncio
-    async def test_503_queued_record_error_is_swallowed(self) -> None:
-        async def _busy(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-            return _StubResponse(503, {}, "at capacity")
-
-        room = _flex_room(dispatcher=_busy)
-        req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].queued).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        # A 503 rebounds the job to READY rather than terminalizing it.
-        assert not req.queue.is_done()
-
-    @pytest.mark.asyncio
-    async def test_non_200_fail_record_error_is_swallowed(self) -> None:
-        async def _err(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-            return _StubResponse(500, {}, "boom")
-
-        room = _flex_room(dispatcher=_err)
-        req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].fail).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.aggregated_results["check_a"]["error"].startswith("Status 500")
+# ---------------------------------------------------------------------------
+# Terminal-at-admission
+# ---------------------------------------------------------------------------
 
 
-class TestRecordWriteFailuresAreSwallowed:
-    """Every error branch's ``checker_executions`` write is wrapped so a DB-row failure can't break the in-memory run.
-
-    The non-error branches (success / 503 / non-200) are covered alongside their happy-path tests in
-    :class:`TestDispatchInnerBranches`; this class covers the remaining error-branch row writes.
+class TestTerminalAtAdmission:
+    """A request whose CheckerQueue is born terminal (no READY jobs) must still have its ``completion_future``
+    resolved by :meth:`WaitingRoom.admit`. Reproduces the production scenario where the only requested checker has
+    every one of its jobs SKIPPED at admission, so the queue is terminal on arrival and the sweep would otherwise
+    find nothing to do.
     """
 
     @pytest.mark.asyncio
-    async def test_no_endpoint_record_error_is_swallowed(self) -> None:
-        room = _flex_room(resolve_endpoint=lambda base: None)
-        req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].fail).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.aggregated_results["check_a"]["error"].startswith("No endpoint")
+    async def test_all_skipped_queue_finalizes_on_admit(self) -> None:
+        """A queue with only SKIPPED jobs resolves ``completion_future`` without anything being enqueued."""
+        room = _room()
+        scheduler = asyncio.create_task(room.scheduler_loop())
+        try:
+            req = _make_active_request(["skipped_check"])
+            for job in req.queue.iter_jobs():
+                job.state = JobState.SKIPPED
+                job.error = "no matching config at admission"
+            assert req.queue.is_done(), "test setup invariant: queue should be terminal pre-admit"
+            _reserve_and_admit(room, req)
+            result = await asyncio.wait_for(req.completion_future, timeout=2.0)
+            assert "results" in result
+            assert req not in room.queue, "terminal request must be evicted from the FIFO"
+        finally:
+            await _cancel_scheduler(scheduler)
 
     @pytest.mark.asyncio
-    async def test_not_implemented_record_error_is_swallowed(self) -> None:
+    async def test_empty_queue_finalizes_on_admit(self) -> None:
+        """
+        An empty CheckerQueue (e.g. per-camera checkers with empty ``augmented_video_urls``) finalizes immediately.
+        """
+        room = _room()
+        scheduler = asyncio.create_task(room.scheduler_loop())
+        try:
+            req = _make_active_request([])  # zero jobs => is_done() is vacuously True
+            assert req.queue.is_done(), "test setup invariant: empty queue should be terminal pre-admit"
+            _reserve_and_admit(room, req)
+            await asyncio.wait_for(req.completion_future, timeout=2.0)
+            assert req not in room.queue
+        finally:
+            await _cancel_scheduler(scheduler)
+
+
+# ---------------------------------------------------------------------------
+# Metrics snapshot
+# ---------------------------------------------------------------------------
+
+
+_LIVE_STATE_VALUES: tuple[str, ...] = tuple(state.value for state in LIVE_JOB_STATES)
+
+
+def _zero_states() -> dict[str, int]:
+    """Return the all-zero per-checker state map that ``snapshot_metrics`` pre-seeds for a known checker."""
+    return {state: 0 for state in _LIVE_STATE_VALUES}
+
+
+class TestSnapshotMetrics:
+    """Tests for :meth:`WaitingRoom.snapshot_metrics`.
+
+    The metrics endpoint is a thin renderer over this method, so these tests carry the bulk of the behavioral coverage
+    for the gauge definitions (in-progress vs. queued request bookkeeping, per-checker per-state counting across all
+    four live :class:`JobState` values, and the seeded ``known_checkers`` contract).
+    """
+
+    @pytest.mark.asyncio
+    async def test_empty_room_emits_zero_for_seeded_checkers(self) -> None:
+        """An empty room returns zero counts; ``known_checkers`` seeds the per-checker, per-state map."""
+        room = _room()
+
+        snapshot = room.snapshot_metrics(["av.egomotion", "av.objects_single_view"])
+
+        assert snapshot == WaitingRoomMetrics(
+            in_progress=0,
+            queued=0,
+            per_checker_state={
+                "av.egomotion": _zero_states(),
+                "av.objects_single_view": _zero_states(),
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_in_progress_marked_separates_in_progress_from_queued(self) -> None:
+        """``ActiveRequest.in_progress_marked`` is the boundary between the two request gauges."""
+        room = _room()
+        for _ in range(3):
+            req = _make_active_request(["check_a"])
+            req.in_progress_marked = True
+            room.queue.append(req)
+        for _ in range(5):
+            req = _make_active_request(["check_a"])
+            room.queue.append(req)  # in_progress_marked defaults to False
+
+        snapshot = room.snapshot_metrics(["check_a"])
+
+        assert snapshot.in_progress == 3
+        assert snapshot.queued == 5
+
+    @pytest.mark.asyncio
+    async def test_per_checker_counts_each_live_state_separately(self) -> None:
+        """All four live ``JobState`` values count into their own bucket; terminal states are excluded."""
+        room = _room()
+
+        # Request A: one job each in READY / QUEUED -- both should show up under their own state.
+        req_a = _make_active_request(["check_a_ready", "check_a_queued"], request_id=1)
+        req_a.in_progress_marked = True
+        _set_job_states(
+            req_a,
+            {
+                "check_a_queued": JobState.QUEUED,
+                # check_a_ready already READY by default
+            },
+        )
+        room.queue.append(req_a)
+
+        # Request B: two jobs for different checkers -- READY and IN_PROGRESS -- both count, in their own buckets.
+        req_b = _make_active_request(["check_b_one", "check_b_two"], request_id=2)
+        req_b.in_progress_marked = True
+        _set_job_states(req_b, {"check_b_two": JobState.IN_PROGRESS})
+        room.queue.append(req_b)
+
+        # Request C: one PENDING job (e.g. waiting on a dep) -- counts.
+        req_c = _make_active_request(["check_c"], request_id=3)
+        _set_job_states(req_c, {"check_c": JobState.PENDING})
+        room.queue.append(req_c)
+
+        # Request D: one COMPLETED job -- excluded (terminal).
+        req_d = _make_active_request(["check_d"], request_id=4)
+        req_d.in_progress_marked = True
+        _set_job_states(req_d, {"check_d": JobState.COMPLETED})
+        room.queue.append(req_d)
+
+        snapshot = room.snapshot_metrics(
+            ["check_a_ready", "check_a_queued", "check_b_one", "check_b_two", "check_c", "check_d"]
+        )
+
+        # in-progress: A, B, D = 3; queued: C = 1.
+        assert snapshot.in_progress == 3
+        assert snapshot.queued == 1
+
+        # Per-checker, per-state counts.
+        assert snapshot.per_checker_state["check_a_ready"] == {
+            "pending": 0,
+            "ready": 1,
+            "queued": 0,
+            "in_progress": 0,
+        }
+        assert snapshot.per_checker_state["check_a_queued"] == {
+            "pending": 0,
+            "ready": 0,
+            "queued": 1,
+            "in_progress": 0,
+        }
+        assert snapshot.per_checker_state["check_b_one"] == {
+            "pending": 0,
+            "ready": 1,
+            "queued": 0,
+            "in_progress": 0,
+        }
+        assert snapshot.per_checker_state["check_b_two"] == {
+            "pending": 0,
+            "ready": 0,
+            "queued": 0,
+            "in_progress": 1,
+        }
+        assert snapshot.per_checker_state["check_c"] == {
+            "pending": 1,
+            "ready": 0,
+            "queued": 0,
+            "in_progress": 0,
+        }
+        # check_d's only job is COMPLETED (terminal) -- not counted, but the seeded zeros remain.
+        assert snapshot.per_checker_state["check_d"] == _zero_states()
+
+    @pytest.mark.asyncio
+    async def test_unknown_checker_in_request_is_still_counted(self) -> None:
+        """Checkers that appear in a request but were not in ``known_checkers`` are still counted.
+
+        ``known_checkers`` controls the *seed* set (zeros for known-idle checkers); it does not gate counting. This
+        matches the operational intent: if work for an unconfigured checker shows up in a request, it should be
+        visible in the metric. The per-state map is lazily extended with all live states for the new checker so the
+        rendered Prometheus output is structurally identical to a seeded entry.
+        """
+        room = _room()
+        req = _make_active_request(["surprise_checker"])  # READY by default
+        room.queue.append(req)
+
+        snapshot = room.snapshot_metrics(["known_checker"])
+
+        assert snapshot.per_checker_state == {
+            "known_checker": _zero_states(),
+            "surprise_checker": {"pending": 0, "ready": 1, "queued": 0, "in_progress": 0},
+        }
+
+    @pytest.mark.asyncio
+    async def test_returned_metrics_are_immutable(self) -> None:
+        """The returned dataclass is frozen so callers cannot mutate it accidentally."""
+        room = _room()
+        snapshot = room.snapshot_metrics(["check_a"])
+
+        with pytest.raises(FrozenInstanceError):
+            snapshot.in_progress = 99  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Capacity / reservation contract
+# ---------------------------------------------------------------------------
+
+
+class TestCapacityReservation:
+    """Tests for the ``capacity`` constructor parameter and the reservation API.
+
+    These exercise :meth:`WaitingRoom.try_admit` / :meth:`WaitingRoom.admit` / :meth:`WaitingRoom.release` directly
+    without running the scheduler, since the scheduler is irrelevant to the capacity-gating decision.
+    """
+
+    @pytest.mark.asyncio
+    async def test_unbounded_room_accepts_any_number_of_reservations(self) -> None:
+        """``capacity=None`` (the default) lets ``try_admit`` succeed indefinitely."""
+        room = _room()
+        for _ in range(50):
+            assert room.try_admit() is True
+        assert room.is_at_capacity() is False
+
+    @pytest.mark.asyncio
+    async def test_bounded_room_fills_then_rejects(self) -> None:
+        """``try_admit`` succeeds exactly ``capacity`` times back-to-back, then rejects."""
+        room = _room(capacity=2)
+        assert room.try_admit() is True
+        assert room.try_admit() is True
+        assert room.is_at_capacity() is True
+        assert room.try_admit() is False
+        assert room.try_admit() is False
+
+    @pytest.mark.asyncio
+    async def test_admit_consumes_reservation_and_appends_to_queue(self) -> None:
+        """A successful ``admit`` pops the reservation but leaves the queue +1 — capacity holds."""
+        room = _room(capacity=1)
+        req = _make_active_request(["check_a"])
+
+        assert room.try_admit() is True
+        assert room.is_at_capacity() is True  # reservation alone fills the room
+        room.admit(req)
+        assert len(room.queue) == 1
+        assert room.is_at_capacity() is True  # now the queue itself is full
+        assert room.try_admit() is False
+
+    @pytest.mark.asyncio
+    async def test_release_returns_a_slot_to_the_pool(self) -> None:
+        """``release`` after ``try_admit`` lets a subsequent ``try_admit`` succeed."""
+        room = _room(capacity=1)
+        assert room.try_admit() is True
+        assert room.try_admit() is False
+        room.release()
+        assert room.try_admit() is True
+
+    @pytest.mark.asyncio
+    async def test_admit_without_reservation_raises_state_error(self) -> None:
+        """An unbalanced ``admit`` is a caller bug and raises ``WaitingRoomStateError``."""
+        room = _room()
+        req = _make_active_request(["check_a"])
+        with pytest.raises(WaitingRoomStateError):
+            room.admit(req)
+
+    @pytest.mark.asyncio
+    async def test_release_without_reservation_is_a_warning_noop(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A spurious ``release`` (e.g. cancellation race) logs but does not raise or underflow."""
+        room = _room()
+        with caplog.at_level("WARNING", logger="services.arbitrator.waiting_room_queue"):
+            room.release()
+        assert any("release() called with no outstanding reservations" in r.message for r in caplog.records)
+        # Counter never went negative.
+        assert room.try_admit() is True
+
+    @pytest.mark.asyncio
+    async def test_concurrent_try_admit_does_not_oversubscribe(self) -> None:
+        """``capacity+1`` concurrent reservation attempts on the same event loop never exceed capacity.
+
+        Since ``try_admit`` is synchronous (no ``await``), a single event loop guarantees the check and reservation
+        increment run as one atomic unit. This test pins that property down with an explicit burst.
+        """
+        room = _room(capacity=3)
+
+        async def _attempt() -> bool:
+            return room.try_admit()
+
+        results = await asyncio.gather(*[_attempt() for _ in range(10)])
+        assert sum(results) == 3
+        assert sum(1 for r in results if not r) == 7
+
+
+class TestDraining:
+    """Shutting a replica down without stranding what it has already taken on."""
+
+    @pytest.mark.asyncio
+    async def test_a_draining_room_refuses_admissions_it_has_room_for(self) -> None:
+        room = _room()
+        assert room.try_admit() is True
+        room.release()
+
+        room.begin_draining()
+
+        assert room.is_draining is True
+        assert room.try_admit() is False, "room to spare is not the question once the process is leaving"
+
+    @pytest.mark.asyncio
+    async def test_draining_twice_is_harmless(self) -> None:
+        room = _room()
+        room.begin_draining()
+        room.begin_draining()
+        assert room.is_draining is True
+
+    @pytest.mark.asyncio
+    async def test_an_empty_room_has_nothing_to_wait_for(self) -> None:
+        room = _room()
+        assert room.has_work_in_flight() is False
+        assert await room.wait_until_drained(timeout=0.0) is True
+
+    @pytest.mark.asyncio
+    async def test_an_uncommitted_reservation_counts_as_work(self) -> None:
+        """The submission holding it is mid-flight; dropping it now would answer the client with nothing."""
+        room = _room()
+        assert room.try_admit() is True
+
+        assert room.has_work_in_flight() is True
+        room.release()
+        assert room.has_work_in_flight() is False
+
+    @pytest.mark.asyncio
+    async def test_the_wait_ends_when_the_last_request_finishes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A request whose jobs are all terminal at admission drains without anything having to be claimed."""
+        monkeypatch.setattr(WaitingRoom, "DRAIN_POLL_INTERVAL", 0.01)
+        room = _room()
+        scheduler = asyncio.create_task(room.scheduler_loop())
+        try:
+            req = _make_active_request([])
+            _reserve_and_admit(room, req)
+            room.begin_draining()
+
+            assert await room.wait_until_drained(timeout=3.0) is True
+            assert req.completion_future.done(), "drained means finished, not abandoned"
+        finally:
+            await _cancel_scheduler(scheduler)
+
+    @pytest.mark.asyncio
+    async def test_the_wait_gives_up_on_a_request_that_never_finishes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(WaitingRoom, "DRAIN_POLL_INTERVAL", 0.01)
+        room = _room()
+        room.queue.append(_make_active_request(["check_a"]))
+
+        assert await room.wait_until_drained(timeout=0.05) is False
+
+    @pytest.mark.asyncio
+    async def test_a_request_being_finalized_is_still_work(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``_maybe_finalize`` leaves the FIFO before it writes the terminal row, so the FIFO alone is not the test."""
+        monkeypatch.setattr(WaitingRoom, "DRAIN_POLL_INTERVAL", 0.01)
+        room = _room()
+        inside_finalize = asyncio.Event()
+        let_finalize_finish = asyncio.Event()
+
+        async def _slow_finalize(_active: ActiveRequest) -> dict:
+            inside_finalize.set()
+            await let_finalize_finish.wait()
+            return {}
+
+        req = _make_active_request(["check_a"], finalize=_slow_finalize)
+        req.queue.get_job("check_a").state = JobState.COMPLETED
+        room.queue.append(req)
+        finalizing = asyncio.create_task(room._maybe_finalize(req))
+        await asyncio.wait_for(inside_finalize.wait(), timeout=1.0)
+
+        assert not room.queue, "the request is out of the FIFO by now"
+        assert room.has_work_in_flight() is True
+        assert await room.wait_until_drained(timeout=0.05) is False
+
+        let_finalize_finish.set()
+        await asyncio.wait_for(finalizing, timeout=1.0)
+        assert room.has_work_in_flight() is False
+
+    @pytest.mark.asyncio
+    async def test_a_finalize_that_raises_still_releases_the_drain(self) -> None:
+        room = _room()
+
+        async def _boom_finalize(_active: ActiveRequest) -> dict:
+            raise RuntimeError("report generation failed")
+
+        req = _make_active_request(["check_a"], finalize=_boom_finalize)
+        req.queue.get_job("check_a").state = JobState.COMPLETED
+        room.queue.append(req)
+
+        await room._maybe_finalize(req)
+
+        assert room.has_work_in_flight() is False, "a failed finalize would otherwise wedge every future drain"
+
+
+# ---------------------------------------------------------------------------
+# Everything that can go wrong on the way to writing a job to its row
+# ---------------------------------------------------------------------------
+
+
+class TestEnqueueFailureBranches:
+    """A job that never reaches its row must end up terminal, not silently outstanding.
+
+    ``durable_dispatch_test`` covers the successful write and everything after it; these are the branches where the
+    handover never happens, driven by awaiting :meth:`WaitingRoom._enqueue` directly.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_checker_with_no_implementation_completes_with_a_placeholder(self) -> None:
         def _raise_not_implemented(job: CheckerJob, request: Any, queue: CheckerQueue) -> dict[str, Any]:
             raise NotImplementedError
 
-        room = _flex_room(build_request=_raise_not_implemented)
+        room = _room(build_request=_raise_not_implemented)
         req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].complete).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
+        await room._enqueue(req, _taken_job(req))
+
         assert req.queue.is_done()
+        _record(req).complete.assert_awaited()
+        _record(req).enqueue.assert_not_awaited()
+        assert req.in_progress_marked is True
 
     @pytest.mark.asyncio
-    async def test_build_error_record_error_is_swallowed(self) -> None:
+    async def test_a_payload_that_cannot_be_built_fails_the_job(self) -> None:
         def _boom(job: CheckerJob, request: Any, queue: CheckerQueue) -> dict[str, Any]:
             raise ValueError("cannot build")
 
-        room = _flex_room(build_request=_boom)
+        room = _room(build_request=_boom)
         req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].fail).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
+        await room._enqueue(req, _taken_job(req))
+
         assert "cannot build" in req.aggregated_results["check_a"]["error"]
+        _record(req).fail.assert_awaited()
 
     @pytest.mark.asyncio
-    async def test_timeout_record_error_is_swallowed(self) -> None:
-        async def _timeout(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-            raise httpx.TimeoutException("read timeout")
-
-        room = _flex_room(dispatcher=_timeout)
+    async def test_a_job_with_no_row_fails_rather_than_waiting_for_a_claim_that_cannot_come(self) -> None:
+        room = _room()
         req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].timeout).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        assert req.aggregated_results["check_a"]["error"] == "read timeout"
+        _record(req).execution_id = None
+
+        await room._enqueue(req, _taken_job(req))
+
+        assert "No checker_executions row" in req.aggregated_results["check_a"]["error"]
+        assert not room._durable_jobs
 
     @pytest.mark.asyncio
-    async def test_dispatch_exception_record_error_is_swallowed(self) -> None:
-        async def _boom(_client: Any, _name: str, _url: str, _request_json: Any, **_kwargs: Any) -> _StubResponse:
-            raise RuntimeError("connection reset")
-
-        room = _flex_room(dispatcher=_boom)
+    async def test_a_payload_that_could_not_be_written_fails_the_job(self) -> None:
+        """Leaving the row queued would hand some pod a job it has no payload to run."""
+        room = _room()
         req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.checker_executions["check_a"].fail).side_effect = RuntimeError("db down")
-        await room._dispatch_inner(req, _single_job(req))
-        assert "connection reset" in req.aggregated_results["check_a"]["error"]
+        _record(req).enqueue = AsyncMock(return_value=False)
 
+        await room._enqueue(req, _taken_job(req))
 
-class TestDispatchOuterErrorHandling:
-    """:meth:`WaitingRoom._dispatch` wraps ``_dispatch_inner`` so an unexpected error never escapes the task."""
+        assert "Could not record the payload" in req.aggregated_results["check_a"]["error"]
+        _record(req).fail.assert_awaited()
+        assert not room._durable_jobs
 
     @pytest.mark.asyncio
-    async def test_unexpected_inner_error_force_fails_job(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        room = _flex_room()
+    async def test_an_unexpected_error_still_terminalizes_the_job(self) -> None:
+        room = _room()
         req = _make_active_request(["check_a"])
-        job = _single_job(req)
-        job.state = JobState.DISPATCHED  # exercise the in-flight-job mark_failed branch of the handler
-        monkeypatch.setattr(room, "_dispatch_inner", AsyncMock(side_effect=RuntimeError("kaboom")))
-        await room._dispatch(req, job)
+        _record(req).enqueue = AsyncMock(side_effect=RuntimeError("kaboom"))
+
+        await room._enqueue(req, _taken_job(req))
+
         assert req.aggregated_results["check_a"]["error"] == "Internal scheduler error"
-        # The finally clause always runs _maybe_finalize, resolving the request.
-        assert req.completion_future.done()
+        assert req.completion_future.done(), "the finally clause always finalizes"
 
     @pytest.mark.asyncio
-    async def test_terminalize_failure_in_handler_is_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        room = _flex_room()
+    async def test_an_already_abandoned_request_is_not_enqueued_at_all(self) -> None:
+        """One sweep spawns every eligible job at once, so an abandoned request can still have tasks behind it."""
+        room = _room()
         req = _make_active_request(["check_a"])
-        job = _single_job(req)
-        job.state = JobState.DISPATCHED
-        monkeypatch.setattr(room, "_dispatch_inner", AsyncMock(side_effect=RuntimeError("kaboom")))
-        # Even the recovery path's queue write blows up; _dispatch must still not raise out of the task.
+        room._abandon(req, RuntimeError("queue would not terminalize"))
+
+        await room._enqueue(req, _taken_job(req))
+
+        _record(req).enqueue.assert_not_awaited()
+        assert not room._durable_jobs
+        assert isinstance(req.completion_future.exception(), RuntimeError)
+
+    @pytest.mark.asyncio
+    async def test_a_job_abandoned_mid_write_is_not_handed_to_the_monitor(self) -> None:
+        """``_abandon`` drops the request's durable jobs, so one registered after it would be polled to no purpose."""
+        room = _room()
+        req = _make_active_request(["check_a"])
+
+        async def _abandon_then_report_written(_payload: dict[str, Any]) -> bool:
+            room._abandon(req, RuntimeError("queue would not terminalize"))
+            return True
+
+        _record(req).enqueue = AsyncMock(side_effect=_abandon_then_report_written)
+
+        await room._enqueue(req, _taken_job(req))
+
+        assert not room._durable_jobs
+        assert isinstance(req.completion_future.exception(), RuntimeError)
+
+    @pytest.mark.asyncio
+    async def test_even_a_broken_recovery_path_does_not_escape_the_task(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        room = _room()
+        req = _make_active_request(["check_a"])
+        _record(req).enqueue = AsyncMock(side_effect=RuntimeError("kaboom"))
         monkeypatch.setattr(req.queue, "mark_failed", MagicMock(side_effect=RuntimeError("queue broke")))
-        await room._dispatch(req, job)  # must not raise
+
+        await room._enqueue(req, _taken_job(req))  # must not raise
+
+
+class TestRecordWriteFailuresAreSwallowed:
+    """A ``checker_executions`` write that fails must not take the in-memory run down with it."""
+
+    @pytest.mark.asyncio
+    async def test_a_failed_placeholder_write_still_completes_the_job(self) -> None:
+        def _raise_not_implemented(job: CheckerJob, request: Any, queue: CheckerQueue) -> dict[str, Any]:
+            raise NotImplementedError
+
+        room = _room(build_request=_raise_not_implemented)
+        req = _make_active_request(["check_a"])
+        _record(req).complete.side_effect = RuntimeError("db down")
+
+        await room._enqueue(req, _taken_job(req))
+
+        assert req.queue.is_done()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_fail_write_still_records_the_error_in_memory(self) -> None:
+        def _boom(job: CheckerJob, request: Any, queue: CheckerQueue) -> dict[str, Any]:
+            raise ValueError("cannot build")
+
+        room = _room(build_request=_boom)
+        req = _make_active_request(["check_a"])
+        _record(req).fail.side_effect = RuntimeError("db down")
+
+        await room._enqueue(req, _taken_job(req))
+
+        assert "cannot build" in req.aggregated_results["check_a"]["error"]
 
 
 class TestLifecycleHelpers:
@@ -1033,25 +673,25 @@ class TestLifecycleHelpers:
 
     @pytest.mark.asyncio
     async def test_mark_in_progress_swallows_execution_error(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_active_request(["check_a"])
-        cast(AsyncMock, req.execution.dispatched).side_effect = RuntimeError("db down")
+        cast(AsyncMock, req.execution.in_progress).side_effect = RuntimeError("db down")
         await room._mark_in_progress_if_needed(req)
         assert req.in_progress_marked is True  # flag flips before the await and stays set
 
     @pytest.mark.asyncio
     async def test_mark_in_progress_is_idempotent(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_active_request(["check_a"])
         req.in_progress_marked = True
         await room._mark_in_progress_if_needed(req)
-        cast(AsyncMock, req.execution.dispatched).assert_not_awaited()
+        cast(AsyncMock, req.execution.in_progress).assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_skipped_cascade_swallows_record_error(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_dep_request()
-        req.queue.mark_dispatched("dep")
+        req.queue.mark_queued("dep")
         req.queue.mark_failed("dep", "boom")  # cascades 'dependent' to SKIPPED
         cast(AsyncMock, req.checker_executions["dependent"].skipped).side_effect = RuntimeError("db down")
         await room._apply_skipped_cascade(req)
@@ -1059,10 +699,10 @@ class TestLifecycleHelpers:
 
     @pytest.mark.asyncio
     async def test_skipped_cascade_ignores_job_without_record(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_dep_request()
         del req.checker_executions["dependent"]  # no row to update -> the cascade must skip it
-        req.queue.mark_dispatched("dep")
+        req.queue.mark_queued("dep")
         req.queue.mark_failed("dep", "boom")
         await room._apply_skipped_cascade(req)  # must not raise
 
@@ -1072,14 +712,14 @@ class TestMaybeFinalize:
 
     @pytest.mark.asyncio
     async def test_noop_when_not_done(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_active_request(["check_a"])  # READY -> not terminal
         await room._maybe_finalize(req)
         assert not req.completion_future.done()
 
     @pytest.mark.asyncio
     async def test_noop_when_future_already_done(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_active_request([])  # empty queue is vacuously done
         req.completion_future.set_result({"already": True})
         await room._maybe_finalize(req)
@@ -1087,7 +727,7 @@ class TestMaybeFinalize:
 
     @pytest.mark.asyncio
     async def test_handles_already_removed_request(self) -> None:
-        room = _flex_room()
+        room = _room()
         req = _make_active_request([])  # done, and never appended to room.queue
         await room._maybe_finalize(req)  # queue.remove raises ValueError -> swallowed
         assert req.completion_future.done()
@@ -1097,7 +737,7 @@ class TestMaybeFinalize:
         async def _boom_finalize(_active: ActiveRequest) -> dict:
             raise RuntimeError("finalize failed")
 
-        room = _flex_room()
+        room = _room()
         req = _make_active_request([], finalize=_boom_finalize)
         await room._maybe_finalize(req)
         assert req.completion_future.done()
@@ -1105,51 +745,30 @@ class TestMaybeFinalize:
             req.completion_future.result()
 
 
-class TestSchedulerInternals:
-    """``_holder`` / ``_first_ready_for`` / ``_soonest_blocked_gate_expiry`` edge returns."""
+class TestSchedulerLoop:
+    """The sweep's wake sources and its tolerance for a bad tick."""
 
     @pytest.mark.asyncio
-    async def test_holder_returns_none_when_only_accepted(self) -> None:
-        room = _flex_room()
-        req = _make_active_request(["check_a"])
-        _set_job_states(req, {"check_a": JobState.ACCEPTED})  # ACCEPTED does not make a holder
-        room.queue.append(req)
-        assert room._holder("check_a") is None
+    async def test_an_idle_scheduler_wakes_on_admit(self) -> None:
+        """With nothing admitted the loop blocks indefinitely, so an admission has to be what rouses it."""
+        room = _room()
+        scheduler = asyncio.create_task(room.scheduler_loop())
+        try:
+            await asyncio.sleep(0.05)  # let it settle into its wait
+            req = _make_active_request(["check_a"])
+            _reserve_and_admit(room, req)
 
-    @pytest.mark.asyncio
-    async def test_first_ready_for_returns_none_when_dispatched(self) -> None:
-        room = _flex_room()
-        req = _make_active_request(["check_a"])
-        _set_job_states(req, {"check_a": JobState.DISPATCHED})
-        assert room._first_ready_for(req, "check_a") is None
-
-    @pytest.mark.asyncio
-    async def test_soonest_expiry_none_when_all_gates_open(self) -> None:
-        room = _flex_room()
-        assert room._soonest_blocked_gate_expiry() is None
-
-    @pytest.mark.asyncio
-    async def test_soonest_expiry_ignores_closed_gate_without_holder(self) -> None:
-        room = _flex_room()
-        room.gates["check_a"].next_dispatch_at = time.monotonic() + 100  # closed, but nothing waiting on it
-        assert room._soonest_blocked_gate_expiry() is None
-
-    @pytest.mark.asyncio
-    async def test_soonest_expiry_returns_closed_gate_with_holder(self) -> None:
-        room = _flex_room()
-        req = _make_active_request(["check_a"])  # READY -> holder for check_a
-        room.queue.append(req)
-        expiry = time.monotonic() + 100
-        room.gates["check_a"].next_dispatch_at = expiry
-        assert room._soonest_blocked_gate_expiry() == expiry
-
-
-class TestSchedulerLoopResilience:
-    """``scheduler_loop`` survives a buggy tick and honors closed-gate expiry timeouts."""
+            for _ in range(200):
+                if _single_job(req).state == JobState.QUEUED:
+                    break
+                await asyncio.sleep(0)
+            assert _single_job(req).state == JobState.QUEUED
+        finally:
+            await _cancel_scheduler(scheduler)
 
     @pytest.mark.asyncio
     async def test_scheduler_survives_tick_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        room = _build_test_waiting_room({"check_a": [_StubResponse(200, {"data": {}, "metadata": {}})]})
+        room = _room()
         real_tick = room._tick
         calls = {"n": 0}
 
@@ -1162,33 +781,14 @@ class TestSchedulerLoopResilience:
         monkeypatch.setattr(room, "_tick", _flaky_tick)
         scheduler = asyncio.create_task(room.scheduler_loop())
         try:
-            # Let the scheduler run its first (failing) tick and settle into wait_for before admitting, so the
-            # admit's wakeup drives a *second*, healthy tick rather than being consumed by the failing one.
+            # Let the scheduler run its first (failing) tick and settle into its wait before admitting, so the admit's
+            # wakeup drives a *second*, healthy tick rather than being consumed by the failing one.
             await asyncio.sleep(0.05)
             assert calls["n"] >= 1
-            req = _make_active_request(["check_a"])
+            req = _make_active_request([])
             _reserve_and_admit(room, req)
             await asyncio.wait_for(req.completion_future, timeout=2.0)
             assert calls["n"] >= 2
-        finally:
-            await _cancel_scheduler(scheduler)
-
-    @pytest.mark.asyncio
-    async def test_scheduler_waits_for_closed_gate_then_dispatches(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # A small *positive* backoff makes the scheduler compute a real wait_for timeout and re-tick on expiry,
-        # exercising the closed-gate-expiry wakeup source (vs. the 0s collapse used by the saturation test).
-        monkeypatch.setattr(CheckerGate, "BASE_SECONDS", 0.1)
-        monkeypatch.setattr(CheckerGate, "STEP_SECONDS", 0.1)
-        monkeypatch.setattr(CheckerGate, "CAP_SECONDS", 0.1)
-        room = _build_test_waiting_room(
-            {"check_a": [_StubResponse(503, {}, "busy"), _StubResponse(200, {"data": {}, "metadata": {}})]}
-        )
-        scheduler = asyncio.create_task(room.scheduler_loop())
-        try:
-            req = _make_active_request(["check_a"])
-            _reserve_and_admit(room, req)
-            await asyncio.wait_for(req.completion_future, timeout=3.0)
-            assert req.queue.is_done()
         finally:
             await _cancel_scheduler(scheduler)
 

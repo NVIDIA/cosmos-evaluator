@@ -13,13 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Client-agnostic database service: async read/write access to the arbitrator tables.
+"""Client-agnostic database service: async read/write access to the orchestration tables.
 
-This is the base data-access layer shared by every deployment of the Database REST API. It owns the asyncpg connection
-pool and the arbitrator queries — ``arbitrator_executions``, ``checker_executions``, and ``clients``. No HTTP concepts
-live here; it is pure data access driven by a Settings instance.
+This is the base data-access layer shared by every deployment of the Database REST API. It owns the asyncpg
+connection pool and decides what an unavailable pool means for each caller; the statements themselves live in
+:mod:`services.database.queries.orchestration`. No HTTP concepts live here; it is pure data access driven by a
+Settings instance.
 """
 
+from collections.abc import Sequence
 from datetime import datetime
 import json
 import logging
@@ -28,9 +30,15 @@ from urllib.parse import quote_plus
 
 import asyncpg
 
+from services.database.queries import orchestration
 from services.database.settings import Settings
 
 logger = logging.getLogger(__name__)
+
+# Pool bounds when db_config does not set them. One pool serves every domain, so max_size is the replica's whole
+# connection footprint; min_size keeps a couple warm so the first request after an idle period skips the handshake.
+DEFAULT_POOL_MIN_SIZE = 2
+DEFAULT_POOL_MAX_SIZE = 16
 
 
 class PoolUnavailableError(RuntimeError):
@@ -49,19 +57,41 @@ def _build_postgres_url(db_config: dict[str, Any]) -> str:
     )
 
 
-def _command_tag_rowcount(tag: str) -> int:
-    """Return the affected-row count from an asyncpg command tag such as ``"UPDATE 1"`` (0 if unparseable)."""
-    try:
-        return int(tag.rsplit(" ", 1)[-1])
-    except (AttributeError, IndexError, ValueError):
-        return 0
+def _json_encoder(value: Any) -> str:
+    """Serialize a value for a ``json``/``jsonb`` bind parameter.
+
+    Tolerant on purpose: a ``dict``/``list`` is serialized with ``json.dumps``, while a value that is already a
+    JSON ``str`` is passed through unchanged. This keeps the codec idempotent so a stray pre-serialized write can
+    never double-encode a column (there are no bare-string JSON values in this schema, so passthrough is safe).
+    """
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+async def _init_json_codecs(conn: asyncpg.Connection) -> None:
+    """Register ``json``/``jsonb`` text codecs so columns decode to Python objects and dicts encode transparently.
+
+    Without this, asyncpg hands back ``json``/``jsonb`` columns as raw text, forcing every caller to ``json.loads``
+    defensively and to ``json.dumps`` on writes. Installing it on every pooled connection makes the DB layer's
+    contract dict-in / dict-out.
+    """
+    for type_name in ("json", "jsonb"):
+        await conn.set_type_codec(
+            type_name,
+            schema="pg_catalog",
+            encoder=_json_encoder,
+            decoder=json.loads,
+            format="text",
+        )
 
 
 class DatabaseService:
-    """Async data-access layer for the arbitrator database tables.
+    """Async data-access layer for the orchestration database tables.
 
-    Holds the asyncpg pool and exposes raw-SQL queries for ``arbitrator_executions``, ``checker_executions``, and
-    ``clients``.
+    Holds the asyncpg pool and exposes the ``arbitrator_executions``, ``checker_executions``, and ``clients``
+    queries. Each method acquires a connection, hands it to the matching function in
+    :mod:`services.database.queries.orchestration`, and applies this layer's own policy for an unavailable pool:
+    reads and best-effort writes degrade to empty/``None``, while anything a caller must not silently lose raises
+    :class:`PoolUnavailableError` so the transport can answer 503 rather than 404.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -70,21 +100,32 @@ class DatabaseService:
         self._db_url: str | None = None
 
     async def init(self) -> None:
-        """Initialize the asyncpg connection pool from ``settings.db_config`` (no-op when unconfigured)."""
+        """Initialize the asyncpg connection pool from ``settings.db_config`` (no-op when unconfigured).
+
+        ``pool_min_size`` and ``pool_max_size`` are read from ``db_config`` so an environment sharing a crowded
+        instance can be given a smaller ceiling without a code change. See the connection budget in
+        ``database/MIGRATIONS.md`` before raising either: the ceiling is spent per replica.
+        """
         db_config = self._settings.db_config
         if not db_config:
             logger.warning("No database configured, service will operate without DB")
             return
 
+        min_size = int(db_config.get("pool_min_size", DEFAULT_POOL_MIN_SIZE))
+        max_size = int(db_config.get("pool_max_size", DEFAULT_POOL_MAX_SIZE))
+        if min_size > max_size:
+            raise ValueError(f"pool_min_size ({min_size}) exceeds pool_max_size ({max_size})")
+
         self._db_url = _build_postgres_url(db_config)
         self._pool = await asyncpg.create_pool(
             self._db_url,
-            min_size=1,
-            max_size=10,
+            min_size=min_size,
+            max_size=max_size,
             command_timeout=60,
             timeout=db_config.get("connect_timeout", 10),
+            init=_init_json_codecs,
         )
-        logger.info("asyncpg connection pool initialized")
+        logger.info("asyncpg connection pool initialized (min_size=%d, max_size=%d)", min_size, max_size)
 
     async def close(self) -> None:
         """Close the asyncpg connection pool."""
@@ -94,7 +135,7 @@ class DatabaseService:
             logger.info("asyncpg pool closed")
 
     # =========================================================================
-    # Arbitrator tables — reads (asyncpg)
+    # Arbitrator tables — reads
     # =========================================================================
 
     async def get_execution(self, request_id: int) -> dict[str, Any] | None:
@@ -104,53 +145,31 @@ class DatabaseService:
             return None
 
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM arbitrator_executions WHERE request_id = $1",
-                request_id,
-            )
-
-        if not row:
-            return None
-
-        result = dict(row)
-        if result.get("timestamp"):
-            result["timestamp"] = result["timestamp"].isoformat()
-        return result
+            return await orchestration.get_execution(conn, request_id)
 
     async def get_checker_executions_for_request(self, request_id: int) -> list[dict[str, Any]]:
-        """Get all checker_executions rows for a given arbitrator request_id.
-
-        Returns rows ordered by ``start_time`` so the caller can render
-        per-checker progress in dispatch order. Used by the arbitrator's
-        ``GET /executions/{request_id}`` snapshot endpoint to assemble the
-        full execution-state response.
-        """
+        """Get all checker_executions rows for a given arbitrator request_id, ordered by ``start_time``."""
         if not self._pool:
             logger.debug("asyncpg pool not available, skipping get_checker_executions_for_request")
             return []
 
-        query = """
-            SELECT execution_id, request_id, checker_name, camera_name, status,
-                   start_time, end_time, duration_ms, error_message, version, commit_sha,
-                   output_metadata, response_json
-            FROM checker_executions
-            WHERE request_id = $1
-            ORDER BY start_time ASC, execution_id ASC
-        """
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(query, request_id)
+            return await orchestration.get_checker_executions_for_request(conn, request_id)
 
-        results = []
-        for row in rows:
-            r = dict(row)
-            for ts_field in ("start_time", "end_time"):
-                if r.get(ts_field):
-                    r[ts_field] = r[ts_field].isoformat()
-            results.append(r)
-        return results
+    async def get_checker_execution_states_for_request(self, request_id: int) -> list[dict[str, Any]]:
+        """Get every checker_executions row for a request, coordination columns included.
+
+        Raises ``PoolUnavailableError`` when the pool is unavailable, so an empty result always means the request has
+        no checker rows rather than that we failed to look.
+        """
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for get_checker_execution_states_for_request")
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.get_checker_execution_states_for_request(conn, request_id)
 
     # =========================================================================
-    # Arbitrator tables — writes (asyncpg)
+    # Arbitrator tables — writes
     # =========================================================================
 
     async def create_execution(
@@ -160,28 +179,39 @@ class DatabaseService:
         version: str,
         commit_sha: str,
         metadata: dict[str, Any] | None = None,
+        claimed_by: str | None = None,
+        lease_seconds: float | None = None,
     ) -> int | None:
-        """Insert a new arbitrator execution with 'queued' status. Returns request_id."""
+        """Insert a new arbitrator execution with 'queued' status. Returns request_id.
+
+        ``claimed_by`` and ``lease_seconds`` have to arrive together. An owner with no lease is a row nothing can
+        ever adopt, because adoption is driven entirely by expiry; a lease with no owner is a value with nothing to
+        fence. Both are silent -- the row inserts and the request only fails to make progress much later -- so they
+        are rejected here instead.
+        """
+        if (claimed_by is None) != (lease_seconds is None):
+            raise ValueError("create_execution requires claimed_by and lease_seconds together, or neither")
+        lease = (
+            orchestration.lease_interval(lease_seconds, caller="create_execution")
+            if lease_seconds is not None
+            else None
+        )
+
         if not self._pool:
             logger.debug("asyncpg pool not available, skipping create_execution")
             return None
 
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO arbitrator_executions
-                    (client_id, timestamp, status, request_json, response_json, duration_ms, metadata,
-                     version, commit_sha)
-                VALUES ($1, NOW(), 'queued', $2::json, '{}'::json, 0, $3::jsonb, $4, $5)
-                RETURNING request_id
-                """,
+            return await orchestration.create_execution(
+                conn,
                 client_id,
-                json.dumps(request_json),
-                json.dumps(metadata) if metadata is not None else None,
+                request_json,
                 version,
                 commit_sha,
+                metadata=metadata,
+                claimed_by=claimed_by,
+                lease=lease,
             )
-        return row["request_id"] if row else None
 
     async def update_execution(
         self,
@@ -189,6 +219,7 @@ class DatabaseService:
         status: str,
         response_json: dict[str, Any] | None = None,
         duration_ms: int | None = None,
+        claimed_by: str | None = None,
     ) -> bool:
         """Update an arbitrator execution's status, response, and duration.
 
@@ -200,32 +231,37 @@ class DatabaseService:
             raise PoolUnavailableError("asyncpg pool not available for update_execution")
 
         async with self._pool.acquire() as conn:
-            if response_json is not None:
-                result = await conn.execute(
-                    """
-                    UPDATE arbitrator_executions
-                    SET status = $1, response_json = $2::json, duration_ms = $3
-                    WHERE request_id = $4
-                    """,
-                    status,
-                    json.dumps(response_json),
-                    duration_ms or 0,
-                    request_id,
-                )
-            elif duration_ms is not None:
-                result = await conn.execute(
-                    "UPDATE arbitrator_executions SET status = $1, duration_ms = $2 WHERE request_id = $3",
-                    status,
-                    duration_ms,
-                    request_id,
-                )
-            else:
-                result = await conn.execute(
-                    "UPDATE arbitrator_executions SET status = $1 WHERE request_id = $2",
-                    status,
-                    request_id,
-                )
-        return _command_tag_rowcount(result) > 0
+            return await orchestration.update_execution(
+                conn,
+                request_id,
+                status,
+                response_json=response_json,
+                duration_ms=duration_ms,
+                claimed_by=claimed_by,
+            )
+
+    async def heartbeat_executions(
+        self, request_ids: Sequence[int], claimed_by: str, lease_seconds: float
+    ) -> orchestration.LeaseRenewal:
+        """Push the owning replica's claim forward on every request it is still orchestrating."""
+        lease = orchestration.lease_interval(lease_seconds, caller="heartbeat_executions")
+        if not request_ids:
+            return orchestration.LeaseRenewal(renewed=[], lost=[])
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for heartbeat_executions")
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.heartbeat_executions(conn, request_ids, claimed_by, lease)
+
+    async def adopt_executions(self, claimed_by: str, lease_seconds: float, limit: int) -> list[dict[str, Any]]:
+        """Take over requests whose orchestrating replica stopped renewing its claim."""
+        lease = orchestration.lease_interval(lease_seconds, caller="adopt_executions")
+        if not self._pool:
+            logger.debug("asyncpg pool not available, skipping adopt_executions")
+            return []
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.adopt_executions(conn, claimed_by, lease, limit)
 
     async def create_checker_execution(
         self,
@@ -236,152 +272,180 @@ class DatabaseService:
         commit_sha: str = "",
         camera_name: str | None = None,
     ) -> int | None:
-        """Insert a new checker execution with 'queued' status. Returns execution_id.
-
-        ``camera_name`` is the full RDS camera stream id (e.g.
-        ``camera_front_wide_120fov``) for per-camera fan-out checkers
-        (single-view, egomotion, vlm). It is ``None`` for non-parameterized
-        checkers such as ``av.objects_multi_view``.
-        """
+        """Insert a new checker execution with 'pending' status. Returns execution_id."""
         if not self._pool:
             logger.debug("asyncpg pool not available, skipping create_checker_execution")
             return None
 
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO checker_executions
-                    (request_id, checker_name, camera_name, start_time, end_time, duration_ms,
-                     status, request_json, response_json, version, commit_sha)
-                VALUES ($1, $2, $3, NOW(), NOW(), 0, 'queued', $4::json, '{}'::json, $5, $6)
-                RETURNING execution_id
-                """,
+            return await orchestration.create_checker_execution(
+                conn,
                 request_id,
                 checker_name,
-                camera_name,
-                json.dumps(request_json),
-                version,
-                commit_sha,
+                request_json,
+                version=version,
+                commit_sha=commit_sha,
+                camera_name=camera_name,
             )
-        return row["execution_id"] if row else None
 
     async def update_checker_execution(
         self,
         execution_id: int,
         status: str | None = None,
+        request_json: dict[str, Any] | None = None,
         response_json: dict[str, Any] | None = None,
         duration_ms: int | None = None,
         error_message: str | None = None,
         output_metadata: dict[str, Any] | None = None,
         start_time: datetime | None = None,
-    ) -> bool:
-        """Update one or more columns on a checker_executions row.
+    ) -> orchestration.CheckerExecutionUpdate:
+        """Update one or more columns on a checker_executions row, unless the row has already finished.
 
-        Two distinct shapes:
-
-        - **Terminal update** — ``status`` together with at least one of
-          ``response_json`` / ``duration_ms`` / ``error_message`` /
-          ``output_metadata``. This is the wave-loop's
-          ``record.complete()`` / ``fail()`` / ``timeout()`` / ``skipped()``
-          path: writes the final-state payload columns and stamps
-          ``end_time = NOW()`` so the row's wall-clock close time reflects
-          when the result landed.
-        - **Partial update** — any subset of columns without the
-          terminal-payload combo. Used by ``record.queued()`` /
-          ``record.dispatched()`` (status-only flips between
-          ``queued`` / ``dispatched``) and ``record.accepted()`` (status +
-          ``start_time`` together) so that *no* terminal columns
-          (``end_time`` / ``response_json`` / ``duration_ms``) are
-          clobbered. The dynamic ``SET`` list touches only the columns the
-          caller actually supplied.
-
-        Returns ``True`` when a row was updated, ``False`` when no ``checker_executions`` row matched
-        ``execution_id`` (so the transport layer can answer 404). Raises ``PoolUnavailableError`` when the
-        asyncpg pool is unavailable (transport answers 503). The no-op case (no columns supplied) returns
-        ``True`` without issuing a query.
+        The returned outcome distinguishes the two ways a write can fail to land, because the transport layer owes
+        them different answers: no row matched ``execution_id`` (404), or the row is already terminal and was left
+        that way (409, carrying the status it holds). Raises ``PoolUnavailableError`` when the asyncpg pool is
+        unavailable (transport answers 503).
         """
         if not self._pool:
             raise PoolUnavailableError("asyncpg pool not available for update_checker_execution")
 
-        is_terminal_update = status is not None and (
-            response_json is not None
-            or duration_ms is not None
-            or error_message is not None
-            or output_metadata is not None
-        )
-
-        # Terminal/final update path. Sets end_time = NOW() and writes the response payload.
-        if is_terminal_update:
-            async with self._pool.acquire() as conn:
-                # ``start_time`` is supported alongside a terminal update for defensive
-                # callers; today no caller exercises this.
-                if start_time is not None:
-                    result = await conn.execute(
-                        """
-                        UPDATE checker_executions
-                        SET status = $1, start_time = $2, end_time = NOW(), duration_ms = $3,
-                            response_json = $4::json, error_message = $5, output_metadata = $6::jsonb
-                        WHERE execution_id = $7
-                        """,
-                        status,
-                        start_time,
-                        duration_ms or 0,
-                        json.dumps(response_json) if response_json is not None else "{}",
-                        error_message,
-                        json.dumps(output_metadata) if output_metadata is not None else None,
-                        execution_id,
-                    )
-                else:
-                    result = await conn.execute(
-                        """
-                        UPDATE checker_executions
-                        SET status = $1, end_time = NOW(), duration_ms = $2,
-                            response_json = $3::json, error_message = $4, output_metadata = $5::jsonb
-                        WHERE execution_id = $6
-                        """,
-                        status,
-                        duration_ms or 0,
-                        json.dumps(response_json) if response_json is not None else "{}",
-                        error_message,
-                        json.dumps(output_metadata) if output_metadata is not None else None,
-                        execution_id,
-                    )
-            return _command_tag_rowcount(result) > 0
-
-        # Partial update path: only refine columns that were actually provided. Used by
-        # ``record.queued()`` / ``record.dispatched()`` (status-only) and
-        # ``record.accepted()`` (status + start_time) — both of which must NOT clobber
-        # ``end_time`` / ``response_json`` / ``duration_ms``.
-        set_clauses: list[str] = []
-        params: list[Any] = []
-        if status is not None:
-            params.append(status)
-            set_clauses.append(f"status = ${len(params)}")
-        if start_time is not None:
-            params.append(start_time)
-            set_clauses.append(f"start_time = ${len(params)}")
-        if duration_ms is not None:
-            params.append(duration_ms)
-            set_clauses.append(f"duration_ms = ${len(params)}")
-        if response_json is not None:
-            params.append(json.dumps(response_json))
-            set_clauses.append(f"response_json = ${len(params)}::json")
-        if error_message is not None:
-            params.append(error_message)
-            set_clauses.append(f"error_message = ${len(params)}")
-        if output_metadata is not None:
-            params.append(json.dumps(output_metadata))
-            set_clauses.append(f"output_metadata = ${len(params)}::jsonb")
-
-        if not set_clauses:
-            logger.debug("update_checker_execution called with no fields for execution_id=%s; no-op", execution_id)
-            return True
-
-        params.append(execution_id)
-        query = f"UPDATE checker_executions SET {', '.join(set_clauses)} WHERE execution_id = ${len(params)}"
         async with self._pool.acquire() as conn:
-            result = await conn.execute(query, *params)
-        return _command_tag_rowcount(result) > 0
+            return await orchestration.update_checker_execution(
+                conn,
+                execution_id,
+                status=status,
+                request_json=request_json,
+                response_json=response_json,
+                duration_ms=duration_ms,
+                error_message=error_message,
+                output_metadata=output_metadata,
+                start_time=start_time,
+            )
+
+    async def mark_checker_executions_in_progress(
+        self, execution_ids: list[int], start_time: datetime
+    ) -> list[dict[str, Any]]:
+        """Record observed claims on many jobs in one write, returning the ones that had already finished.
+
+        Raises ``PoolUnavailableError`` when the pool is unavailable, so an empty result always means every claim was
+        recorded rather than that we failed to write. That distinction is the whole point here: the caller treats an
+        absent id as still running, so a silent failure would have it start a budget clock on a finished job.
+        """
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for mark_checker_executions_in_progress")
+        if not execution_ids:
+            return []
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.mark_checker_executions_in_progress(conn, execution_ids, start_time)
+
+    # =========================================================================
+    # Checker job coordination
+    # =========================================================================
+
+    async def claim_next_checker_executions(
+        self,
+        checker_name: str,
+        claimed_by: str,
+        lease_seconds: float,
+        limit: int,
+        version: str | None = None,
+        commit_sha: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Claim up to ``limit`` of the oldest unstarted jobs for one checker. Empty means there is nothing waiting.
+
+        ``version`` / ``commit_sha`` are the claiming pod's build, stamped onto each claimed row; ``None`` leaves the
+        row's value unchanged.
+
+        Raises ``PoolUnavailableError`` when the pool is unavailable, so an empty result always means an empty queue.
+        """
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for claim_next_checker_executions")
+        if limit <= 0:
+            return []
+
+        lease = orchestration.lease_interval(lease_seconds, caller="claim_next_checker_executions")
+        async with self._pool.acquire() as conn:
+            return await orchestration.claim_next_checker_executions(
+                conn, checker_name, claimed_by, lease, limit, version=version, commit_sha=commit_sha
+            )
+
+    async def requeue_expired_checker_executions(self, limit: int) -> list[dict[str, Any]]:
+        """Return jobs whose owner stopped renewing to the queue, so somebody else can pick them up."""
+        if not self._pool:
+            logger.debug("asyncpg pool not available, skipping requeue_expired_checker_executions")
+            return []
+        if limit <= 0:
+            return []
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.requeue_expired_checker_executions(conn, limit)
+
+    async def heartbeat_checker_execution(
+        self,
+        execution_id: int,
+        claimed_by: str,
+        lease_seconds: float,
+    ) -> dict[str, Any] | None:
+        """Extend the owner's lease, returning the job's current control state.
+
+        Returns ``None`` when the caller no longer owns the row, which is the only signal a superseded pod gets that
+        it should abandon its work. Callers must treat that as terminal for their attempt rather than retrying.
+        """
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for heartbeat_checker_execution")
+
+        lease = orchestration.lease_interval(lease_seconds, caller="heartbeat_checker_execution")
+        async with self._pool.acquire() as conn:
+            return await orchestration.heartbeat_checker_execution(conn, execution_id, claimed_by, lease)
+
+    async def complete_checker_execution(
+        self,
+        execution_id: int,
+        claimed_by: str,
+        status: str,
+        response_json: dict[str, Any] | None = None,
+        duration_ms: int | None = None,
+        error_message: str | None = None,
+        output_metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Write the owner's terminal state for a job. Returns ``False`` when the caller no longer owns the row."""
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for complete_checker_execution")
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.complete_checker_execution(
+                conn,
+                execution_id,
+                claimed_by,
+                status,
+                response_json=response_json,
+                duration_ms=duration_ms,
+                error_message=error_message,
+                output_metadata=output_metadata,
+            )
+
+    async def request_checker_execution_cancel(self, execution_id: int) -> bool:
+        """Ask whichever pod owns this job to stop. Returns ``False`` when the job already reached a terminal state."""
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for request_checker_execution_cancel")
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.request_checker_execution_cancel(conn, execution_id)
+
+    async def get_checker_execution_states(self, execution_ids: list[int]) -> list[dict[str, Any]]:
+        """Read the coordination state of many jobs in one query.
+
+        Raises ``PoolUnavailableError`` when the pool is unavailable, so an empty result always means the ids matched
+        no rows rather than that we failed to look.
+        """
+        if not self._pool:
+            raise PoolUnavailableError("asyncpg pool not available for get_checker_execution_states")
+        if not execution_ids:
+            return []
+
+        async with self._pool.acquire() as conn:
+            return await orchestration.get_checker_execution_states(conn, execution_ids)
 
     async def record_client(
         self, ip_address: str, name: str | None = None, description: str | None = None
@@ -392,18 +456,4 @@ class DatabaseService:
             return None
 
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO clients (ip_address, name, description)
-                VALUES ($1::inet, $2, $3)
-                ON CONFLICT (ip_address) DO UPDATE SET
-                    name = COALESCE(EXCLUDED.name, clients.name),
-                    description = COALESCE(EXCLUDED.description, clients.description)
-                RETURNING client_id, ip_address, name, description
-                """,
-                ip_address,
-                name,
-                description,
-            )
-
-        return dict(row) if row else None
+            return await orchestration.record_client(conn, ip_address, name=name, description=description)

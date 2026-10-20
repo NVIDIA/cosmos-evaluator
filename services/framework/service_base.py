@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
-
 from abc import ABC, abstractmethod
 import logging
 from pathlib import Path

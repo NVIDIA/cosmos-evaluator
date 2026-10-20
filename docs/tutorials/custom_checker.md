@@ -255,8 +255,6 @@ if __name__ == "__main__":
 **`checks/brightness/BUILD.bazel`**:
 
 ```python
-load("@pypi//:requirements.bzl", "requirement")
-
 py_library(
     name = "brightness_processor",
     srcs = ["brightness_processor.py"],
@@ -264,7 +262,7 @@ py_library(
     deps = [
         "//checks/utils:video",
         "@opencv_python_headless",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -500,13 +498,11 @@ if __name__ == "__main__":
 **`services/brightness/BUILD.bazel`**:
 
 ```python
-load("@pypi//:requirements.bzl", "requirement")
-
 py_library(
     name = "models",
     srcs = ["models.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("pydantic")],
+    deps = ["@pypi//pydantic"],
 )
 
 py_library(
@@ -526,7 +522,7 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "//services:settings_base",
-        requirement("pydantic-settings"),
+        "@pypi//pydantic_settings",
     ],
 )
 
@@ -539,7 +535,7 @@ py_library(
         ":service",
         ":settings",
         "//services/framework/response_formatters:json_response_formatter",
-        requirement("fastapi"),
+        "@pypi//fastapi",
     ],
 )
 
@@ -548,7 +544,7 @@ py_binary(
     srcs = ["rest_api.py"],
     deps = [
         ":rest_api_common",
-        requirement("uvicorn"),
+        "@pypi//uvicorn",
     ],
 )
 ```
@@ -676,16 +672,14 @@ class TestBrightnessProcessor:
 **`checks/brightness/tests/BUILD.bazel`**:
 
 ```python
-load("@pypi//:requirements.bzl", "requirement")
-
 py_test(
     name = "brightness_processor_test",
     srcs = ["brightness_processor_test.py"],
     deps = [
         "//checks/brightness:brightness_processor",
         "//checks/utils:video",
-        requirement("numpy"),
-        requirement("pytest"),
+        "@pypi//numpy",
+        "@pypi//pytest",
     ],
 )
 ```

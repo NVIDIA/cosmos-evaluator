@@ -24,7 +24,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from checks.utils.video import VideoWriter, get_h264_ffmpeg_args, get_video_frame_count, read_video_frame
+from checks.utils.video import SequentialFrameReader, VideoWriter, get_video_encode_args, get_video_frame_count
 
 
 class OverlayVideoHelper:
@@ -53,6 +53,9 @@ class OverlayVideoHelper:
         self.original_video_path: str | None = None
         self.total_frames: int = 0
         self.video_output_path: Path | None = None
+        # Forward-only cursor over the source video. Overlay callers walk frames in order, so one long-lived decode
+        # replaces the per-frame ffprobe + decode-from-zero that made a full pass quadratic.
+        self.frame_reader: SequentialFrameReader | None = None
 
         # Video properties
         self.frame_width: int | None = None
@@ -75,6 +78,11 @@ class OverlayVideoHelper:
                 self.logger.error("Failed to open video: %s", video_path)
                 return False
 
+            # Replace any reader left over from a previous initialization so its ffmpeg child does not linger.
+            if self.frame_reader is not None:
+                self.frame_reader.close()
+            self.frame_reader = SequentialFrameReader(video_path)
+
             self.frame_width = target_width
             self.frame_height = target_height
             self.fps = fps
@@ -85,7 +93,7 @@ class OverlayVideoHelper:
                 fps=self.fps,
                 frame_width=self.frame_width,
                 frame_height=self.frame_height,
-                ffmpeg_args=get_h264_ffmpeg_args(include_audio=True),
+                ffmpeg_args=get_video_encode_args(),
             )
             if not self.video_writer.open():
                 self.logger.error("Failed to create video writer: %s", self.video_output_path)
@@ -101,8 +109,8 @@ class OverlayVideoHelper:
         return self.total_frames
 
     def get_original_frame(self, frame_idx: int) -> np.ndarray:
-        if self.original_video_path is not None:
-            original_frame = read_video_frame(self.original_video_path, frame_idx)
+        if self.frame_reader is not None:
+            original_frame = self.frame_reader.read(frame_idx)
             if original_frame is not None:
                 base_image = cv2.cvtColor(original_frame, cv2.COLOR_BGR2RGB)
                 assert self.frame_width is not None and self.frame_height is not None
@@ -202,5 +210,9 @@ class OverlayVideoHelper:
             return False
 
     def release(self) -> None:
+        """Finalize the output video and terminate the source decoder. Idempotent; call from a ``finally``."""
+        if self.frame_reader is not None:
+            self.frame_reader.close()
+            self.frame_reader = None
         if self.video_writer:
             self.video_writer.release()

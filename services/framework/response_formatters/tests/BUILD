@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
@@ -22,20 +21,8 @@ py_test(
     deps = [
         "//services/framework/protocols:response_formatter",
         "//services/framework/response_formatters:json_response_formatter",
-        requirement("fastapi"),
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
-    ],
-)
-
-py_test(
-    name = "streaming_response_formatter_test",
-    srcs = ["streaming_response_formatter_test.py"],
-    deps = [
-        "//services/framework/protocols:response_formatter",
-        "//services/framework/response_formatters:streaming_response_formatter",
-        requirement("fastapi"),
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
+        "@pypi//fastapi",
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
     ],
 )

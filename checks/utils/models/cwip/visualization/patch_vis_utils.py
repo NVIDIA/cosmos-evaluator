@@ -150,27 +150,6 @@ def mask_excluded_classes_for_argmax(
     return masked
 
 
-def apply_logits_activation(logits: torch.Tensor, activation: str = "sigmoid") -> torch.Tensor:
-    """
-    Apply activation function to convert logits to probabilities.
-
-    Args:
-        logits: Raw logits tensor of shape (B, C, H, W) or (B, C).
-        activation: Activation function to apply:
-            - 'sigmoid': Independent per-class probabilities (multi-label)
-            - 'softmax': Mutually exclusive class probabilities (single-label)
-
-    Returns:
-        Probabilities tensor of same shape as logits.
-    """
-    if activation == "sigmoid":
-        return torch.sigmoid(logits)
-    elif activation == "softmax":
-        return torch.softmax(logits, dim=1)
-    else:
-        raise ValueError(f"activation must be 'sigmoid' or 'softmax', got '{activation}'")
-
-
 # Canonical default: ``MATCH + EXTRA + WRONG`` — the three classes that all say "the model thinks an object is here".
 # ``MATCH`` ("object that's also in the world frame") and ``EXTRA`` ("object the model detected that's NOT in the world
 # frame") are the two presence classes for ground-truth-vs-detection alignment; ``WRONG`` ("model detected an object
@@ -178,7 +157,7 @@ def apply_logits_activation(logits: torch.Tensor, activation: str = "sigmoid") -
 # confused, not the similarity head. ``DONT_CARE`` (background) and ``MISSING`` ("model thinks NOTHING is here, but the
 # world says something should be") are deliberately excluded — they are the two non-presence classes.
 #
-# Lives here (not on ``CWIPInference``) so the visualisation module — which is the primary consumer — can reference it
+# Lives here (not on ``CWIPInference``) so the visualization module — which is the primary consumer — can reference it
 # without dragging in the heavy ``cwip.py`` import (which itself depends on this module, creating a runtime circular
 # import when invoked from unit tests that don't have ``cwip`` in their runfiles). ``CWIPInference`` re-exports the
 # symbol as a class attribute for back-compat with existing callers.
@@ -201,7 +180,7 @@ def compute_patch_similarity_class_mask(
 
     Builds a per-pixel mask over the user-selected ``similarity_classes``. The default — ``MATCH + EXTRA + WRONG`` (see
     :data:`DEFAULT_PATCH_SIMILARITY_MASK_CLASSES`) — is the canonical "the model thinks an object is here" presence mask
-    used by the 3x3-with-mask-trio visualisation row-3 and most downstream Cosmos Evaluator checks. All three classes
+    used by the 3x3-with-mask-trio visualization row-3 and most downstream Cosmos Evaluator checks. All three classes
     are model-presence signals:
 
     * ``MATCH`` (index 1) — model detected an object that's also in the world frame.
@@ -232,7 +211,7 @@ def compute_patch_similarity_class_mask(
     ``checks/objects/single_view/``) can gate their type-head consumers by similarity-head confidence without
     re-deriving the indices.
 
-    The function lives in ``patch_vis_utils`` (not ``cwip.py``) so that visualisation code — the primary consumer — can
+    The function lives in ``patch_vis_utils`` (not ``cwip.py``) so that visualization code — the primary consumer — can
     call it without dragging in the heavy ``cwip`` module (which itself imports this module, creating a runtime circular
     import when invoked from unit tests that don't carry ``cwip`` in their runfiles).
     :class:`~checks.utils.models.cwip.cwip.CWIPInference` re-exports this function as a ``@staticmethod`` (and the
@@ -259,7 +238,8 @@ def compute_patch_similarity_class_mask(
             mask is almost always a bug); duplicates raise (they would silently inflate the ``"sum"`` mask before the
             ``clamp(0, 1)`` and almost always indicate a programming error). Defaults to
             :data:`DEFAULT_PATCH_SIMILARITY_MASK_CLASSES` for the legacy "object-presence" semantics.
-        activation: Activation passed to :func:`apply_logits_activation`. Applied to BOTH heads for consistency.
+        activation: Activation passed to :func:`metrics_utils.apply_logits_activation`. Applied to BOTH heads for
+            consistency.
             ``"sigmoid"`` (default) treats the heads as multi-label (the standard CWIP setting); ``"softmax"`` treats
             them as single-label. Ignored when ``mask_mode='max'`` because ``argmax`` is invariant to monotonic
             per-class activations.
@@ -275,7 +255,7 @@ def compute_patch_similarity_class_mask(
             * ``"sum"`` (legacy): soft mask ``clamp(sum_{c in similarity_classes} P(c), 0, 1)``. Preserves per-pixel
               similarity-head confidence as a ``[0, 1]`` opacity. Sigmoid sums can exceed 1 trivially; the clamp keeps
               the result a valid mask. ``activation`` selects sigmoid (multi-label) vs softmax (single-label) for
-              ``P(c)``. Use this when a visualisation wants per-pixel opacity tied to similarity confidence rather than
+              ``P(c)``. Use this when a visualization wants per-pixel opacity tied to similarity confidence rather than
               a strict 0/1 select.
 
     Returns:
@@ -291,7 +271,7 @@ def compute_patch_similarity_class_mask(
         **NumPy interop with bfloat16/float16.** The returned tensor preserves the input dtype. Validation / inference
         frequently runs in mixed precision (``bfloat16``), so the mask comes back as ``bfloat16`` — and
         ``Tensor.numpy()`` rejects ``bfloat16`` with ``TypeError: Got unsupported ScalarType BFloat16``. Downstream
-        consumers (visualisation, the Cosmos Evaluator checks under ``checks/objects/single_view/``, anything else
+        consumers (visualization, the Cosmos Evaluator checks under ``checks/objects/single_view/``, anything else
         that needs a NumPy view) MUST upcast first::
 
             mask.detach().float().cpu().numpy()   # safe for any input dtype
@@ -332,7 +312,7 @@ def compute_patch_similarity_class_mask(
         )
 
     if mask_mode == "sum":
-        sim_probabilities = apply_logits_activation(patch_similarity_logits, activation=activation)
+        sim_probabilities = metrics_utils.apply_logits_activation(patch_similarity_logits, activation=activation)
         mask = sim_probabilities[:, indices].sum(dim=1).clamp(0.0, 1.0)
     else:  # "max"
         # ``argmax`` is invariant to monotonic per-class activations (sigmoid / softmax don't reorder per-pixel class
@@ -358,7 +338,7 @@ def compute_patch_similarity_class_mask(
             f"match patch_similarity_logits spatial shape "
             f"{tuple(patch_similarity_logits.shape[2:])}."
         )
-    type_probabilities = apply_logits_activation(patch_type_logits, activation=activation)
+    type_probabilities = metrics_utils.apply_logits_activation(patch_type_logits, activation=activation)
     # ``"sum"``: scalar opacity in ``[0, 1]`` -> soft scaling.
     # ``"max"``: 0/1 binary mask -> multiplication selects / zeros pixels
     # (matches the "non-zero ⇒ keep as 1" gating semantics requested by
@@ -526,7 +506,7 @@ def _create_detailed_similarity_visualization(
     if patch_similarity_logits.dtype == torch.bfloat16:
         patch_similarity_logits = patch_similarity_logits.to(torch.float32)
 
-    probabilities = apply_logits_activation(
+    probabilities = metrics_utils.apply_logits_activation(
         patch_similarity_logits, activation=activation
     )  # (B, num_classes, H, W) - GPU
 
@@ -640,9 +620,12 @@ def _create_detailed_similarity_visualization(
             argmax_rgb.permute(0, 3, 1, 2), size=(frame_height, frame_width), mode="nearest"
         ).permute(0, 2, 3, 1)
 
-        # Create overlay: blend camera frame with prediction (GPU)
-        overlay = 0.7 * chunk_camera + 0.3 * pred_rgb_resized
-        overlay = torch.clamp(overlay, 0, 1)
+        # Create overlay: blend prediction over camera only for foreground pixels (non-black color).
+        # DONT_CARE (background) is black (0,0,0); blending it unconditionally would darken
+        # background regions to 0.7×camera. Show camera unchanged where prediction color is zero.
+        fg_mask = pred_rgb_resized.sum(dim=-1, keepdim=True) > 1e-6  # (T, H, W, 1)
+        blended = torch.clamp(0.7 * chunk_camera + 0.3 * pred_rgb_resized, 0, 1)
+        overlay = torch.where(fg_mask, blended, chunk_camera)
 
         # Stream chunk back to CPU buffers immediately so the GPU allocator can reuse this memory for the next chunk.
         overlay_video[chunk_start:chunk_end] = overlay.detach().cpu().numpy()
@@ -771,7 +754,7 @@ def _create_detailed_type_visualization(
     if patch_type_logits.dtype == torch.bfloat16:
         patch_type_logits = patch_type_logits.to(torch.float32)
 
-    type_probabilities = apply_logits_activation(
+    type_probabilities = metrics_utils.apply_logits_activation(
         patch_type_logits, activation=activation
     )  # (B, num_classes, H, W) - GPU
 
@@ -882,9 +865,11 @@ def _create_detailed_type_visualization(
             argmax_rgb.permute(0, 3, 1, 2), size=(frame_height, frame_width), mode="nearest"
         ).permute(0, 2, 3, 1)
 
-        # Create overlay: blend camera frame with prediction (GPU)
-        overlay = 0.7 * chunk_camera + 0.3 * type_rgb_resized
-        overlay = torch.clamp(overlay, 0, 1)
+        # Blend only foreground pixels (non-black color). BACKGROUND is black (0,0,0);
+        # blending it unconditionally would darken background regions to 0.7×camera.
+        fg_mask = type_rgb_resized.sum(dim=-1, keepdim=True) > 1e-6  # (T, H, W, 1)
+        blended = torch.clamp(0.7 * chunk_camera + 0.3 * type_rgb_resized, 0, 1)
+        overlay = torch.where(fg_mask, blended, chunk_camera)
 
         # Stream chunk back to CPU buffers immediately to release GPU memory.
         overlay_video[chunk_start:chunk_end] = overlay.detach().cpu().numpy()
@@ -984,6 +969,89 @@ def _create_detailed_type_visualization(
     logger.info("GPU memory cleared after detailed patch type visualization video creation")
 
 
+def _render_class_overlay_video(
+    camera_frames: np.ndarray,
+    pred_class_indices: torch.Tensor,
+    pred_probabilities: torch.Tensor,
+    class_colors_tensor: torch.Tensor,
+    num_frames: int,
+    frame_width: int,
+    frame_height: int,
+    chunk_size: int,
+    *,
+    overlay_label: str,
+    progress_desc: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Colorize per-pixel class predictions and blend them over the camera frames, in memory-bounded chunks.
+
+    Shared by the similarity and object-type columns of :func:`create_combined_patch_visualization`, which run the
+    identical pipeline: look up a per-class RGB color, scale it by the per-pixel confidence, nearest-resize to the
+    camera resolution, and alpha-blend ``0.7 * camera + 0.3 * prediction``.
+
+    Args:
+        camera_frames: ``(>=num_frames, H, W, 3)`` float ``[0, 1]`` camera frames at display resolution.
+        pred_class_indices: ``(>=num_frames, H', W')`` integer class indices (argmax output), on any device.
+        pred_probabilities: ``(>=num_frames, H', W')`` per-pixel confidence in ``[0, 1]`` for the predicted class.
+        class_colors_tensor: ``(num_classes, 3)`` RGB colors indexed by class id.
+        num_frames: Number of leading frames to render. The prediction/camera tensors may be longer (e.g. when
+            ``pred_class_indices`` was not subset alongside the frame selection); only the first ``num_frames`` are
+            used, matching the legacy behavior that bounded the loop by ``probabilities.shape[0]``.
+        frame_width: Target width (camera resolution) for the resized prediction.
+        frame_height: Target height (camera resolution) for the resized prediction.
+        chunk_size: Number of frames to colorize per chunk (bounds peak memory at native resolution).
+        overlay_label: Top-right text label drawn on the returned overlay video (e.g. ``"Similarity"``).
+        progress_desc: tqdm description for the per-chunk progress bar (rank-0 only under distributed).
+
+    Returns:
+        ``(prediction_video, overlay_video)`` — both ``(num_frames, frame_height, frame_width, 3)`` float ``[0, 1]``.
+        ``prediction_video`` is the colorized prediction; ``overlay_video`` is the camera/prediction blend with
+        ``overlay_label`` drawn on it.
+    """
+    prediction_video = np.zeros((num_frames, frame_height, frame_width, 3), dtype=np.float32)
+    overlay_video = np.zeros((num_frames, frame_height, frame_width, 3), dtype=np.float32)
+
+    chunk_ranges = list(range(0, num_frames, chunk_size))
+    show_progress = (not dist.is_initialized()) or dist.get_rank() == 0
+    progress_bar = tqdm(chunk_ranges, desc=progress_desc, unit="chunk") if show_progress else None
+
+    for chunk_start in chunk_ranges:
+        chunk_end = min(chunk_start + chunk_size, num_frames)
+        chunk_frames = chunk_end - chunk_start
+        if progress_bar is not None:
+            progress_bar.set_description(f"{progress_desc} {chunk_start}-{chunk_end}")
+            progress_bar.update(1)
+
+        chunk_camera = camera_frames[chunk_start:chunk_end]
+        chunk_indices = pred_class_indices[chunk_start:chunk_end]  # (chunk, H', W')
+        chunk_probs = pred_probabilities[chunk_start:chunk_end]  # (chunk, H', W')
+
+        # (chunk, H', W', 3) per-pixel color, scaled by confidence, on the color tensor's device.
+        rgb_colors = class_colors_tensor[chunk_indices]
+        probs_expanded = chunk_probs.unsqueeze(-1).expand(-1, -1, -1, 3).to(rgb_colors.device)
+        combined_rgb = rgb_colors * probs_expanded
+
+        for i in range(chunk_frames):
+            rgb_prediction = combined_rgb[i].detach().cpu().numpy()
+            rgb_prediction_resized = cv2.resize(
+                rgb_prediction, (frame_width, frame_height), interpolation=cv2.INTER_NEAREST
+            )
+            # Only blend the prediction over pixels with non-black color (non-background classes).
+            # DONT_CARE (background) is mapped to black (0,0,0); blending it in would darken those
+            # regions to 0.7×camera, making background appear darker than the original frame.
+            fg_mask = rgb_prediction_resized.sum(axis=-1, keepdims=True) > 1e-6  # (H, W, 1)
+            blended = np.clip(0.7 * chunk_camera[i] + 0.3 * rgb_prediction_resized, 0, 1)
+            overlay = np.where(fg_mask, blended, chunk_camera[i])
+            frame_idx = chunk_start + i
+            prediction_video[frame_idx] = rgb_prediction_resized
+            overlay_video[frame_idx] = overlay
+
+    if progress_bar is not None:
+        progress_bar.close()
+
+    overlay_video = _add_label_overlay(overlay_video, overlay_label)
+    return prediction_video, overlay_video
+
+
 def create_combined_patch_visualization(
     output_batch: dict[str, torch.Tensor],
     data_batch: dict[str, torch.Tensor],
@@ -994,6 +1062,8 @@ def create_combined_patch_visualization(
     frame_indices: torch.Tensor | None = None,
     object_type_class_mapping: type[class_mapping_module.ObjectTypeClassMapping] | str | None = None,
     activation: str = "sigmoid",
+    presence_mask: torch.Tensor | np.ndarray | None = None,
+    presence_label: str | None = None,
 ) -> None:
     """
     Create a combined patch visualization tiled video.
@@ -1035,6 +1105,11 @@ def create_combined_patch_visualization(
                                    mapping class. Required for correct color rendering when model class indices don't
                                    match ObjectType values.
         activation: Activation function for converting logits to probabilities ('sigmoid' or 'softmax').
+        presence_mask: Optional ``(N, h, w)`` 0/1 mask (one per frame, before any ``frame_indices`` selection) to use
+                       for the row-3 trio instead of the soft similarity mask, e.g. the static object check's presence
+                       mask for a given presence source. The trio's labels then read "Presence Mask (<presence_label>)",
+                       "Cam x Presence", and "Type x Presence".
+        presence_label: Text naming ``presence_mask`` in the row-3 labels (e.g. ``"presence_source=union"``).
     """
     # Resolve string mapping to class
     if isinstance(object_type_class_mapping, str):
@@ -1043,6 +1118,12 @@ def create_combined_patch_visualization(
     # line ~870 below). The row-3 mask trio is only meaningful for real similarity heads —
     # ``MATCH`` and ``EXTRA`` are not class indices in any other head.
     similarity_logits_present = output_batch.get("patch_similarity_logits") is not None
+    # Camera-only / any type-only call has no real similarity head. Without it the "Similarity"
+    # column below is just the type logits rendered with the wrong (similarity) colormap under a
+    # misleading label (and the mask trio is already skipped). In that case render a compact
+    # type-only layout (object-type overlay + prediction) and drop both the bogus similarity
+    # column and the meaningless all-black world row.
+    type_only_layout = (not similarity_logits_present) and (output_batch.get("patch_type_logits") is not None)
     # Extract pre-computed results from CWIP model (already selected above if frame_indices provided)
     pred_class_indices = patch_results["pred_class_indices"].cpu()  # (B, H, W)
     pred_probabilities = patch_results["pred_probabilities"].cpu()  # (B, H, W)
@@ -1084,98 +1165,35 @@ def create_combined_patch_visualization(
         assert patch_similarity_logits_full is not None, "no patch logits available in output_batch"
         patch_similarity_logits = patch_similarity_logits_full.cpu()
 
-    # Compute probabilities from logits (moved here after patch_similarity_logits is assigned)
-    probabilities = apply_logits_activation(patch_similarity_logits, activation=activation)
-
     # Add text overlays showing class percentages
     camera_frames_with_text = _add_patch_text_overlays(camera_frames, patch_results, 0, "camera")
     world_frames_with_text = _add_patch_text_overlays(world_frames, patch_results, 0, "world")
 
     num_classes = patch_similarity_logits.shape[1]
 
-    # Process the single video sequence
-    # camera_frames: (T, C, H, W) - full video
-    # world_frames: (T, C, H, W) - full video
-    # probabilities: (T, num_classes, H, W) - full video
-
     # Process frames in chunks to avoid memory issues
-    num_frames = probabilities.shape[0]
+    num_frames = patch_similarity_logits.shape[0]
     chunk_size = 64  # Process 64 frames at a time
 
     # Pre-allocate arrays for the final results using original frame dimensions
     frame_height, frame_width = camera_frames.shape[1], camera_frames.shape[2]
-    rgb_predictions_video = np.zeros((num_frames, frame_height, frame_width, 3), dtype=np.float32)
-    overlays_video = np.zeros((num_frames, frame_height, frame_width, 3), dtype=np.float32)
-
-    # Convert class colors to tensor once
-    similarity_colors_tensor = _get_similarity_colors_tensor(num_classes)  # (num_classes, 3)
-
-    # Get GPU rank for progress bar
-    if dist.is_initialized():
-        rank = dist.get_rank()
-        # Only show progress bar on rank 0 to avoid clutter
-        if rank == 0:
-            chunk_ranges = list(range(0, num_frames, chunk_size))
-            progress_bar = tqdm(chunk_ranges, desc="Processing video chunks", unit="chunk")
-        else:
-            progress_bar = None
-            chunk_ranges = list(range(0, num_frames, chunk_size))  # Still need to iterate
-    else:
-        rank = 0
-        chunk_ranges = list(range(0, num_frames, chunk_size))
-        progress_bar = tqdm(chunk_ranges, desc="Processing video chunks", unit="chunk")
-
-    for chunk_start in chunk_ranges:
-        chunk_end = min(chunk_start + chunk_size, num_frames)
-        chunk_frames = chunk_end - chunk_start
-
-        # Update progress bar description (only on rank 0)
-        if progress_bar is not None:
-            progress_bar.set_description(f"Processing frames {chunk_start}-{chunk_end}")
-            progress_bar.update(1)
-
-        # Process this chunk of frames using pre-computed results
-        chunk_camera = camera_frames[chunk_start:chunk_end]  # (chunk_frames, H, W, 3)
-        chunk_pred_class_indices = pred_class_indices[chunk_start:chunk_end]  # (chunk_frames, H, W)
-        chunk_pred_probabilities = pred_probabilities[chunk_start:chunk_end]  # (chunk_frames, H, W)
-
-        # Create RGB prediction using advanced indexing for all frames
-        # chunk_pred_class_indices: (chunk_frames, H, W) with values 0 to num_classes-1
-        # similarity_colors_tensor: (num_classes, 3)
-        # This gives us (chunk_frames, H, W, 3) - RGB values for each pixel
-        rgb_colors = similarity_colors_tensor[chunk_pred_class_indices]  # (chunk_frames, H, W, 3)
-
-        # Apply probability as intensity multiplier
-        # chunk_pred_probabilities: (chunk_frames, H, W)
-        # rgb_colors: (chunk_frames, H, W, 3)
-        pred_probabilities_expanded = chunk_pred_probabilities.unsqueeze(-1).expand(
-            -1, -1, -1, 3
-        )  # (chunk_frames, H, W, 3)
-        # Ensure pred_probabilities_expanded is on the same device as rgb_colors
-        pred_probabilities_expanded = pred_probabilities_expanded.to(rgb_colors.device)
-
-        # Element-wise multiplication: (chunk_frames, H, W, 3) * (chunk_frames, H, W, 3) = (chunk_frames, H, W, 3)
-        pred_combined_rgb = rgb_colors * pred_probabilities_expanded  # (chunk_frames, H, W, 3)
-
-        # Resize each frame in the chunk
-        for i in range(chunk_frames):
-            rgb_prediction = pred_combined_rgb[i].detach().cpu().numpy()  # (H, W, 3)
-            rgb_prediction_resized = cv2.resize(
-                rgb_prediction, (frame_width, frame_height), interpolation=cv2.INTER_NEAREST
-            )
-
-            # Create overlay: blend camera frame with prediction
-            overlay = 0.7 * chunk_camera[i] + 0.3 * rgb_prediction_resized
-            overlay = np.clip(overlay, 0, 1)
-
-            # Store in pre-allocated arrays
-            frame_idx = chunk_start + i
-            rgb_predictions_video[frame_idx] = rgb_prediction_resized
-            overlays_video[frame_idx] = overlay
-
-    # Add "Similarity" label to overlay video
-    overlays_video = _add_label_overlay(overlays_video, "Similarity")
-    logger.info("Added 'Similarity' label to overlay video")
+    # The similarity column is skipped entirely in type-only mode (camera-only), so don't render or even allocate its
+    # (potentially multi-GB at native resolution) per-frame buffers.
+    rgb_predictions_video = None
+    overlays_video = None
+    if not type_only_layout:
+        rgb_predictions_video, overlays_video = _render_class_overlay_video(
+            camera_frames,
+            pred_class_indices,
+            pred_probabilities,
+            _get_similarity_colors_tensor(num_classes),
+            num_frames,
+            frame_width,
+            frame_height,
+            chunk_size,
+            overlay_label="Similarity",
+            progress_desc="Processing video chunks",
+        )
 
     # Overall class percentages are already computed and logged above using the CWIP model method
 
@@ -1187,7 +1205,7 @@ def create_combined_patch_visualization(
     if patch_type_logits is not None:
         logger.info("Object type predictions available, creating 2x3 layout with object type column")
         patch_type_logits = patch_type_logits.cpu()  # (B, num_type_classes, H, W)
-        type_probabilities = apply_logits_activation(patch_type_logits, activation=activation)
+        type_probabilities = metrics_utils.apply_logits_activation(patch_type_logits, activation=activation)
 
         # Get object type colors using the canonical colormap for this class mapping
         num_type_classes = patch_type_logits.shape[1]
@@ -1209,58 +1227,23 @@ def create_combined_patch_visualization(
         # Convert to tensor for efficient processing, using class mapping for correct color lookup
         type_colors_tensor = _build_type_colors_tensor(num_type_classes, object_type_class_mapping, device="cpu")
 
-        # Pre-allocate arrays for object type visualizations
-        object_type_overlay_video = np.zeros((num_frames, frame_height, frame_width, 3), dtype=np.float32)
-        object_type_prediction_video = np.zeros((num_frames, frame_height, frame_width, 3), dtype=np.float32)
-
-        # Process object type in chunks (progress bar so it's clear we're not stuck)
-        type_chunk_ranges = list(range(0, num_frames, chunk_size))
-        type_chunk_pbar = (
-            tqdm(type_chunk_ranges, desc="Object type overlay", unit="chunk")
-            if (not dist.is_initialized() or dist.get_rank() == 0)
-            else None
+        object_type_prediction_video, object_type_overlay_video = _render_class_overlay_video(
+            camera_frames,
+            type_pred_class_indices,
+            type_pred_probabilities,
+            type_colors_tensor,
+            num_frames,
+            frame_width,
+            frame_height,
+            chunk_size,
+            overlay_label="Object Type",
+            progress_desc="Object type overlay",
         )
-        for chunk_start in type_chunk_ranges:
-            chunk_end = min(chunk_start + chunk_size, num_frames)
-            chunk_frames = chunk_end - chunk_start
-            if type_chunk_pbar is not None:
-                type_chunk_pbar.set_description(f"Object type overlay {chunk_start}-{chunk_end}")
-                type_chunk_pbar.update(1)
-
-            chunk_camera = camera_frames[chunk_start:chunk_end]
-            chunk_type_pred_class_indices = type_pred_class_indices[chunk_start:chunk_end]
-            chunk_type_pred_probabilities = type_pred_probabilities[chunk_start:chunk_end]
-
-            # Create RGB prediction for object type
-            type_rgb_colors = type_colors_tensor[chunk_type_pred_class_indices]  # (chunk_frames, H, W, 3)
-            type_pred_probabilities_expanded = chunk_type_pred_probabilities.unsqueeze(-1).expand(-1, -1, -1, 3)
-            # Ensure type_pred_probabilities_expanded is on the same device as type_rgb_colors
-            type_pred_probabilities_expanded = type_pred_probabilities_expanded.to(type_rgb_colors.device)
-            type_pred_combined_rgb = type_rgb_colors * type_pred_probabilities_expanded
-
-            # Resize and create overlay for each frame
-            for i in range(chunk_frames):
-                type_rgb_prediction = type_pred_combined_rgb[i].detach().cpu().numpy()
-                type_rgb_prediction_resized = cv2.resize(
-                    type_rgb_prediction, (frame_width, frame_height), interpolation=cv2.INTER_NEAREST
-                )
-
-                # Create overlay: blend camera frame with object type prediction
-                type_overlay = 0.7 * chunk_camera[i] + 0.3 * type_rgb_prediction_resized
-                type_overlay = np.clip(type_overlay, 0, 1)
-
-                frame_idx = chunk_start + i
-                object_type_overlay_video[frame_idx] = type_overlay
-                object_type_prediction_video[frame_idx] = type_rgb_prediction_resized
-
-        # Add "Object Type" label to object type overlay video
-        object_type_overlay_video = _add_label_overlay(object_type_overlay_video, "Object Type")
         logger.info(
             "Object type visualizations created: overlay shape=%s, prediction shape=%s",
             object_type_overlay_video.shape,
             object_type_prediction_video.shape,
         )
-        logger.info("Added 'Object Type' label to overlay video")
 
     # ------------------------------------------------------------------
     # Row 3: per-pixel similarity mask + masked previews.
@@ -1300,11 +1283,21 @@ def create_combined_patch_visualization(
         # pay one extra activation pass over the whole (T, num_classes, H, W) tensor here (the function applies the
         # activation internally), but this is a cheap elementwise op compared to the model forward pass.
         # We use the canonical default ``similarity_classes`` — ``MATCH + EXTRA + WRONG`` (the three "model thinks an
-        # object is here" classes) — implicitly rather than re-stating it, so the visualisation tracks any future change
+        # object is here" classes) — implicitly rather than re-stating it, so the visualization tracks any future change
         # to the canonical default in lockstep.
-        mask_patch = compute_patch_similarity_class_mask(patch_similarity_logits, activation=activation)
-        # No ``patch_type_logits`` passed, so a single mask tensor is returned (not the mask/probs tuple).
-        assert isinstance(mask_patch, torch.Tensor)
+        if presence_mask is not None:
+            # Caller-supplied presence mask (e.g. the static check's, for a chosen presence source) replaces the soft
+            # similarity mask; select the same camera frames as the rest of the layout.
+            mask_patch = torch.as_tensor(presence_mask)
+            if frame_indices is not None:
+                mask_patch = mask_patch[frame_indices[:, 1].cpu()]
+            if mask_patch.shape[0] != num_frames:
+                raise ValueError(f"presence_mask has {mask_patch.shape[0]} frames, expected {num_frames}")
+        else:
+            similarity_mask = compute_patch_similarity_class_mask(patch_similarity_logits, activation=activation)
+            # No ``patch_type_logits`` passed, so a single mask tensor is returned (not the mask/probs tuple).
+            assert isinstance(similarity_mask, torch.Tensor)
+            mask_patch = similarity_mask
         # ``compute_patch_similarity_class_mask`` preserves the input dtype (validated by its unit tests). Validation
         # runs in mixed precision (bfloat16), so the mask comes back as bfloat16 — and ``Tensor.numpy()`` rejects
         # bfloat16 with ``TypeError: Got unsupported ScalarType BFloat16``. The other ``.numpy()`` calls in this
@@ -1320,7 +1313,7 @@ def create_combined_patch_visualization(
         for chunk_start in range(0, num_frames, chunk_size):
             chunk_end = min(chunk_start + chunk_size, num_frames)
             for i in range(chunk_start, chunk_end):
-                # Resize mask to frame resolution. Nearest-neighbour matches the rgb_predictions /
+                # Resize mask to frame resolution. Nearest-neighbor matches the rgb_predictions /
                 # object_type_prediction resize above so the row-3 panels align pixel-perfectly with rows 1 & 2.
                 mask_resized = cv2.resize(
                     mask_patch_np[i],
@@ -1333,9 +1326,14 @@ def create_combined_patch_visualization(
                 camera_masked_video[i] = np.clip(camera_frames[i] * mask_3ch, 0.0, 1.0)
                 object_type_masked_prediction_video[i] = np.clip(object_type_prediction_video[i] * mask_3ch, 0.0, 1.0)
 
-        similarity_mask_video = _add_label_overlay(similarity_mask_video, "Similarity Mask")
-        camera_masked_video = _add_label_overlay(camera_masked_video, "Cam x Mask")
-        object_type_masked_prediction_video = _add_label_overlay(object_type_masked_prediction_video, "Type x Mask")
+        if presence_mask is not None:
+            mask_label = f"Presence Mask ({presence_label})" if presence_label else "Presence Mask"
+            cam_label, type_label = "Cam x Presence", "Type x Presence"
+        else:
+            mask_label, cam_label, type_label = "Similarity Mask", "Cam x Mask", "Type x Mask"
+        similarity_mask_video = _add_label_overlay(similarity_mask_video, mask_label)
+        camera_masked_video = _add_label_overlay(camera_masked_video, cam_label)
+        object_type_masked_prediction_video = _add_label_overlay(object_type_masked_prediction_video, type_label)
         logger.info("Row-3 mask trio built — similarity mask, camera x mask, object-type x mask")
     elif object_type_prediction_video is not None and not similarity_logits_present:
         logger.info(
@@ -1348,11 +1346,40 @@ def create_combined_patch_visualization(
     video_path = os.path.join(output_dir, f"combined_patch_vis_iter_{iteration:06d}.mp4")
 
     # Call the consolidated function to create tiled video
-    if object_type_overlay_video is not None:
+    if type_only_layout and object_type_overlay_video is not None:
+        # Camera-only / type-only: no similarity head, so drop both the bogus similarity column and the
+        # all-black world row. Render a 2x2 with the camera as a per-row reference (16:9-friendly on screen):
+        #   Row 1: camera | camera+object-type overlay
+        #   Row 2: camera | object-type prediction (type mask)
+        assert object_type_prediction_video is not None
+        logger.info("Creating 2x2 type-only combined_patch_vis (camera-only: no similarity column)")
+        logger.info(
+            "[PATCH_VIS] Encoding combined_patch_vis 2x2 type-only (%s frames) -> %s",
+            num_frames,
+            video_path,
+        )
+        camera_labeled = image_video_utils.to_uint8(_add_label_overlay(camera_frames, "Camera"))
+        overlay_u8 = image_video_utils.to_uint8(object_type_overlay_video)
+        type_mask_u8 = image_video_utils.to_uint8(_add_label_overlay(object_type_prediction_video, "Type Mask"))
+        type_only_tiles = [camera_labeled, overlay_u8, camera_labeled, type_mask_u8]
+        image_video_utils.write_tiled_video(
+            type_only_tiles,
+            2,
+            2,
+            num_frames,
+            frame_height,
+            frame_width,
+            video_path,
+            camera_fps,
+            use_gpu=use_gpu_encoding,
+        )
+    elif object_type_overlay_video is not None:
         # 2x3 (or 3x3 with mask trio, when row-3 was built) layout with object type predictions.
         # Row 1: camera w/ text   | similarity overlay     | object-type overlay
         # Row 2: world w/ text    | similarity prediction  | object-type prediction
         # Row 3 (when present):   camera x mask | similarity mask | object-type x mask
+        # Reached only when not type_only_layout, so the similarity column was rendered above.
+        assert overlays_video is not None and rgb_predictions_video is not None
         layout_label = "3x3 with mask trio" if similarity_mask_video is not None else "2x3"
         logger.info("Creating %s tiled video with object type predictions", layout_label)
         logger.info(
@@ -1381,6 +1408,8 @@ def create_combined_patch_visualization(
         # 2x2 layout without object type predictions (original layout)
         # Row 1: camera with text, similarity overlay
         # Row 2: world with text, similarity prediction
+        # Reached only when not type_only_layout, so the similarity column was rendered above.
+        assert overlays_video is not None and rgb_predictions_video is not None
         logger.info("Creating 2x2 tiled video (no object type predictions)")
         logger.info(
             "[PATCH_VIS] Encoding combined_patch_vis 2x2 (%s frames) -> %s",
@@ -1400,23 +1429,31 @@ def create_combined_patch_visualization(
 
     logger.info("Combined patch visualization video saved to: %s", video_path)
 
-    # Create radial class percentage plot
-    if "per_frame_class_percentages" in patch_results:
-        radial_plot_path = os.path.join(output_dir, f"class_percentage_radial_iter_{iteration:06d}.png")
-        basic_vis_utils.create_radial_class_percentage_plot(
-            cast(dict[Any, Any], patch_results["per_frame_class_percentages"]),
-            radial_plot_path,
-            cast(dict[Any, Any] | None, patch_results.get("class_percentages", None)),
-        )
-        logger.info("Radial class percentage plot saved to: %s", radial_plot_path)
+    # The radial class-percentage / pixel-count plots summarize the similarity-branch class
+    # distribution. In camera-only (type-only) mode there is no world input and the similarity
+    # branch never ran, so these plots would be derived from the type logits under similarity
+    # semantics — misleading. Skip them entirely; the object-type distribution is covered by the
+    # detailed object-type visualization.
+    if type_only_layout:
+        logger.info("Skipping radial class-percentage / pixel-count plots (camera-only: no similarity branch)")
+    else:
+        # Create radial class percentage plot
+        if "per_frame_class_percentages" in patch_results:
+            radial_plot_path = os.path.join(output_dir, f"class_percentage_radial_iter_{iteration:06d}.png")
+            basic_vis_utils.create_radial_class_percentage_plot(
+                cast(dict[Any, Any], patch_results["per_frame_class_percentages"]),
+                radial_plot_path,
+                cast(dict[Any, Any] | None, patch_results.get("class_percentages", None)),
+            )
+            logger.info("Radial class percentage plot saved to: %s", radial_plot_path)
 
-    # Create radial class pixel count plot
-    if "per_frame_class_pixel_counts" in patch_results:
-        pixel_radial_plot_path = os.path.join(output_dir, f"class_pixel_count_radial_iter_{iteration:06d}.png")
-        basic_vis_utils.create_radial_class_pixel_count_plot(
-            cast(dict[Any, Any], patch_results["per_frame_class_pixel_counts"]), pixel_radial_plot_path
-        )
-        logger.info("Radial class pixel count plot saved to: %s", pixel_radial_plot_path)
+        # Create radial class pixel count plot
+        if "per_frame_class_pixel_counts" in patch_results:
+            pixel_radial_plot_path = os.path.join(output_dir, f"class_pixel_count_radial_iter_{iteration:06d}.png")
+            basic_vis_utils.create_radial_class_pixel_count_plot(
+                cast(dict[Any, Any], patch_results["per_frame_class_pixel_counts"]), pixel_radial_plot_path
+            )
+            logger.info("Radial class pixel count plot saved to: %s", pixel_radial_plot_path)
 
 
 def _add_probability_map_text_overlays(
@@ -1449,45 +1486,13 @@ def _add_probability_map_text_overlays(
     # Get class name using the class mapping
     class_name = metrics_utils.get_class_name_from_mapping(class_id, class_mapping)
 
-    # Text properties
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.7
-    thickness = 2
-    color = (255, 255, 255)  # White text
-    outline_color = (0, 0, 0)  # Black outline
-
-    # Add text to each frame
+    # Add class name + frame number to each frame's top-right corner.
     for frame_idx in range(len(images_uint8)):
-        frame = images_uint8[frame_idx]
-
-        # Get image dimensions
-        _h, w = frame.shape[:2]
-
-        # Frame number (with offset)
-        frame_num = frame_offset + frame_idx
-        frame_text = f"Frame {frame_num}"
-
-        # Class name
+        frame_text = f"Frame {frame_offset + frame_idx}"
         class_text = f"{class_name} Probability"
-
-        # Position text in top right corner
-        texts = [class_text, frame_text]
-        y_start = 20
-        y_spacing = 20
-
-        # Add class name and frame number
-        for i, text in enumerate(texts):
-            # Get text size for positioning
-            (text_w, _text_h), _baseline = cv2.getTextSize(text, font, font_scale, thickness)
-
-            # Position in top right corner with some margin
-            x = w - text_w - 10
-            y = y_start + i * y_spacing
-
-            # Draw text outline (black)
-            cv2.putText(frame, text, (x, y), font, font_scale, outline_color, thickness + 2)
-            # Draw text (white)
-            cv2.putText(frame, text, (x, y), font, font_scale, color, thickness)
+        image_video_utils.draw_topright_lines(
+            images_uint8[frame_idx], [class_text, frame_text], font_scale=0.7, y_start=20, y_spacing=20
+        )
 
     # Convert back to float [0, 1]
     images_with_text = images_uint8.astype(np.float32) / 255.0
@@ -1512,29 +1517,9 @@ def _add_label_overlay(
     # Convert to uint8 for cv2
     images_uint8 = (images * 255).astype(np.uint8)
 
-    # Text settings - match the settings from _add_patch_text_overlays
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.7
-    thickness = 2
-    color = (255, 255, 255)  # White
-    outline_color = (0, 0, 0)  # Black outline
-
-    # Get text size to position it
-    (text_width, _text_height), _baseline = cv2.getTextSize(label, font, font_scale, thickness)
-
-    # Process each frame
+    # Single top-right label per frame (matches the _add_patch_text_overlays styling).
     for i in range(images_uint8.shape[0]):
-        frame = images_uint8[i]
-        _H, W = frame.shape[:2]
-
-        # Position text in top-right corner (same as _add_patch_text_overlays)
-        x = W - text_width - 10  # Right-aligned with 10px margin
-        y = 20  # Top position
-
-        # Draw text outline (black)
-        cv2.putText(frame, label, (x, y), font, font_scale, outline_color, thickness + 2)
-        # Draw text (white)
-        cv2.putText(frame, label, (x, y), font, font_scale, color, thickness)
+        image_video_utils.draw_topright_lines(images_uint8[i], [label], font_scale=0.7, y_start=20, y_spacing=20)
 
     # Convert back to float [0, 1]
     images_with_label = images_uint8.astype(np.float32) / 255.0
@@ -1589,37 +1574,25 @@ def _add_patch_text_overlays(
         # View type label
         view_text = f"{view_type.capitalize()}"
 
-        # Text properties - increased for better readability
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        font_scale = 0.7  # Increased from 0.5
-        thickness = 2  # Increased from 1
-        color = (255, 255, 255)  # White text
-        outline_color = (0, 0, 0)  # Black outline
-
         # Get image dimensions
         _h, w = frame.shape[:2]
 
-        # Position text in top right corner
-        texts = [view_text, frame_text]
+        # Position view type + frame number in the top right corner.
         y_start = 20
-        y_spacing = 20
+        image_video_utils.draw_topright_lines(
+            frame, [view_text, frame_text], font_scale=0.7, y_start=y_start, y_spacing=20
+        )
 
-        # Add frame number and view type
-        for i, text in enumerate(texts):
-            # Get text size for positioning
-            (text_w, _text_h), _baseline = cv2.getTextSize(text, font, font_scale, thickness)
-
-            # Position in top right corner with some margin
-            x = w - text_w - 10
-            y = y_start + i * y_spacing
-
-            # Draw text outline (black)
-            cv2.putText(frame, text, (x, y), font, font_scale, outline_color, thickness + 2)
-            # Draw text (white)
-            cv2.putText(frame, text, (x, y), font, font_scale, color, thickness)
-
-        # Add class percentages and pixel counts
+        # Add class percentages and pixel counts. These are drawn per-class in the class's own color (not the shared
+        # white top-right style), at non-contiguous y positions keyed by class_id, so they stay a custom loop rather
+        # than using image_video_utils.draw_topright_lines.
         y_start += 60  # Start below frame info
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.7
+        thickness = 2
+        color = (255, 255, 255)  # White text (used for the Total line)
+        outline_color = (0, 0, 0)  # Black outline
+        y_spacing = 20
 
         # Get per-frame pixel counts if available (heterogeneous dict value, not a Tensor)
         per_frame_class_pixel_counts = cast(dict[int, Any], patch_results.get("per_frame_class_pixel_counts", {}))

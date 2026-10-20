@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
-load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_multirun//:defs.bzl", "command")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
@@ -43,9 +41,9 @@ py_library(
     ],
     deps = [
         "//services:settings_base",
-        "//utils:environment",
-        requirement("pydantic"),
-        requirement("pydantic-settings"),
+        "//services/framework:worker_settings",
+        "@pypi//pydantic",
+        "@pypi//pydantic_settings",
     ],
 )
 
@@ -55,7 +53,7 @@ py_library(
     name = "models",
     srcs = ["models.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("pydantic")],
+    deps = ["@pypi//pydantic"],
 )
 
 py_library(
@@ -64,65 +62,51 @@ py_library(
     visibility = ["//services/hallucination/tests:__pkg__"],
     deps = [
         ":models",
+        ":settings",
         "//checks/hallucination:processor",
         "//checks/utils:multistorage",
         "//services/framework:service_base",
-        requirement("pydantic"),
+    ],
+)
+
+# FastAPI app + uvicorn entry point (main). git_sha-free library shared by both binaries below so the deployment
+# binary can reach main() without dragging //utils:git_sha into its runfiles. Gazelle manages its deps.
+py_library(
+    name = "rest_api_common",
+    srcs = ["rest_api_common.py"],
+    data = [":generate_version_txt"],
+    visibility = ["//services/hallucination/tests:__pkg__"],
+    deps = [
+        ":hallucination_service",
+        ":models",
+        ":settings",
+        "//checks/hallucination:processor",
+        "//checks/utils:multistorage",
+        "//services:settings_base",
+        "//services:utils",
+        "//services/framework:checker_app",
+        "//services/framework/protocols:storage_provider",
+        "@pypi//uvicorn",
     ],
 )
 
 py_binary(
     name = "rest_api",
     srcs = ["rest_api.py"],
-    data = [
-        ":generate_version_txt",
-        "//utils:git_sha",
-    ],
-    main = "rest_api.py",
+    data = ["//utils:git_sha"],
     visibility = ["//services/hallucination/tests:__pkg__"],
-    deps = [
-        ":hallucination_service",
-        ":models",
-        ":settings",
-        "//checks/utils:multistorage",
-        "//services:settings_base",
-        "//services:utils",
-        "//services/framework:concurrency",
-        "//services/framework:streaming",
-        "//services/framework/response_formatters:json_response_formatter",
-        "//utils:environment",
-        requirement("pydantic"),
-        requirement("pydantic-settings"),
-        requirement("fastapi"),
-        requirement("uvicorn"),
-    ],
+    deps = [":rest_api_common"],
 )
 
-# Deployment variant of the rest_api py_binary. Mirrors services/vlm: it omits //utils:git_sha from data so the
+# Deployment variant of the rest_api py_binary. Like every other deployment binary, it omits //utils:git_sha so the
 # app_layer cache is not invalidated on every commit; the running service reads the SHA from /app/git_sha.txt
 # supplied by //services:git_sha_layer.
 py_binary(
     name = "rest_api_deployment",
-    srcs = ["rest_api.py"],
-    data = [":generate_version_txt"],
-    main = "rest_api.py",
+    srcs = ["rest_api_deployment.py"],
     tags = ["manual"],
-    deps = [
-        ":hallucination_service",
-        ":models",
-        ":settings",
-        "//checks/utils:multistorage",
-        "//services:settings_base",
-        "//services:utils",
-        "//services/framework:concurrency",
-        "//services/framework:streaming",
-        "//services/framework/response_formatters:json_response_formatter",
-        "//utils:environment",
-        requirement("pydantic"),
-        requirement("pydantic-settings"),
-        requirement("fastapi"),
-        requirement("uvicorn"),
-    ],
+    visibility = ["//:__subpackages__"],
+    deps = [":rest_api_common"],
 )
 
 # ======================================
@@ -131,8 +115,8 @@ py_binary(
 
 # Startup script that registers the packaged FFmpeg shared libraries, creates a non-root user, and launches the Bazel
 # py_binary. A full-OS (ubuntu) base is required because this uses a shell, useradd, and su — none of which exist in a
-# distroless base. System packages (libgl1/libglib2.0-0 for cv2 image ops) are pre-installed via the
-# @hallucination_packages deb layer; the ffmpeg binary + its shared libs come from //services:ffmpeg_layer.
+# distroless base. This image needs no apt layer: the vendored headless cv2 links only libz/libstdc++/libgcc_s/glibc
+# from the base image, and the ffmpeg binary + its shared libs come from //services:ffmpeg_layer.
 genrule(
     name = "startup_script",
     outs = ["startup.sh"],
@@ -142,7 +126,7 @@ cat > $@ << 'EOF'
 set -e
 
 # Register the packaged FFmpeg shared libraries (extracted to /usr/local/lib by //services:ffmpeg_layer) with the
-# dynamic linker so the ffmpeg/ffprobe binaries resolve libavcodec/libavformat/libopenh264/etc. at runtime. The
+# dynamic linker so the ffmpeg/ffprobe binaries resolve libavcodec/libavformat/libSvtAv1Enc/etc. at runtime. The
 # hallucination checker decodes video frames via this binary (the vendored cv2 wheel is built without ffmpeg).
 ldconfig
 
@@ -180,35 +164,14 @@ pkg_tar(
 # License layer adds the third party notices and license files to the container image
 pkg_tar(
     name = "license_layer",
-    srcs = ["//services/hallucination:THIRD-PARTY-NOTICES.txt"],
+    srcs = [
+        "//services/hallucination:THIRD-PARTY-NOTICES.txt",
+        "//third_party/ffmpeg:source_offer",
+    ],
     owner = "1001.1001",
     ownername = "appuser.appuser",
     package_dir = "/app",
     tags = ["manual"],
-)
-
-# Merge overlay package metadata into the base image's /var/lib/dpkg/status so dpkg -l and security scanners see
-# both base-image and packages.yaml packages in a single database.
-genrule(
-    name = "dpkg_status_merged",
-    srcs = [
-        "@ubuntu_22_04_image_linux_amd64",
-        "@hallucination_packages//:dpkg_status",
-    ],
-    outs = ["dpkg_status_merged.tar"],
-    cmd = "$(execpath //services:merge_dpkg_status) $(location @ubuntu_22_04_image_linux_amd64//:ubuntu_22_04_image_linux_amd64) $(location @hallucination_packages//:dpkg_status) $@",
-    tags = ["manual"],
-    tools = ["//services:merge_dpkg_status"],
-)
-
-flatten(
-    name = "system_packages_layer",
-    deduplicate = True,
-    tags = ["manual"],
-    tars = [
-        "@hallucination_packages//:packages",
-        ":dpkg_status_merged",
-    ],
 )
 
 # Base image without git_sha layer/labels. Used directly by image tests to avoid
@@ -221,11 +184,15 @@ oci_image(
         "DEBIAN_FRONTEND": "noninteractive",
         "PYTHONUNBUFFERED": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        # Declared even though this image carries no CUDA toolkit: cuvid decoding needs only the driver libraries the
+        # container runtime injects (libcuda from "compute", libnvcuvid from "video"), so this is what lets the check
+        # decode H.264 when a GPU is allocated. On a GPU-less host it has no effect and, since the vendored ffmpeg has
+        # no software H.264 codec, this image is then AV1-only via libdav1d.
+        "NVIDIA_DRIVER_CAPABILITIES": "compute,utility,video",
     },
     exposed_ports = ["8000"],
     tags = ["manual"],
     tars = [
-        ":system_packages_layer",
         "//services:ffmpeg_layer",
         ":startup_layer",
         ":app_layer",

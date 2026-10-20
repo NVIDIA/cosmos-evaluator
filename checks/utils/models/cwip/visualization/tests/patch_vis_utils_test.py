@@ -30,7 +30,6 @@ from checks.utils.models.cwip.visualization.patch_vis_utils import (
     _add_patch_text_overlays,
     _add_probability_map_text_overlays,
     _build_type_colors_tensor,
-    apply_logits_activation,
     create_combined_patch_visualization,
     create_detailed_patch_visualization,
     mask_excluded_classes_for_argmax,
@@ -526,39 +525,6 @@ class TestMaskExcludedClassesForArgmax(unittest.TestCase):
         # Classes 1 and 2 unchanged
         self.assertTrue(torch.all(result[:, 1, :, :] == logits[:, 1, :, :]))
         self.assertTrue(torch.all(result[:, 2, :, :] == logits[:, 2, :, :]))
-
-
-class TestApplyLogitsActivation(unittest.TestCase):
-    """Tests for apply_logits_activation function."""
-
-    def test_sigmoid(self) -> None:
-        """Test sigmoid activation."""
-        logits = torch.randn(2, 5, 8, 8)
-        result = apply_logits_activation(logits, activation="sigmoid")
-        self.assertEqual(result.shape, logits.shape)
-        self.assertTrue(torch.all(result >= 0.0))
-        self.assertTrue(torch.all(result <= 1.0))
-
-    def test_softmax(self) -> None:
-        """Test softmax activation."""
-        logits = torch.randn(2, 5, 8, 8)
-        result = apply_logits_activation(logits, activation="softmax")
-        self.assertEqual(result.shape, logits.shape)
-        # Softmax should sum to 1 along class dimension
-        sums = result.sum(dim=1)
-        self.assertTrue(torch.allclose(sums, torch.ones_like(sums), atol=1e-5))
-
-    def test_invalid_activation(self) -> None:
-        """Test invalid activation raises ValueError."""
-        logits = torch.randn(2, 5, 8, 8)
-        with self.assertRaises(ValueError):
-            apply_logits_activation(logits, activation="relu")
-
-    def test_2d_logits(self) -> None:
-        """Test activation with 2D logits (B, C)."""
-        logits = torch.randn(4, 5)
-        result = apply_logits_activation(logits, activation="sigmoid")
-        self.assertEqual(result.shape, (4, 5))
 
 
 class TestBuildTypeColorsTensor(unittest.TestCase):
@@ -1233,12 +1199,18 @@ class TestCombinedVisualizationMaskTrio3x3(unittest.TestCase):
         self.assertGreaterEqual(float(center.min()), 0.95)
         self.assertLessEqual(float(center.max()), 1.0 + 1e-6)
 
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.image_video_utils.write_video_with_ffmpeg")
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.image_video_utils.tiled_frames_generator")
     @patch("checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.tile_and_save_media")
-    def test_no_row3_when_no_real_similarity_logits(self, mock_tile: MagicMock) -> None:
-        """When only ``patch_type_logits`` is available, the row-3 trio is skipped — the similarity-class indices the
-        default subset relies on (MATCH/EXTRA/WRONG) are not class indices in any other head.
+    def test_no_row3_when_no_real_similarity_logits(
+        self, mock_tile: MagicMock, mock_gen: MagicMock, _mock_write: MagicMock
+    ) -> None:
+        """When only ``patch_type_logits`` is available (camera-only / type-only), there is no similarity head, so the
+        combined vis takes the type-only 2x2 path: no similarity column and no row-3 mask trio. That path renders via
+        ``tiled_frames_generator`` and never touches ``tile_and_save_media``.
         """
         num_frames, type_classes, H, W = 2, 5, 8, 8
+        mock_gen.return_value = iter([])
         type_logits = torch.randn(num_frames, type_classes, H, W)
         patch_results: dict[str, Any] = {
             "pred_class_indices": torch.zeros(num_frames, H, W, dtype=torch.long),
@@ -1247,7 +1219,7 @@ class TestCombinedVisualizationMaskTrio3x3(unittest.TestCase):
             "per_frame_class_pixel_counts": {i: [0] * num_frames for i in range(type_classes)},
         }
         output_batch = {
-            # No patch_similarity_logits — get() falls back to patch_type_logits.
+            # No patch_similarity_logits — the type-only 2x2 path is taken.
             "patch_type_logits": type_logits,
         }
         data_batch = {
@@ -1265,12 +1237,84 @@ class TestCombinedVisualizationMaskTrio3x3(unittest.TestCase):
                 use_gpu_encoding=False,
             )
 
-        kwargs = mock_tile.call_args.kwargs
-        # All three row-3 inputs should be None ⇒ basic_vis_utils.tile_and_save_media falls back to the legacy
-        # 2x3 layout.
-        self.assertIsNone(kwargs.get("camera_masked_by_similarity"))
-        self.assertIsNone(kwargs.get("similarity_mask"))
-        self.assertIsNone(kwargs.get("object_type_masked_prediction"))
+        # Type-only path bypasses the world-paired tiler entirely and renders a 2x2 via tiled_frames_generator.
+        mock_tile.assert_not_called()
+        mock_gen.assert_called_once()
+        rows, cols = mock_gen.call_args.args[1], mock_gen.call_args.args[2]
+        self.assertEqual((rows, cols), (2, 2))
+
+    def _run_with_presence(self, mock_tile: MagicMock, presence_mask: Any, **kwargs: Any) -> dict[str, Any]:
+        num_frames, sim_classes, type_classes, H, W = 2, 5, 5, 4, 4
+        # Saturate MATCH so the soft similarity mask would be ~1 everywhere: any 0 in row 3 must come from the presence
+        # mask.
+        sim_logits = torch.full((num_frames, sim_classes, H, W), -10.0)
+        sim_logits[:, 1] = 10.0
+        patch_results: dict[str, Any] = {
+            "pred_class_indices": torch.ones(num_frames, H, W, dtype=torch.long),
+            "pred_probabilities": torch.ones(num_frames, H, W),
+            "per_frame_class_percentages": {i: [0.0] * num_frames for i in range(sim_classes)},
+            "per_frame_class_pixel_counts": {i: [0] * num_frames for i in range(sim_classes)},
+        }
+        output_batch = {
+            "patch_similarity_logits": sim_logits,
+            "patch_type_logits": torch.randn(num_frames, type_classes, H, W),
+        }
+        data_batch = {
+            "camera_image": torch.ones(num_frames, H * 8, W * 8, 3) * 0.5,
+            "world_image": torch.ones(num_frames, H * 8, W * 8, 3) * 0.5,
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("checks.utils.models.cwip.visualization.patch_vis_utils._add_label_overlay") as mock_label,
+        ):
+            mock_label.side_effect = lambda images, label: images
+            create_combined_patch_visualization(
+                output_batch=output_batch,
+                data_batch=data_batch,
+                iteration=0,
+                output_dir=tmpdir,
+                patch_results=patch_results,
+                use_gpu_encoding=False,
+                presence_mask=presence_mask,
+                **kwargs,
+            )
+        labels = [c.args[1] for c in mock_label.call_args_list]
+        return {"tile": mock_tile.call_args.kwargs, "labels": labels}
+
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.tile_and_save_media")
+    def test_presence_mask_replaces_similarity_mask_and_is_labeled(self, mock_tile: MagicMock) -> None:
+        presence = np.zeros((2, 4, 4), dtype=np.uint8)
+        presence[:, :, :2] = 1  # left half present
+        out = self._run_with_presence(mock_tile, presence, presence_label="presence_source=union")
+        mask = out["tile"]["similarity_mask"]
+        w = mask.shape[2]
+        self.assertEqual(float(mask[:, :, : w // 2].min()), 1.0)
+        self.assertEqual(float(mask[:, :, w // 2 :].max()), 0.0)
+        self.assertEqual(float(out["tile"]["camera_masked_by_similarity"][:, :, w // 2 :].max()), 0.0)
+        self.assertIn("Presence Mask (presence_source=union)", out["labels"])
+        self.assertIn("Cam x Presence", out["labels"])
+        self.assertIn("Type x Presence", out["labels"])
+        self.assertNotIn("Similarity Mask", out["labels"])
+
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.tile_and_save_media")
+    def test_without_presence_mask_keeps_similarity_labels(self, mock_tile: MagicMock) -> None:
+        out = self._run_with_presence(mock_tile, None)
+        self.assertIn("Similarity Mask", out["labels"])
+        self.assertNotIn("Cam x Presence", out["labels"])
+
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.tile_and_save_media")
+    def test_presence_mask_follows_frame_indices(self, mock_tile: MagicMock) -> None:
+        presence = np.zeros((2, 4, 4), dtype=np.uint8)
+        presence[1] = 1  # only camera frame 1 present
+        out = self._run_with_presence(mock_tile, presence, frame_indices=torch.tensor([[0, 1]]))
+        mask = out["tile"]["similarity_mask"]
+        self.assertEqual(mask.shape[0], 1)
+        self.assertEqual(float(mask.min()), 1.0)
+
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.tile_and_save_media")
+    def test_presence_mask_frame_count_mismatch_raises(self, mock_tile: MagicMock) -> None:
+        with self.assertRaises(ValueError):
+            self._run_with_presence(mock_tile, np.ones((3, 4, 4), dtype=np.uint8))
 
 
 class TestBuildTypeColorsTensorInvalidIndex(unittest.TestCase):
@@ -1317,6 +1361,70 @@ class TestExtractFramesReturnNone(unittest.TestCase):
                 patch_results=patch_results,
                 use_gpu_encoding=False,
             )
+
+
+class TestCombinedVisualizationCameraOnly2x2(unittest.TestCase):
+    """Camera-only (type-only) combined patch visualization: 2x2 layout, no similarity column, radials skipped."""
+
+    @patch(
+        "checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.create_radial_class_pixel_count_plot"
+    )
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.basic_vis_utils.create_radial_class_percentage_plot")
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.image_video_utils.write_video_with_ffmpeg")
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.image_video_utils.tiled_frames_generator")
+    @patch("checks.utils.models.cwip.visualization.patch_vis_utils.torch.cuda.empty_cache")
+    def test_type_only_2x2_and_radials_skipped(
+        self,
+        _mock_cache: MagicMock,
+        mock_gen: MagicMock,
+        mock_write: MagicMock,
+        mock_pct_radial: MagicMock,
+        mock_pixel_radial: MagicMock,
+    ) -> None:
+        """With no similarity logits, render a 2x2 (camera reused per row) and skip both radial plots."""
+        num_frames, type_classes, H, W = 2, 5, 8, 8
+        mock_gen.return_value = iter([])
+        type_logits = torch.randn(num_frames, type_classes, H, W)
+        patch_results: dict[str, Any] = {
+            "pred_class_indices": torch.randint(0, type_classes, (num_frames, H, W)),
+            "pred_probabilities": torch.rand(num_frames, H, W),
+            "per_frame_class_percentages": {i: [50.0] * num_frames for i in range(type_classes)},
+            "per_frame_class_pixel_counts": {i: [100] * num_frames for i in range(type_classes)},
+        }
+        output_batch: dict[str, Any] = {
+            "patch_similarity_logits": None,
+            "patch_type_logits": type_logits,
+        }
+        data_batch = {
+            "camera_image": torch.rand(num_frames, H * 2, W * 2, 3),
+            "world_image": torch.rand(num_frames, H * 2, W * 2, 3),
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            create_combined_patch_visualization(
+                output_batch=output_batch,
+                data_batch=data_batch,
+                iteration=0,
+                output_dir=tmpdir,
+                patch_results=patch_results,
+                use_gpu_encoding=False,
+            )
+
+        # 2x2 with the camera reused as a per-row reference: [camera | overlay] / [camera | type mask].
+        mock_gen.assert_called_once()
+        tiles, rows, cols = mock_gen.call_args.args[0], mock_gen.call_args.args[1], mock_gen.call_args.args[2]
+        self.assertEqual((rows, cols), (2, 2))
+        self.assertEqual(len(tiles), 4)
+        np.testing.assert_array_equal(tiles[0], tiles[2])
+        mock_write.assert_called_once()
+        _gen, _path, out_w, out_h, _fps = mock_write.call_args.args
+        # Output is a 2x2 grid of the per-panel frames (derive expected size from the tiles themselves so the
+        # assertion is robust to whatever resolution extract_frames yields).
+        panel_h, panel_w = tiles[0].shape[1], tiles[0].shape[2]
+        self.assertEqual((out_w, out_h), (panel_w * 2, panel_h * 2))
+        # Similarity-branch radial plots must not be produced in camera-only mode.
+        mock_pct_radial.assert_not_called()
+        mock_pixel_radial.assert_not_called()
 
 
 if __name__ == "__main__":

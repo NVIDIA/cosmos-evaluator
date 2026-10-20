@@ -13,32 +13,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "strip_prefix")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_library")
 load(":version.bzl", "VERSION")
 
-# Orchestration subset of the Database REST API HTTP client (clients, arbitrator_executions, checker_executions).
+# PostgreSQL major version the image installs. Exported to the container as PG_MAJOR, which selects the server
+# binaries and is checked against the data directory on every boot. Changing it requires a dump and restore of every
+# deployed data directory, and a major bump of VERSION.
+PG_MAJOR = "18"
+
+py_library(
+    name = "api_models",
+    srcs = ["api_models.py"],
+    visibility = ["//visibility:public"],
+    deps = ["@pypi//pydantic"],
+)
+
+py_library(
+    name = "statuses",
+    srcs = ["statuses.py"],
+    visibility = ["//visibility:public"],
+)
+
 py_library(
     name = "api_client",
     srcs = ["api_client.py"],
     visibility = ["//visibility:public"],
     deps = [
-        requirement("h2"),
-        requirement("httpx"),
+        ":api_models",
+        "@pypi//httpx",
     ],
 )
 
-# Local database connection config (a single `local` section) consumed by the loader below.
 filegroup(
     name = "config_yaml",
     srcs = ["config.yaml"],
     visibility = ["//visibility:public"],
 )
 
-# Loader that resolves the `local` section of config.yaml into a db_config mapping for the Database REST API.
 py_library(
     name = "db_config",
     srcs = ["db_config.py"],
@@ -46,25 +60,27 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "//utils:bazel",
-        requirement("pyyaml"),
+        "@pypi//pyyaml",
     ],
 )
 
 # Generic PostgreSQL container startup script
 #
-#   init-db.sh         - install, validate the POSTGRES_* env contract, initialize the cluster, create the limited
-#                        application role, and optionally restore a dump. Leaves a TEMPORARY server running and
-#                        exports NEEDS_INIT for the later phases. Applies no schemas and no grants.
-#   tables_manifest.sh - on first init only, apply the schema files listed in the manifest (in listed order) and then
+#   init-db.sh         - validate the POSTGRES_* env contract and the data directory's major, install PostgreSQL unless
+#                        it is already installed, initialize the cluster, create the limited application role, and
+#                        optionally restore a dump. Leaves a TEMPORARY server running and exports NEEDS_INIT for the
+#                        later phases. Applies no schemas and no grants.
+#   tables_manifest.sh - on every boot, apply the schema files listed in the manifest (in listed order) and then
 #                        grant the application role. Runs after restore (schemas top up a restored dump) and applies
 #                        every manifest entry before the grant block, so GRANT ... ON ALL TABLES covers them all.
 #   run-postgres.sh    - stop the temporary server and run postgres in the foreground under a graceful-shutdown trap.
 #   startup.sh         - orchestrator + image entrypoint: source init-db.sh, source tables_manifest.sh, exec
 #                        run-postgres.sh. Sourcing shares NEEDS_INIT and the POSTGRES_* contract across the phases.
 #
-# The schema *.sql files ship in :schema_layer; the ordered manifest ships separately in :manifest_layer (a dedicated
-# final layer) so the load set/order can be overridden by layering a different tables_manifest.txt on top (or by
-# pointing SCHEMA_DIR elsewhere). This image ships a manifest containing only orchestration.sql.
+# The schema *.sql files ship in //database/schemas:schema_layer; the ordered manifest ships separately in
+# :manifest_layer (a dedicated final layer) so the load set/order can be overridden by layering a different
+# tables_manifest.txt on top (or by pointing SCHEMA_DIR elsewhere). This image ships a manifest containing only
+# orchestration.sql.
 #
 # This image carries no deployment-specific logic so it can be reused by any consumer that needs a self-contained
 # PostgreSQL container.
@@ -77,27 +93,25 @@ py_library(
 #   RESTORE_SCHEMA_ONLY (optional) "true" restores only the schema (no table data) from BACKUP_FILE; intended for
 #                     tests that exercise the restore path without the bulk-data cost. Leave unset to restore data.
 #   FORCE_REINIT      (optional) "true" clears the data directory and reinitializes
-#   SCHEMA_DIR        (optional) directory holding the schema files + manifest, applied on first init (default
+#   SCHEMA_DIR        (optional) directory holding the schema files + manifest, applied on every boot (default
 #                     /etc/postgres-schemas)
+#   PG_MAJOR          (set by the image) PostgreSQL major version installed at startup. A data directory created by
+#                     any other major is rejected before the server starts.
 genrule(
     name = "init_db_script",
     outs = ["init-db.sh"],
     cmd = """
 cat > $@ << 'EOF'
 #!/bin/bash
-# Phase 1 of the generic PostgreSQL lifecycle. Sourced by startup.sh. Installs packages, validates the POSTGRES_*
-# contract, initializes the data directory, starts a temporary server, creates the limited application role, and
-# optionally restores a dump. Leaves the temporary server RUNNING and exports NEEDS_INIT for the later phases. Does
-# NOT apply schemas or grants (tables_manifest.sh) and does NOT start the foreground server (run-postgres.sh).
+# Phase 1 of the generic PostgreSQL lifecycle. Sourced by startup.sh. Validates the POSTGRES_* contract and the data
+# directory's major, installs packages, initializes the data directory, starts a temporary server, creates the limited
+# application role, and optionally restores a dump. Leaves the temporary server RUNNING and exports NEEDS_INIT for the
+# later phases. Does NOT apply schemas or grants (tables_manifest.sh) and does NOT start the foreground server
+# (run-postgres.sh).
 set -e
 
-# Install system packages:
-#   postgresql - PostgreSQL database server
-#   postgresql-client - psql CLI client for interacting with the database
-apt-get update && apt-get install -y --no-install-recommends \
-    postgresql \
-    postgresql-client \
-    && rm -rf /var/lib/apt/lists/*
+: "$${PG_MAJOR:?PG_MAJOR must be set; the image defines it}"
+PG_BIN="/usr/lib/postgresql/$$PG_MAJOR/bin"
 
 # Validate required configuration.
 if [ -z "$$POSTGRES_USER" ]; then
@@ -145,6 +159,51 @@ if [ "$${FORCE_REINIT:-false}" = "true" ]; then
     find "$$PGDATA" -mindepth 1 -delete
 fi
 
+# A data directory records the major version that created it in PG_VERSION, and a server of any other major refuses
+# to start on it. Initialization is skipped for any non-empty directory, so without this check the mismatch would
+# surface as a catalog error from the server rather than as the remedy.
+if [ -f "$$PGDATA/PG_VERSION" ]; then
+    DATA_MAJOR="$$(cat "$$PGDATA/PG_VERSION")"
+    if [ "$$DATA_MAJOR" != "$$PG_MAJOR" ]; then
+        echo "ERROR: $$PGDATA was initialized by PostgreSQL $$DATA_MAJOR, but this image runs PostgreSQL $$PG_MAJOR."
+        echo "A major-version change needs a new data directory: dump the databases with the previous image, start"
+        echo "this image on an empty data directory (FORCE_REINIT=true deletes the existing one), and restore the dumps."
+        exit 1
+    fi
+fi
+
+# Install PostgreSQL $$PG_MAJOR from the PostgreSQL Global Development Group (PGDG) apt repository. The Ubuntu archive
+# carries one major per release, so pinning a specific major requires the upstream repository. Its signing key ships
+# in the image (:pgdg_key_layer) and is referenced through signed-by, which needs neither gnupg nor a key download at
+# boot. The createcluster.d drop-in stops the server package from creating a default cluster of its own, since this
+# script initializes PGDATA itself.
+#
+# The install follows every check above, so a misconfigured container or a data directory from another major fails
+# without downloading anything. It is skipped when both packages are already installed, which holds when a container
+# restarts with its filesystem intact; a new container always installs.
+PG_PACKAGES_INSTALLED=true
+for pg_package in "postgresql-$$PG_MAJOR" "postgresql-client-$$PG_MAJOR"; do
+    if [ "$$(dpkg-query -W -f='$${Status}' "$$pg_package" 2>/dev/null)" != "install ok installed" ]; then
+        PG_PACKAGES_INSTALLED=false
+    fi
+done
+if [ "$$PG_PACKAGES_INSTALLED" = true ]; then
+    echo "PostgreSQL $$PG_MAJOR is already installed; skipping the package install."
+else
+    echo "Installing PostgreSQL $$PG_MAJOR from the PGDG apt repository..."
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates
+    PGDG_KEYRING="/usr/share/keyrings/apt.postgresql.org.asc"
+    PGDG_CODENAME="$$(. /etc/os-release && echo "$$VERSION_CODENAME")"
+    echo "deb [signed-by=$$PGDG_KEYRING] https://apt.postgresql.org/pub/repos/apt $${PGDG_CODENAME}-pgdg main" \
+        > /etc/apt/sources.list.d/pgdg.list
+    mkdir -p /etc/postgresql-common/createcluster.d
+    echo "create_main_cluster = false" > /etc/postgresql-common/createcluster.d/no-main-cluster.conf
+    apt-get update && apt-get install -y --no-install-recommends \
+        "postgresql-$$PG_MAJOR" \
+        "postgresql-client-$$PG_MAJOR" \
+        && rm -rf /var/lib/apt/lists/*
+fi
+
 # Check if this is a fresh initialization (no existing data)
 NEEDS_INIT=false
 if [ ! -d "$$PGDATA" ] || [ -z "$$(ls -A $$PGDATA 2>/dev/null)" ]; then
@@ -154,20 +213,36 @@ if [ ! -d "$$PGDATA" ] || [ -z "$$(ls -A $$PGDATA 2>/dev/null)" ]; then
     chmod 700 "$$PGDATA"
 
     # Initialize the database as the postgres user with UTF-8 encoding
-    su postgres -c "/usr/lib/postgresql/*/bin/initdb -D $$PGDATA --encoding=UTF8 --locale=C.UTF-8"
+    su postgres -c "$$PG_BIN/initdb -D $$PGDATA --encoding=UTF8 --locale=C.UTF-8"
 
     # Configure PostgreSQL to accept connections from any host (0.0.0.0)
     echo "listen_addresses = '*'" >> "$$PGDATA/postgresql.conf"
     echo "port = 5432" >> "$$PGDATA/postgresql.conf"
 
-    # Allow password authentication from any IP address
-    echo "host all all 0.0.0.0/0 md5" >> "$$PGDATA/pg_hba.conf"
-    echo "host all all ::/0 md5" >> "$$PGDATA/pg_hba.conf"
+    # Allow password authentication from any IP address. SCRAM rather than md5: MD5 password authentication is
+    # deprecated, and password_encryption defaults to scram-sha-256, so every role created here has a SCRAM verifier.
+    echo "host all all 0.0.0.0/0 scram-sha-256" >> "$$PGDATA/pg_hba.conf"
+    echo "host all all ::/0 scram-sha-256" >> "$$PGDATA/pg_hba.conf"
 fi
+
+# Connection budget, applied on every boot rather than only at initdb time. The initdb default of 100 leaves no
+# margin: every Database REST API replica holds a pool of its own, and running out is a hard "too many clients
+# already" that also locks out the operator diagnosing it, whereas an exhausted pool merely queues. A backend process
+# costs ~5-10 MB, so the headroom is cheap. Keep pool_max_size x api_replicas, plus room for an operator's own
+# session, under this number.
+#
+# Written here, before the temporary server starts, so both it and the foreground server run with the setting -- and
+# re-written on every boot for the same reason the schema files are re-applied: gating it on first init left a
+# long-lived data directory pinned to whatever it was created with, which surfaces far from its cause as
+# "too many clients already" on a container that booted perfectly well. The prior line is dropped rather than appended
+# to, so a data directory that has booted a hundred times still has exactly one. Run as postgres so the rewritten
+# config keeps the ownership the server needs to read it.
+su postgres -c "sed -i '/^max_connections *=/d' $$PGDATA/postgresql.conf"
+su postgres -c "echo 'max_connections = 300' >> $$PGDATA/postgresql.conf"
 
 # Start PostgreSQL temporarily to set up users/databases. It is left running for the schema-application phase
 # (tables_manifest.sh); run-postgres.sh stops it before starting the foreground server.
-su postgres -c "/usr/lib/postgresql/*/bin/pg_ctl -D $$PGDATA -w start"
+su postgres -c "$$PG_BIN/pg_ctl -D $$PGDATA -w start"
 
 # Only create user/database and restore on first initialization
 if [ "$$NEEDS_INIT" = true ]; then
@@ -226,7 +301,9 @@ else
     echo "Existing data found, skipping initialization and restore."
 fi
 
-# Export NEEDS_INIT so tables_manifest.sh (sourced next by startup.sh) applies schemas + grants on first init only.
+# Export NEEDS_INIT for the remainder of the lifecycle. Only user/database creation and the dump restore above are
+# gated on it; tables_manifest.sh applies schemas + grants on every boot so an existing data directory keeps up with
+# the schema files.
 export NEEDS_INIT
 EOF
     """,
@@ -239,18 +316,22 @@ genrule(
     cmd = """
 cat > $@ << 'EOF'
 #!/bin/bash
-# Phase 2 of the generic PostgreSQL lifecycle. Sourced by startup.sh after init-db.sh, so it inherits NEEDS_INIT and
-# the running temporary server. On first init only, apply the schema files listed in the manifest (in listed order)
-# and then grant the application role. Applying every manifest entry before the grant block means the one-shot
-# GRANT ... ON ALL TABLES covers every table created here, regardless of which schema file defined it.
+# Phase 2 of the generic PostgreSQL lifecycle. Sourced by startup.sh after init-db.sh, so it inherits the running
+# temporary server. Applies the schema files listed in the manifest (in listed order) and then grants the application
+# role. Applying every manifest entry before the grant block means the one-shot GRANT ... ON ALL TABLES covers every
+# table created here, regardless of which schema file defined it.
+#
+# This runs on every boot, not just first init, which is what makes a long-lived data directory self-updating: pull a
+# revision that adds a column and restart, and the column is there. Gating it on first init instead left an existing
+# volume frozen at whatever schema it was created with, and the failure surfaced far from its cause -- as an
+# UndefinedColumnError from application code, on a database that restored and started up perfectly well.
+#
+# Re-applying is safe because every statement in every manifest file is idempotent: CREATE TABLE / CREATE INDEX /
+# ADD COLUMN are all IF NOT EXISTS, and the files carry no seed data. That is the same property the ALTER TABLE
+# top-up blocks already rely on to bring a restored dump up to date, so it is a constraint these files are written
+# under rather than a new one imposed here. A manifest file that cannot be applied twice will now fail the boot
+# loudly, which is the intended outcome.
 set -e
-
-# Schemas + grants run on first init only; on an existing data directory there is nothing to (re)create. This script
-# is sourced, so return (not exit) to hand control back to startup.sh for the run phase; fall back to exit when run
-# standalone.
-if [ "$$NEEDS_INIT" != true ]; then
-    return 0 2>/dev/null || exit 0
-fi
 
 # SCHEMA_DIR holds both the *.sql files and the ordered manifest that selects/orders them. The load set/order can be
 # overridden by layering a different tables_manifest.txt on top (shipped as the final image layer) or by pointing
@@ -308,18 +389,21 @@ cat > $@ << 'EOF'
 # SIGTERM/SIGINT (container stop) shut the database down cleanly.
 set -e
 
+: "$${PG_MAJOR:?PG_MAJOR must be set; the image defines it}"
+PG_BIN="/usr/lib/postgresql/$$PG_MAJOR/bin"
+
 # PostgreSQL data directory
 PGDATA="/var/lib/postgresql/data"
 
 # Stop the temporary server started by init-db.sh, then relaunch postgres as a direct child of this script so the
 # trap + wait below can manage its lifecycle.
-su postgres -c "/usr/lib/postgresql/*/bin/pg_ctl -D $$PGDATA -w stop"
+su postgres -c "$$PG_BIN/pg_ctl -D $$PGDATA -w stop"
 
 # Graceful shutdown handler for container termination
 cleanup() {
     echo "Received shutdown signal, stopping services gracefully..."
     echo "Stopping PostgreSQL..."
-    su postgres -c "/usr/lib/postgresql/*/bin/pg_ctl -D $$PGDATA -m fast -w stop"
+    su postgres -c "$$PG_BIN/pg_ctl -D $$PGDATA -m fast -w stop"
     echo "PostgreSQL stopped"
     echo "Graceful shutdown complete"
     exit 0
@@ -330,7 +414,7 @@ trap cleanup SIGTERM SIGINT
 
 # Start PostgreSQL in background so trap can be processed
 echo "Starting PostgreSQL..."
-su postgres -c "/usr/lib/postgresql/*/bin/postgres -D $$PGDATA" &
+su postgres -c "$$PG_BIN/postgres -D $$PGDATA" &
 POSTGRES_PID=$$!
 
 echo "PostgreSQL started (PID $$POSTGRES_PID), waiting for shutdown signal..."
@@ -377,25 +461,22 @@ pkg_tar(
     visibility = ["//visibility:public"],
 )
 
-# Schema files bundled into the image and applied on first init from SCHEMA_DIR (/etc/postgres-schemas).
-# pkg_files + strip_prefix.from_pkg("schemas") flattens the source "schemas/" directory so the file lands directly in
-# the schema dir
+# Signing key of the PGDG apt repository init-db.sh installs PostgreSQL from, referenced through signed-by. It must be
+# the key published at https://www.postgresql.org/media/keys/ACCC4CF8.asc, fingerprint
+# B97B 0AFC AA1A 47F0 44F2 44A0 7FCC 7D46 ACCC 4CF8; apt rejects the repository if it is anything else.
 pkg_files(
-    name = "schema_files",
-    srcs = ["schemas/orchestration.sql"],
-    prefix = "/etc/postgres-schemas",
-    strip_prefix = strip_prefix.from_pkg("schemas"),
-    visibility = ["//visibility:public"],
+    name = "pgdg_key_files",
+    srcs = ["apt.postgresql.org.asc"],
+    prefix = "/usr/share/keyrings",
 )
 
 pkg_tar(
-    name = "schema_layer",
-    srcs = [":schema_files"],
+    name = "pgdg_key_layer",
+    srcs = [":pgdg_key_files"],
     tags = ["manual"],
-    visibility = ["//visibility:public"],
 )
 
-# Ordered manifest of schema files (relative to /etc/postgres-schemas) applied on first init by tables_manifest.sh.
+# Ordered manifest of schema files (relative to /etc/postgres-schemas) applied on every boot by tables_manifest.sh.
 # Shipped as its own dedicated layer, applied LAST (see image_base tars), so the load set/order can be overridden by
 # layering a different tables_manifest.txt on top. This manifest lists only orchestration.sql.
 pkg_files(
@@ -418,12 +499,16 @@ oci_image(
     name = "image_base",
     base = "@ubuntu_22_04_image",
     entrypoint = ["/usr/local/bin/startup.sh"],
-    env = {"DEBIAN_FRONTEND": "noninteractive"},
+    env = {
+        "DEBIAN_FRONTEND": "noninteractive",
+        "PG_MAJOR": PG_MAJOR,
+    },
     exposed_ports = ["5432"],
     tags = ["manual"],
     # manifest_layer is applied LAST so a layered tables_manifest.txt cleanly overrides this one.
     tars = [
-        ":schema_layer",
+        ":pgdg_key_layer",
+        "//database/schemas:schema_layer",
         ":startup_layer",
         ":manifest_layer",
     ],

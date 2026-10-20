@@ -14,20 +14,22 @@
 # limitations under the License.
 
 from collections.abc import Iterator
+import contextlib
+from dataclasses import dataclass
 import os
 import subprocess
 import tempfile
+import tracemalloc
+from typing import Self
 import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
 
-import checks.utils.models.cwip.visualization.image_video_utils as mod
 from checks.utils.models.cwip.visualization.image_video_utils import (
     WorldCameraVideoPairSampleMethod,
-    _check_nvenc_available,
-    _select_cpu_fallback,
+    _decode_video_frames_to_tensor,
     _write_video_with_ffmpeg_internal,
     get_pe_image_transform,
     preprocess_world_camera_video_pair,
@@ -35,6 +37,91 @@ from checks.utils.models.cwip.visualization.image_video_utils import (
     to_uint8,
     write_video_with_ffmpeg,
 )
+from checks.utils.video import NVENC_H264_FFMPEG_ARGS, SVTAV1_FFMPEG_ARGS, VideoDecodeError
+
+_MODULE = "checks.utils.models.cwip.visualization.image_video_utils"
+
+
+@dataclass(frozen=True)
+class _StreamSpec:
+    """Synthetic properties of one fake video stream."""
+
+    num_frames: int
+    fps: float = 30.0
+    height: int = 64
+    width: int = 64
+
+
+def _expected_bgr_frame(spec: _StreamSpec, frame_idx: int) -> np.ndarray:
+    """Build the BGR frame :class:`_FakeFrameReader` serves for ``frame_idx``.
+
+    Each channel carries a different value derived from the index, so a test can tell apart both the frame that
+    was decoded and the channel order it arrived in.
+    """
+    frame = np.empty((spec.height, spec.width, 3), dtype=np.uint8)
+    for channel in range(3):
+        frame[:, :, channel] = (frame_idx + channel) % 256
+    return frame
+
+
+class _FakeFrameReader:
+    """In-memory stand-in for :class:`~checks.utils.video.SequentialFrameReader`.
+
+    Records the indices it was asked for so tests can assert the sampling math, and returns ``None`` past the end
+    of the stream exactly as the real reader does.
+    """
+
+    def __init__(self, spec: _StreamSpec) -> None:
+        self._spec = spec
+        self.requested_indices: list[int] = []
+        self.closed = False
+
+    def read(self, frame_idx: int) -> np.ndarray | None:
+        self.requested_indices.append(frame_idx)
+        if frame_idx < 0 or frame_idx >= self._spec.num_frames:
+            return None
+        return _expected_bgr_frame(self._spec, frame_idx)
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+@contextlib.contextmanager
+def _fake_video_io(streams: dict[str, _StreamSpec]) -> Iterator[dict[str, list[_FakeFrameReader]]]:
+    """Patch the module's ffmpeg/ffprobe entry points with in-memory fakes, keyed by video path.
+
+    Yields a mapping of video path to every reader opened for it, so tests can assert which frames were pulled
+    and how many decode passes each stream cost.
+    """
+    readers: dict[str, list[_FakeFrameReader]] = {path: [] for path in streams}
+
+    def open_reader(video_path: str, *_args: object, **_kwargs: object) -> _FakeFrameReader:
+        reader = _FakeFrameReader(streams[video_path])
+        readers[video_path].append(reader)
+        return reader
+
+    with (
+        patch(f"{_MODULE}.os.path.exists", return_value=True),
+        patch(f"{_MODULE}.get_video_fps", side_effect=lambda path: streams[path].fps),
+        patch(f"{_MODULE}.get_video_frame_count", side_effect=lambda path: streams[path].num_frames),
+        patch(f"{_MODULE}.SequentialFrameReader", side_effect=open_reader),
+    ):
+        yield readers
+
+
+_WORLD = "/fake/world.mp4"
+_CAMERA = "/fake/camera.mp4"
+
+
+def _pair(world: _StreamSpec, camera: _StreamSpec) -> dict[str, _StreamSpec]:
+    """Shorthand for the world/camera stream mapping used by most tests."""
+    return {_WORLD: world, _CAMERA: camera}
 
 
 class TestToUint8(unittest.TestCase):
@@ -90,6 +177,89 @@ class TestToUint8(unittest.TestCase):
         result = to_uint8(x)
         self.assertEqual(result.dtype, np.uint8)
         self.assertEqual(result.shape, (10, 64, 64, 3))
+
+
+def _to_uint8_reference(x: np.ndarray) -> np.ndarray:
+    """Whole-array form of the conversion, used as the oracle for the chunked implementation."""
+    if x.dtype == np.uint8:
+        return x
+    original_max = x.max()
+    clipped = np.clip(x, 0, 1) if original_max <= 1.5 else np.clip(x, 0, 255)
+    return (clipped * 255).astype(np.uint8) if original_max <= 1.5 else clipped.astype(np.uint8)
+
+
+def _to_uint8_peak_ratio(x: np.ndarray) -> float:
+    """Peak bytes allocated during conversion, as a multiple of the input size."""
+    tracemalloc.start()
+    try:
+        to_uint8(x)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return peak / x.nbytes
+
+
+class TestToUint8Chunked(unittest.TestCase):
+    """The chunked conversion matches the whole-array result without holding full-size float temporaries."""
+
+    def test_values_match_the_whole_array_conversion(self) -> None:
+        cases: dict[str, np.ndarray] = {
+            "normalized_4d": np.linspace(0.0, 1.0, 8 * 6 * 5 * 3, dtype=np.float32).reshape(8, 6, 5, 3),
+            "normalized_clipped": np.linspace(-0.4, 1.4, 4 * 5 * 3, dtype=np.float32).reshape(4, 5, 3),
+            "zero_255": np.linspace(0.0, 255.0, 4 * 5 * 3, dtype=np.float32).reshape(4, 5, 3),
+            "out_of_range_255": np.linspace(-20.0, 300.0, 4 * 5 * 3, dtype=np.float32).reshape(4, 5, 3),
+            "float64": np.linspace(0.0, 1.0, 12, dtype=np.float64).reshape(4, 3),
+            "zeros": np.zeros((3, 2, 2), dtype=np.float32),
+            "ones": np.ones((1, 1, 1), dtype=np.float32),
+            "bool_mask": np.array([[True, False], [False, True]]),
+            "all_false_mask": np.zeros((2, 2), dtype=bool),
+            "int32_0_255": (np.arange(12, dtype=np.int32) * 21).reshape(4, 3),
+        }
+        for name, x in cases.items():
+            with self.subTest(name):
+                np.testing.assert_array_equal(to_uint8(x), _to_uint8_reference(x))
+
+    def test_narrow_integer_input_scales_without_overflow(self) -> None:
+        result = to_uint8(np.array([[0, 1], [1, 0]], dtype=np.int8))
+
+        np.testing.assert_array_equal(result, np.array([[0, 255], [255, 0]], dtype=np.uint8))
+
+    def test_uint8_input_is_returned_as_is(self) -> None:
+        x = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
+
+        self.assertIs(to_uint8(x), x)
+
+    def test_input_is_not_modified(self) -> None:
+        x = np.linspace(-0.5, 1.5, 24, dtype=np.float32).reshape(2, 4, 3)
+        before = x.copy()
+
+        to_uint8(x)
+
+        np.testing.assert_array_equal(x, before)
+
+    def test_zero_dimensional_input_converts(self) -> None:
+        self.assertEqual(to_uint8(np.array(0.5, dtype=np.float32)), np.uint8(127))
+
+    def test_row_larger_than_the_chunk_budget_converts(self) -> None:
+        """A single row above the 8 MB budget still gets a chunk of one row."""
+        x = np.full((2, 1200, 1200, 3), 0.5, dtype=np.float32)
+
+        result = to_uint8(x)
+
+        self.assertEqual(result.shape, x.shape)
+        self.assertTrue(np.all(result == 127))
+
+    def test_no_full_size_float_temporary_is_held(self) -> None:
+        """The whole-array form peaks at 2.25x a float32 input; the chunked form holds the uint8 result and scratch."""
+        x = np.full((64, 720, 640, 3), 0.5, dtype=np.float32)
+
+        self.assertLess(_to_uint8_peak_ratio(x), 0.5)
+
+    def test_peak_does_not_grow_with_the_input(self) -> None:
+        small = np.full((16, 720, 640, 3), 0.5, dtype=np.float32)
+        large = np.full((64, 720, 640, 3), 0.5, dtype=np.float32)
+
+        self.assertLessEqual(_to_uint8_peak_ratio(large), _to_uint8_peak_ratio(small) + 0.05)
 
 
 class TestTiledFramesGenerator(unittest.TestCase):
@@ -268,36 +438,6 @@ class TestTiledFramesGeneratorEdgeCases(unittest.TestCase):
             self.assertEqual(frame.shape, (tile_h, tile_w, 3))
 
 
-class TestCheckNvencAvailable(unittest.TestCase):
-    """Tests for _check_nvenc_available function."""
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._NVENC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.run")
-    def test_nvenc_available(self, mock_run: MagicMock) -> None:
-        """Test when NVENC is available."""
-        mock_run.return_value = MagicMock(returncode=0, stderr="")
-        mod._NVENC_AVAILABLE_CACHE = {}
-
-        result = _check_nvenc_available()
-        self.assertTrue(result)
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._NVENC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.run")
-    def test_nvenc_not_available(self, mock_run: MagicMock) -> None:
-        """Test when NVENC is not available."""
-        mock_run.return_value = MagicMock(returncode=1, stderr="No capable devices found")
-        mod._NVENC_AVAILABLE_CACHE = {}
-
-        result = _check_nvenc_available()
-        self.assertFalse(result)
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._NVENC_AVAILABLE_CACHE", {"h264_nvenc": True})
-    def test_uses_cached_result(self) -> None:
-        """Test that cached result is used."""
-        result = _check_nvenc_available()
-        self.assertTrue(result)
-
-
 class TestGetPeImageTransformEdgeCases(unittest.TestCase):
     """Additional tests for get_pe_image_transform function."""
 
@@ -336,60 +476,90 @@ class TestWriteVideoWithFfmpeg(unittest.TestCase):
     """Tests for write_video_with_ffmpeg function."""
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=True)
-    def test_uses_nvenc_when_available(self, mock_nvenc: MagicMock, mock_internal: MagicMock) -> None:
-        """Test that NVENC is used when available."""
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(NVENC_H264_FFMPEG_ARGS),
+    )
+    def test_uses_hardware_encoder_when_available(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
+        """The writer passes whatever the shared ladder selected straight through."""
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
         write_video_with_ffmpeg(frames, "/tmp/test.mp4", 64, 64, 30)
 
         mock_internal.assert_called_once()
         _, kwargs = mock_internal.call_args
-        self.assertEqual(kwargs.get("nvenc_codec"), "h264_nvenc")
+        self.assertEqual(kwargs.get("encode_args"), list(NVENC_H264_FFMPEG_ARGS))
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
     @patch(
-        "checks.utils.models.cwip.visualization.image_video_utils._select_cpu_fallback",
-        return_value=("libopenh264", ["-b:v", "2M"]),
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(SVTAV1_FFMPEG_ARGS),
     )
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=False)
-    def test_falls_back_to_cpu_when_nvenc_unavailable(
-        self, mock_nvenc: MagicMock, mock_select: MagicMock, mock_internal: MagicMock
-    ) -> None:
-        """Test CPU fallback when NVENC is not available."""
+    def test_uses_svtav1_when_ladder_selects_it(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
+        """When the ladder has already bottomed out at SVT-AV1 the writer encodes once, with no retry."""
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
         write_video_with_ffmpeg(frames, "/tmp/test.mp4", 64, 64, 30)
 
         mock_internal.assert_called_once()
         _, kwargs = mock_internal.call_args
-        self.assertIsNone(kwargs.get("nvenc_codec"))
-        self.assertEqual(kwargs.get("cpu_codec"), "libopenh264")
+        self.assertEqual(kwargs.get("encode_args"), list(SVTAV1_FFMPEG_ARGS))
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
     @patch(
-        "checks.utils.models.cwip.visualization.image_video_utils._select_cpu_fallback",
-        return_value=("libopenh264", ["-b:v", "2M"]),
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(NVENC_H264_FFMPEG_ARGS),
     )
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=True)
-    def test_falls_back_to_cpu_on_nvenc_error(
-        self, mock_nvenc: MagicMock, mock_select: MagicMock, mock_internal: MagicMock
-    ) -> None:
-        """Test CPU fallback when NVENC encoding raises RuntimeError."""
+    def test_falls_back_to_cpu_on_hardware_error(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
+        """A tier that passes the probe but fails at encode time still falls back to SVT-AV1."""
         mock_internal.side_effect = [RuntimeError("NVENC failed"), None]
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
         write_video_with_ffmpeg(frames, "/tmp/test.mp4", 64, 64, 30)
 
         self.assertEqual(mock_internal.call_count, 2)
-        # First call: NVENC
         _, kwargs1 = mock_internal.call_args_list[0]
-        self.assertEqual(kwargs1.get("nvenc_codec"), "h264_nvenc")
-        # Second call: CPU fallback
+        self.assertEqual(kwargs1.get("encode_args"), list(NVENC_H264_FFMPEG_ARGS))
         _, kwargs2 = mock_internal.call_args_list[1]
-        self.assertIsNone(kwargs2.get("nvenc_codec"))
-        self.assertEqual(kwargs2.get("cpu_codec"), "libopenh264")
+        self.assertEqual(kwargs2.get("encode_args"), list(SVTAV1_FFMPEG_ARGS))
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=True)
-    def test_converts_iterator_to_list(self, mock_nvenc: MagicMock, mock_internal: MagicMock) -> None:
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(NVENC_H264_FFMPEG_ARGS),
+    )
+    def test_oversized_frames_capped(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
+        """>4096px frames are downscaled to <=4096 per dim, keeping the encode within the hardware encoder's reach."""
+        frames = [np.zeros((16, 16, 3), dtype=np.uint8)]
+        write_video_with_ffmpeg(frames, "/tmp/big.mp4", 5000, 3000, 30)
+
+        mock_internal.assert_called_once()
+        _, kwargs = mock_internal.call_args
+        self.assertEqual(kwargs.get("encode_args"), list(NVENC_H264_FFMPEG_ARGS))
+        # Source dims preserved for the raw stdin read; encoded dims scaled to fit 4096, even, aspect-preserving.
+        self.assertEqual(kwargs.get("enc_width"), 4096)
+        self.assertEqual(kwargs.get("enc_height"), 2456)
+        self.assertLessEqual(max(kwargs["enc_width"], kwargs["enc_height"]), 4096)
+
+    @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(SVTAV1_FFMPEG_ARGS),
+    )
+    def test_oversized_frames_without_nvenc_use_svtav1(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
+        """The 4096 cap is applied independently of which tier the ladder picked."""
+        frames = [np.zeros((16, 16, 3), dtype=np.uint8)]
+        write_video_with_ffmpeg(frames, "/tmp/big.mp4", 5000, 3000, 30)
+
+        mock_internal.assert_called_once()
+        _, kwargs = mock_internal.call_args
+        self.assertEqual(kwargs.get("encode_args"), list(SVTAV1_FFMPEG_ARGS))
+        self.assertEqual(kwargs.get("enc_width"), 4096)
+        self.assertEqual(kwargs.get("enc_height"), 2456)
+
+    @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(NVENC_H264_FFMPEG_ARGS),
+    )
+    def test_converts_iterator_to_list(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
         """Test that iterator frames are converted to list."""
 
         def frame_gen() -> Iterator[np.ndarray]:
@@ -415,7 +585,7 @@ class TestWriteVideoWithFfmpegInternal(unittest.TestCase):
         mock_popen.return_value = mock_proc
 
         frames = [np.zeros((64, 64, 3), dtype=np.uint8) for _ in range(3)]
-        _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, nvenc_codec="h264_nvenc")
+        _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, encode_args=list(NVENC_H264_FFMPEG_ARGS))
 
         # stdin.write should be called for each frame
         self.assertEqual(mock_proc.stdin.write.call_count, 3)
@@ -439,7 +609,9 @@ class TestWriteVideoWithFfmpegInternal(unittest.TestCase):
 
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
         with self.assertRaises(RuntimeError):
-            _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, nvenc_codec="h264_nvenc")
+            _write_video_with_ffmpeg_internal(
+                frames, "/tmp/test.mp4", 64, 64, 30, encode_args=list(NVENC_H264_FFMPEG_ARGS)
+            )
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.Popen")
     def test_nonzero_returncode_raises(self, mock_popen: MagicMock) -> None:
@@ -455,7 +627,9 @@ class TestWriteVideoWithFfmpegInternal(unittest.TestCase):
 
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
         with self.assertRaises(RuntimeError):
-            _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, nvenc_codec="h264_nvenc")
+            _write_video_with_ffmpeg_internal(
+                frames, "/tmp/test.mp4", 64, 64, 30, encode_args=list(NVENC_H264_FFMPEG_ARGS)
+            )
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.Popen")
     def test_nvenc_encoding_args(self, mock_popen: MagicMock) -> None:
@@ -469,15 +643,15 @@ class TestWriteVideoWithFfmpegInternal(unittest.TestCase):
         mock_popen.return_value = mock_proc
 
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
-        _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, nvenc_codec="h264_nvenc")
+        _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, encode_args=list(NVENC_H264_FFMPEG_ARGS))
 
         # Check that h264_nvenc codec is used
         cmd = mock_popen.call_args[0][0]
         self.assertIn("h264_nvenc", cmd)
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.Popen")
-    def test_cpu_fallback_uses_mpeg4_when_passed(self, mock_popen: MagicMock) -> None:
-        """Test that CPU fallback uses mpeg4 when cpu_codec=cpu_extra_args passed explicitly."""
+    def test_scale_filter_added_when_enc_dims_differ(self, mock_popen: MagicMock) -> None:
+        """A ``scale`` video filter downscales to the encoded dims when they differ from the source dims."""
         mock_proc = MagicMock()
         mock_proc.stdin = MagicMock()
         mock_proc.stdout = MagicMock()
@@ -486,26 +660,28 @@ class TestWriteVideoWithFfmpegInternal(unittest.TestCase):
         mock_proc.pid = 12345
         mock_popen.return_value = mock_proc
 
-        frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
+        frames = [np.zeros((16, 16, 3), dtype=np.uint8)]
         _write_video_with_ffmpeg_internal(
             frames,
             "/tmp/test.mp4",
-            64,
-            64,
+            5000,
+            3000,
             30,
-            nvenc_codec=None,
-            cpu_codec="mpeg4",
-            cpu_extra_args=["-q:v", "5"],
+            encode_args=list(NVENC_H264_FFMPEG_ARGS),
+            enc_width=4096,
+            enc_height=2456,
         )
 
         cmd = mock_popen.call_args[0][0]
-        self.assertIn("mpeg4", cmd)
-        self.assertNotIn("h264_nvenc", cmd)
-        self.assertIn("-q:v", cmd)
+        # Source dims drive the raw stdin read...
+        self.assertIn("5000x3000", cmd)
+        # ...while a scale filter downscales to the encoded (capped) dims.
+        self.assertIn("-vf", cmd)
+        self.assertIn("scale=4096:2456", cmd)
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.Popen")
-    def test_cpu_fallback_uses_libopenh264_when_passed(self, mock_popen: MagicMock) -> None:
-        """Test that CPU fallback uses libopenh264 when passed explicitly."""
+    def test_no_scale_filter_when_enc_dims_match(self, mock_popen: MagicMock) -> None:
+        """No ``scale`` filter is added when encoded dims equal source dims (the common case)."""
         mock_proc = MagicMock()
         mock_proc.stdin = MagicMock()
         mock_proc.stdout = MagicMock()
@@ -515,21 +691,29 @@ class TestWriteVideoWithFfmpegInternal(unittest.TestCase):
         mock_popen.return_value = mock_proc
 
         frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
-        _write_video_with_ffmpeg_internal(
-            frames,
-            "/tmp/test.mp4",
-            64,
-            64,
-            30,
-            nvenc_codec=None,
-            cpu_codec="libopenh264",
-            cpu_extra_args=["-b:v", "2M"],
-        )
+        _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, encode_args=list(NVENC_H264_FFMPEG_ARGS))
 
         cmd = mock_popen.call_args[0][0]
-        self.assertIn("libopenh264", cmd)
+        self.assertNotIn("-vf", cmd)
+
+    @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.Popen")
+    def test_cpu_fallback_uses_svtav1(self, mock_popen: MagicMock) -> None:
+        """The SVT-AV1 args reach the ffmpeg command line intact, with no hardware encoder anywhere in it."""
+        mock_proc = MagicMock()
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdout = MagicMock()
+        mock_proc.stderr = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.pid = 12345
+        mock_popen.return_value = mock_proc
+
+        frames = [np.zeros((64, 64, 3), dtype=np.uint8)]
+        _write_video_with_ffmpeg_internal(frames, "/tmp/test.mp4", 64, 64, 30, encode_args=list(SVTAV1_FFMPEG_ARGS))
+
+        cmd = mock_popen.call_args[0][0]
+        self.assertIn("libsvtav1", cmd)
         self.assertNotIn("h264_nvenc", cmd)
-        self.assertIn("-b:v", cmd)
+        self.assertIn("-crf", cmd)
 
 
 class TestGetPeImageTransformExtended(unittest.TestCase):
@@ -564,40 +748,6 @@ class TestGetPeImageTransformExtended(unittest.TestCase):
         self.assertLessEqual(result.max(), 1.0)
 
 
-class TestCheckNvencAvailableExtended(unittest.TestCase):
-    """Extended tests for _check_nvenc_available function."""
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._NVENC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.run")
-    def test_timeout_returns_false(self, mock_run: MagicMock) -> None:
-        """Test that timeout returns False."""
-        mock_run.side_effect = subprocess.TimeoutExpired(cmd="ffmpeg", timeout=5)
-        mod._NVENC_AVAILABLE_CACHE = {}
-
-        result = _check_nvenc_available()
-        self.assertFalse(result)
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._NVENC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.run")
-    def test_generic_exception_returns_false(self, mock_run: MagicMock) -> None:
-        """Test that generic exception returns False."""
-        mock_run.side_effect = OSError("ffmpeg not found")
-        mod._NVENC_AVAILABLE_CACHE = {}
-
-        result = _check_nvenc_available()
-        self.assertFalse(result)
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._NVENC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.subprocess.run")
-    def test_nvenc_error_message_cannot_load(self, mock_run: MagicMock) -> None:
-        """Test NVENC error message with 'Cannot load' in stderr."""
-        mock_run.return_value = MagicMock(returncode=1, stderr="Cannot load NVENC library")
-        mod._NVENC_AVAILABLE_CACHE = {}
-
-        result = _check_nvenc_available()
-        self.assertFalse(result)
-
-
 class TestToUint8Extended(unittest.TestCase):
     """Extended tests for to_uint8 function."""
 
@@ -618,9 +768,12 @@ class TestWriteVideoWithFfmpegMock(unittest.TestCase):
     """Mock-based tests for write_video_with_ffmpeg function."""
 
     @patch("checks.utils.models.cwip.visualization.image_video_utils._write_video_with_ffmpeg_internal")
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=True)
-    def test_nvenc_success(self, mock_nvenc: MagicMock, mock_internal: MagicMock) -> None:
-        """Test that NVENC path is used when available."""
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(NVENC_H264_FFMPEG_ARGS),
+    )
+    def test_nvenc_success(self, _mock_args: MagicMock, mock_internal: MagicMock) -> None:
+        """Test that the hardware path is used when the ladder selects it."""
         frames = np.random.randint(0, 255, (4, 32, 32, 3), dtype=np.uint8)
         with tempfile.TemporaryDirectory() as tmpdir:
             output_path = os.path.join(tmpdir, "test.mp4")
@@ -628,7 +781,7 @@ class TestWriteVideoWithFfmpegMock(unittest.TestCase):
             write_video_with_ffmpeg(frames, output_path, 32, 32, fps=30)
             mock_internal.assert_called_once()
             _, kwargs = mock_internal.call_args
-            self.assertEqual(kwargs.get("nvenc_codec"), "h264_nvenc")
+            self.assertEqual(kwargs.get("encode_args"), list(NVENC_H264_FFMPEG_ARGS))
 
 
 class TestTiledFramesGeneratorGrid(unittest.TestCase):
@@ -703,215 +856,164 @@ class TestGetPeImageTransformAdditional(unittest.TestCase):
 class TestPreprocessWorldCameraVideoPair(unittest.TestCase):
     """Tests for preprocess_world_camera_video_pair function."""
 
-    def setUp(self) -> None:
-        """Reset the NVDEC-usability cache before each test."""
-        mod._nvdec_usable = None
-
-    def tearDown(self) -> None:
-        """Reset the NVDEC-usability cache after each test."""
-        mod._nvdec_usable = None
-
-    def _create_mock_torchcodec_decoder(
-        self, num_frames: int = 10, fps: float = 30.0, H: int = 64, W: int = 64
-    ) -> MagicMock:
-        """Create a mock VideoDecoder that returns consistent data."""
-        mock_decoder = MagicMock()
-        mock_metadata = MagicMock()
-        mock_metadata.average_fps = fps
-        mock_metadata.num_frames = num_frames
-        mock_decoder.metadata = mock_metadata
-
-        # Mock get_frames_at to return FrameBatch
-        mock_frame_batch = MagicMock()
-        mock_frame_batch.data = torch.randint(0, 255, (num_frames, 3, H, W), dtype=torch.uint8).float() / 255.0
-        mock_decoder.get_frames_at.return_value = mock_frame_batch
-
-        return mock_decoder
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_basic_torchcodec(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
-        """Test basic preprocessing with torchcodec."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            sample_method="uniform",
-        )
+    def test_basic_decode(self) -> None:
+        """Test basic preprocessing through the ffmpeg reader."""
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                sample_method="uniform",
+            )
         self.assertIn("world_video", result)
         self.assertIn("camera_video", result)
         self.assertEqual(result["num_frames"], 4)
+        # (N, C, H, W) RGB float, the contract the CWIP model consumes.
+        self.assertEqual(result["camera_video"].shape, (4, 3, 64, 64))
+        self.assertEqual(result["camera_video"].dtype, torch.float32)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_first_sample_method(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_decodes_exactly_the_sampled_indices(self) -> None:
+        """The frames pulled off each reader are the sampled indices, in order."""
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))) as readers:
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=3,
+                sample_method="first",
+            )
+        self.assertEqual(readers[_CAMERA][0].requested_indices, result["camera_frame_indices"])
+        self.assertEqual(readers[_WORLD][0].requested_indices, result["world_frame_indices"])
+
+    def test_forward_pass_opens_one_reader_per_stream(self) -> None:
+        """A full in-order pass costs exactly one decode per stream, not one per frame."""
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))) as readers:
+            preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=-1,
+            )
+        self.assertEqual(len(readers[_WORLD]), 1)
+        self.assertEqual(len(readers[_CAMERA]), 1)
+        self.assertTrue(readers[_WORLD][0].closed)
+        self.assertTrue(readers[_CAMERA][0].closed)
+
+    def test_first_sample_method(self) -> None:
         """Test 'first' sample method."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=3,
-            sample_method="first",
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=3,
+                sample_method="first",
+            )
         self.assertEqual(result["num_frames"], 3)
         self.assertEqual(result["camera_frame_indices"], [0, 1, 2])
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_last_sample_method(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_last_sample_method(self) -> None:
         """Test 'last' sample method."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=3,
-            sample_method="last",
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=3,
+                sample_method="last",
+            )
         self.assertEqual(result["num_frames"], 3)
         self.assertEqual(result["camera_frame_indices"], [7, 8, 9])
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_middle_sample_method(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_middle_sample_method(self) -> None:
         """Test 'middle' sample method."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            sample_method="middle",
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                sample_method="middle",
+            )
         self.assertEqual(result["num_frames"], 4)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_random_sample_method(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_random_sample_method(self) -> None:
         """Test 'random' sample method with seed."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            sample_method="random",
-            seed=42,
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                sample_method="random",
+                seed=42,
+            )
         self.assertEqual(result["num_frames"], 4)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_mixed_sample_method(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_mixed_sample_method(self) -> None:
         """Test 'mixed' sample method (randomly picks one of the other methods)."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            sample_method="mixed",
-            seed=42,
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                sample_method="mixed",
+                seed=42,
+            )
         self.assertEqual(result["num_frames"], 4)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_all_frames(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_all_frames(self) -> None:
         """Test num_frames=-1 to get all frames."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=-1,
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=-1,
+            )
         self.assertEqual(result["num_frames"], 10)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_with_transform(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_with_transform(self) -> None:
         """Test preprocessing with a transform applied."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
         transform = get_pe_image_transform(image_size=32, normalize=True)
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            transform=transform,
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                transform=transform,
+            )
         self.assertIn("world_video", result)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_with_paired_augmentation(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_with_paired_augmentation(self) -> None:
         """Test preprocessing with paired augmentation."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
         # Simple paired augmentation: identity
         paired_aug = MagicMock(side_effect=lambda w, c: (w, c))
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            paired_augmentation=paired_aug,
-            image_size=(64, 64),
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                paired_augmentation=paired_aug,
+                image_size=(64, 64),
+            )
         self.assertIn("world_video", result)
         paired_aug.assert_called_once()
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_different_fps_videos(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_different_fps_videos(self) -> None:
         """Test preprocessing when world and camera have different FPS."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=30, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=20, fps=20.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            verbose=True,
-        )
+        streams = _pair(_StreamSpec(num_frames=30, fps=30.0), _StreamSpec(num_frames=20, fps=20.0))
+        with _fake_video_io(streams):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                verbose=True,
+            )
         self.assertEqual(result["num_frames"], 4)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_fewer_frames_than_requested(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_fewer_frames_than_requested(self) -> None:
         """Test when video has fewer frames than requested."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=3, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=3, fps=30.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=10,
-            verbose=True,
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=3), _StreamSpec(num_frames=3))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=10,
+                verbose=True,
+            )
         # Should cap at available frames
         self.assertLessEqual(result["num_frames"], 3)
 
@@ -933,233 +1035,153 @@ class TestPreprocessWorldCameraVideoPair(unittest.TestCase):
                 image_size=None,
             )
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.torch.cuda.is_available", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_nvdec_open_failure_falls_back_to_cpu(
-        self, mock_vd_cls: MagicMock, mock_exists: MagicMock, mock_cuda: MagicMock
-    ) -> None:
-        """When the GPU (NVDEC) decoder fails to construct, decoding falls back to a CPU torchcodec decoder."""
-
-        def make_decoder(path: str, num_ffmpeg_threads: int = 0, device: str = "cpu") -> MagicMock:
-            if device == "cuda":
-                raise RuntimeError("NVDEC init failed")
-            return self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0)
-
-        mock_vd_cls.side_effect = make_decoder
-
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            verbose=True,
-        )
-        self.assertIn("world_video", result)
-        self.assertEqual(result["num_frames"], 4)
-        # NVDEC was marked unusable and CPU decoders were constructed.
-        self.assertFalse(mod._nvdec_usable)
-        cpu_calls = [c for c in mock_vd_cls.call_args_list if c.kwargs.get("device") == "cpu"]
-        self.assertTrue(cpu_calls)
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_with_nearest_interpolation_mode(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_with_nearest_interpolation_mode(self) -> None:
         """Test with 'nearest' world_frame_interpolation_mode."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
         paired_aug = MagicMock(side_effect=lambda w, c: (w, c))
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            paired_augmentation=paired_aug,
-            image_size=(32, 32),
-            world_frame_interpolation_mode="nearest",
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                paired_augmentation=paired_aug,
+                image_size=(32, 32),
+                world_frame_interpolation_mode="nearest",
+            )
         self.assertIn("world_video", result)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_with_bilinear_interpolation_mode(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
+    def test_with_bilinear_interpolation_mode(self) -> None:
         """Test with 'bilinear' world_frame_interpolation_mode (falls back to nearest-exact)."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
         paired_aug = MagicMock(side_effect=lambda w, c: (w, c))
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            paired_augmentation=paired_aug,
-            image_size=(32, 32),
-            world_frame_interpolation_mode="bilinear",
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                paired_augmentation=paired_aug,
+                image_size=(32, 32),
+                world_frame_interpolation_mode="bilinear",
+            )
         self.assertIn("world_video", result)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_different_fps_verbose(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
-        """Test with different world/camera FPS and verbose=True (covers L618-619)."""
+    def test_different_fps_verbose(self) -> None:
+        """Test with different world/camera FPS and verbose=True."""
         # World at 30fps, camera at 15fps -> different effective frames
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=30, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=15, fps=15.0),
-        ]
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            verbose=True,
-        )
+        streams = _pair(_StreamSpec(num_frames=30, fps=30.0), _StreamSpec(num_frames=15, fps=15.0))
+        with _fake_video_io(streams):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                verbose=True,
+            )
         self.assertIn("world_video", result)
         self.assertEqual(result["num_frames"], 4)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_paired_augmentation_verbose(self, mock_vd_cls: MagicMock, mock_exists: MagicMock) -> None:
-        """Test with paired_augmentation and verbose=True (covers L732, L747-755)."""
-        mock_vd_cls.side_effect = [
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-        ]
+    def test_paired_augmentation_verbose(self) -> None:
+        """Test with paired_augmentation and verbose=True."""
         paired_aug = MagicMock(side_effect=lambda w, c: (w, c))
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            paired_augmentation=paired_aug,
-            image_size=(32, 32),
-            verbose=True,
-        )
+        with _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))):
+            result = preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                paired_augmentation=paired_aug,
+                image_size=(32, 32),
+                verbose=True,
+            )
         self.assertIn("world_video", result)
         paired_aug.assert_called_once()
 
     def test_invalid_sample_method(self) -> None:
-        """Test that invalid sample method raises ValueError (covers L667)."""
+        """Test that invalid sample method raises ValueError."""
         with (
-            patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True),
-            patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder") as mock_vd_cls,
+            _fake_video_io(_pair(_StreamSpec(num_frames=10), _StreamSpec(num_frames=10))),
+            self.assertRaises(ValueError),
         ):
-            mock_vd_cls.side_effect = [
-                self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-                self._create_mock_torchcodec_decoder(num_frames=10, fps=30.0),
-            ]
-            with self.assertRaises(ValueError):
-                preprocess_world_camera_video_pair(
-                    world_video_path="/fake/world.mp4",
-                    camera_video_path="/fake/camera.mp4",
-                    num_frames=4,
-                    sample_method="invalid_method",
-                )
+            preprocess_world_camera_video_pair(
+                world_video_path=_WORLD,
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                sample_method="invalid_method",
+            )
+
+    def test_camera_only_materializes_black_world_by_default(self) -> None:
+        """The camera-only fallback allocates a black world of the camera's shape unless opted out."""
+        with _fake_video_io({_CAMERA: _StreamSpec(num_frames=10)}):
+            result = preprocess_world_camera_video_pair(
+                world_video_path="",
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                create_black_world_if_missing=True,
+            )
+        world_video = result["world_video"]
+        self.assertIsNotNone(world_video)
+        assert world_video is not None  # narrow for the shape comparison below
+        self.assertEqual(world_video.shape, result["camera_video"].shape)
+        self.assertEqual(float(world_video.abs().sum()), 0.0)
+
+    def test_camera_only_skips_black_world_when_not_materialized(self) -> None:
+        """``materialize_black_world=False`` returns ``world_video=None`` without allocating the full tensor."""
+        with _fake_video_io({_CAMERA: _StreamSpec(num_frames=10)}):
+            result = preprocess_world_camera_video_pair(
+                world_video_path="",
+                camera_video_path=_CAMERA,
+                num_frames=4,
+                create_black_world_if_missing=True,
+                materialize_black_world=False,
+            )
+        self.assertIsNone(result["world_video"])
+        self.assertEqual(result["camera_video"].shape[0], result["num_frames"])
 
 
-class TestTorchcodecFallbackCaching(unittest.TestCase):
-    """Tests for the torchcodec NVDEC sanity check, CPU fallback, and process-wide caching."""
+class TestDecodeVideoFramesToTensor(unittest.TestCase):
+    """Tests for the ffmpeg-reader decode helper and its BGR-to-RGB boundary conversion."""
 
-    def setUp(self) -> None:
-        """Reset the NVDEC-usability cache before each test."""
-        mod._nvdec_usable = None
+    def test_converts_bgr_hwc_to_rgb_chw_float(self) -> None:
+        """The reader's BGR uint8 HWC frames become RGB CHW floats in [0, 1]."""
+        spec = _StreamSpec(num_frames=4, height=8, width=8)
+        with _fake_video_io({_CAMERA: spec}):
+            tensor = _decode_video_frames_to_tensor(_CAMERA, [0, 2])
 
-    def tearDown(self) -> None:
-        """Reset the NVDEC-usability cache after each test to avoid polluting other tests."""
-        mod._nvdec_usable = None
+        self.assertEqual(tensor.shape, (2, 3, 8, 8))
+        self.assertEqual(tensor.dtype, torch.float32)
+        # Frame 0 is BGR (0, 1, 2), so as RGB it must read (2, 1, 0) scaled by 1/255.
+        for channel, expected in enumerate((2, 1, 0)):
+            self.assertTrue(torch.allclose(tensor[0, channel], torch.full((8, 8), expected / 255.0)))
+        # Frame 2 is BGR (2, 3, 4) -> RGB (4, 3, 2), confirming the right index was decoded.
+        for channel, expected in enumerate((4, 3, 2)):
+            self.assertTrue(torch.allclose(tensor[1, channel], torch.full((8, 8), expected / 255.0)))
 
-    def _create_mock_torchcodec_decoder(
-        self, num_frames: int = 10, fps: float = 30.0, H: int = 64, W: int = 64
-    ) -> MagicMock:
-        """Create a mock VideoDecoder whose get_frames_at returns a consistent FrameBatch."""
-        mock_decoder = MagicMock()
-        mock_decoder.metadata.average_fps = fps
-        mock_decoder.metadata.num_frames = num_frames
-        mock_frame_batch = MagicMock()
-        mock_frame_batch.data = torch.randint(0, 255, (num_frames, 3, H, W), dtype=torch.uint8).float() / 255.0
-        mock_decoder.get_frames_at.return_value = mock_frame_batch
-        return mock_decoder
+    def test_in_order_indices_use_one_reader(self) -> None:
+        """A forward walk opens a single reader and closes it."""
+        spec = _StreamSpec(num_frames=6)
+        with _fake_video_io({_CAMERA: spec}) as readers:
+            _decode_video_frames_to_tensor(_CAMERA, [0, 1, 2, 3, 4, 5])
+        self.assertEqual(len(readers[_CAMERA]), 1)
+        self.assertTrue(readers[_CAMERA][0].closed)
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.torch.cuda.is_available", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_sanity_check_failure_falls_back_to_cpu(
-        self, mock_vd_cls: MagicMock, mock_exists: MagicMock, mock_cuda: MagicMock
-    ) -> None:
-        """Simulate NVDEC failure (e.g. AV_PIX_FMT_CUDA mismatch) during the sanity-check decode."""
+    def test_unreadable_frame_raises(self) -> None:
+        """A frame the reader cannot produce is an error, not a silently short tensor."""
+        spec = _StreamSpec(num_frames=3)
+        with _fake_video_io({_CAMERA: spec}), self.assertRaises(VideoDecodeError):
+            _decode_video_frames_to_tensor(_CAMERA, [0, 99])
 
-        def make_decoder(path: str, num_ffmpeg_threads: int = 0, device: str = "cpu") -> MagicMock:
-            decoder = self._create_mock_torchcodec_decoder(num_frames=10)
-            if device == "cuda":
-                # Constructor succeeds but the sanity-check decode raises, like a real NVDEC failure.
-                decoder.get_frames_at.side_effect = RuntimeError("Expected format to be AV_PIX_FMT_CUDA, got yuv420p")
-            return decoder
-
-        mock_vd_cls.side_effect = make_decoder
-
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-            verbose=True,
-        )
-        self.assertIn("world_video", result)
-        self.assertEqual(result["num_frames"], 4)
-        self.assertFalse(mod._nvdec_usable)
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.torch.cuda.is_available", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_cached_failure_skips_nvdec(
-        self, mock_vd_cls: MagicMock, mock_exists: MagicMock, mock_cuda: MagicMock
-    ) -> None:
-        """After NVDEC is marked unusable, only CPU decoders are constructed (no GPU attempt)."""
-        mod._nvdec_usable = False
-        mock_vd_cls.side_effect = lambda path, num_ffmpeg_threads=0, device="cpu": self._create_mock_torchcodec_decoder(
-            num_frames=10
-        )
-
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-        )
-        self.assertIn("world_video", result)
-        # No CUDA decoder should ever be constructed once NVDEC is known-bad.
-        cuda_calls = [c for c in mock_vd_cls.call_args_list if c.kwargs.get("device") == "cuda"]
-        self.assertEqual(cuda_calls, [])
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.torch.cuda.is_available", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.os.path.exists", return_value=True)
-    @patch("checks.utils.models.cwip.visualization.image_video_utils.VideoDecoder")
-    def test_cached_success_skips_sanity_check(
-        self, mock_vd_cls: MagicMock, mock_exists: MagicMock, mock_cuda: MagicMock
-    ) -> None:
-        """After NVDEC is verified, subsequent opens skip the sanity-check decode."""
-        mod._nvdec_usable = True
-
-        mock_decoder = self._create_mock_torchcodec_decoder(num_frames=10)
-        mock_vd_cls.side_effect = [
-            mock_decoder,
-            self._create_mock_torchcodec_decoder(num_frames=10),
-        ]
-
-        result = preprocess_world_camera_video_pair(
-            world_video_path="/fake/world.mp4",
-            camera_video_path="/fake/camera.mp4",
-            num_frames=4,
-        )
-        self.assertIn("world_video", result)
-        # The sanity-check call is get_frames_at([0]); it must NOT appear when NVDEC is already verified.
-        for call_args in mock_decoder.get_frames_at.call_args_list:
-            self.assertNotEqual(call_args, unittest.mock.call([0]))
+    def test_empty_indices_raises(self) -> None:
+        """Requesting no frames is a caller bug rather than an empty tensor."""
+        spec = _StreamSpec(num_frames=3)
+        with _fake_video_io({_CAMERA: spec}), self.assertRaises(VideoDecodeError):
+            _decode_video_frames_to_tensor(_CAMERA, [])
 
 
 class TestWriteVideoWithFfmpegCpuFallbackReal(unittest.TestCase):
     """Real (un-mocked) encoding test verifying CPU fallback produces a valid video."""
 
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_nvenc_available", return_value=False)
-    def test_cpu_fallback_produces_valid_video(self, _mock_nvenc: MagicMock) -> None:
-        """Write frames through the real ffmpeg subprocess with best available CPU codec."""
+    @patch(
+        "checks.utils.models.cwip.visualization.image_video_utils.get_video_encode_args",
+        return_value=list(SVTAV1_FFMPEG_ARGS),
+    )
+    def test_cpu_fallback_produces_valid_video(self, _mock_encode_args: MagicMock) -> None:
+        """Write frames through the real ffmpeg subprocess with the SVT-AV1 CPU fallback."""
         num_frames = 3
         H, W = 128, 128
         frames = [np.random.randint(0, 255, (H, W, 3), dtype=np.uint8) for _ in range(num_frames)]
@@ -1170,30 +1192,6 @@ class TestWriteVideoWithFfmpegCpuFallbackReal(unittest.TestCase):
 
             self.assertTrue(os.path.exists(output_path))
             self.assertGreater(os.path.getsize(output_path), 0)
-
-
-class TestSelectCpuFallback(unittest.TestCase):
-    """Tests for _select_cpu_fallback and CPU fallback path using libopenh264 when available."""
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._CPU_CODEC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_cpu_codec_available")
-    def test_prefers_libopenh264_when_available(self, mock_check: MagicMock) -> None:
-        """Test that libopenh264 is preferred when available."""
-        mock_check.return_value = True
-        codec, args = _select_cpu_fallback()
-        self.assertEqual(codec, "libopenh264")
-        self.assertEqual(args, ["-b:v", "2M"])
-        mock_check.assert_called_once_with("libopenh264")
-
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._CPU_CODEC_AVAILABLE_CACHE", {})
-    @patch("checks.utils.models.cwip.visualization.image_video_utils._check_cpu_codec_available")
-    def test_falls_back_to_mpeg4_when_libopenh264_unavailable(self, mock_check: MagicMock) -> None:
-        """Test that mpeg4 is used when libopenh264 is unavailable."""
-        mock_check.side_effect = [False, True]
-        codec, args = _select_cpu_fallback()
-        self.assertEqual(codec, "mpeg4")
-        self.assertEqual(args, ["-q:v", "5"])
-        self.assertEqual(mock_check.call_count, 2)
 
 
 if __name__ == "__main__":

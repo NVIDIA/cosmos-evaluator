@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from typing import Any
 
 from huggingface_hub import snapshot_download
@@ -40,9 +41,8 @@ from checks.utils.models.cwip.modules.configs.defaults.model import ModelConfig
 logger = logging.getLogger(__name__)
 
 
-# Restrict Hub snapshots to files CWIP's loaders consume, so customers don't
-# pay for unrelated assets (training logs, viz artifacts, ...) some model-card
-# authors include alongside the weights.
+# Restrict Hub snapshots to files CWIP's loaders consume, so customers don't pay for unrelated assets (training logs,
+# viz artifacts, ...) some model-card authors include alongside the weights.
 _HUB_ALLOW_PATTERNS: tuple[str, ...] = (
     "config.json",
     "model.safetensors",
@@ -132,7 +132,7 @@ class HFModelConfig(PretrainedConfig):
 
         Reads ``config.json`` verbatim into :attr:`cwip_config_dict` rather than going through HF's default parser
         (which would reject CWIP's nested fields). Pops the standard HF-internal kwargs so they're not forwarded
-        downstream, and honours the ``return_unused_kwargs`` contract that :meth:`PreTrainedModel.from_pretrained`
+        downstream, and honors the ``return_unused_kwargs`` contract that :meth:`PreTrainedModel.from_pretrained`
         relies on.
 
         Args:
@@ -199,6 +199,7 @@ class CWIPPreTrainedModel(PreTrainedModel):
       external code can read ``self.config.X`` unconditionally).
     * :attr:`hf_config` -- the :class:`HFModelConfig` companion, populated only on the HF path; ``None`` for direct
       construction.
+    * :attr:`inference_lock` -- serializes forward passes; see :meth:`__init__`.
     """
 
     # ---- HF PreTrainedModel class attrs -------------------------------------
@@ -216,6 +217,8 @@ class CWIPPreTrainedModel(PreTrainedModel):
 
     hf_config: HFModelConfig | None = None
 
+    inference_lock: threading.Lock
+
     # ---- Construction -------------------------------------------------------
 
     def __init__(self, config: ModelConfig | HFModelConfig):
@@ -224,6 +227,14 @@ class CWIPPreTrainedModel(PreTrainedModel):
         The HF branch runs :meth:`PreTrainedModel.__init__` + :meth:`post_init`; the direct-construction branch uses the
         bare :meth:`nn.Module.__init__` so callers don't need to fabricate a stub :class:`HFModelConfig`. Both branches
         end with ``self.config`` as a :class:`ModelConfig`.
+
+        Also creates :attr:`inference_lock`, which forward passes must hold. A checker service loads the model once and
+        hands the same instance to every job it runs concurrently, and a forward pass mutates instance state that is not
+        guarded otherwise: the resolution-dependent ``image_size`` / ``image_transform`` pair, and the ``Rope2D``
+        frequency grid inside each encoder. ``Rope2D.update_grid`` in particular publishes its ``grid_size`` guard
+        before the ``freq`` tensor that guard protects, so a second thread arriving at the same resolution skips the
+        build and dereferences ``freq`` while it is still ``None``. The lock is per instance, so independently loaded
+        models never wait on each other.
 
         Args:
             config: Either an :class:`HFModelConfig` (HF / ``from_pretrained`` path; ``self.hf_config`` is set to the
@@ -236,20 +247,22 @@ class CWIPPreTrainedModel(PreTrainedModel):
             # CWIP deliberately replaces the HF ``PreTrainedConfig`` with its own ``ModelConfig``; HF's
             # base typing expects ``self.config`` to stay a ``PreTrainedConfig``.
             self.config = self._reconstruct_config_from_dict(config.cwip_config_dict)  # type: ignore[assignment]
-            # ``PreTrainedModel`` and its loaders read ``model_type`` and the ``base_model_{tp,ep,pp}_plan`` fields
-            # off ``self.config`` directly (e.g. in ``conversion_mapping`` and ``post_init``). Stamp them onto the
-            # swapped-in ``ModelConfig`` so HF stays happy. ``ModelConfig`` is ``attrs.define(slots=False)``, so dynamic
-            # attribute assignment is allowed.
-            self.config.model_type = type(config).model_type  # type: ignore[misc]
-            self.config.base_model_tp_plan = None  # type: ignore[misc]
-            self.config.base_model_ep_plan = None  # type: ignore[misc]
-            self.config.base_model_pp_plan = None  # type: ignore[misc]
+            # ``PreTrainedModel`` and its loaders read ``model_type`` and the ``base_model_{tp,ep,pp,fsdp}_plan`` fields
+            # off ``self.config`` directly (e.g. in ``conversion_mapping`` and ``post_init``).
+            hf_runtime_config: Any = self.config
+            hf_runtime_config.model_type = type(config).model_type
+            hf_runtime_config.base_model_tp_plan = None
+            hf_runtime_config.base_model_ep_plan = None
+            hf_runtime_config.base_model_pp_plan = None
+            hf_runtime_config.base_model_fsdp_plan = None
             _run_post_init = True
         else:
             nn.Module.__init__(self)
             self.config = config  # type: ignore[assignment]
             self.hf_config = None
             _run_post_init = False
+
+        self.inference_lock = threading.Lock()
 
         self._instantiate_encoders_and_decoders()
         self._initialize_remaining_parameters()
@@ -316,7 +329,7 @@ class CWIPPreTrainedModel(PreTrainedModel):
         find every ``Rope2D``, and rebuild its ``RotaryEmbedding`` from deterministic constants (bit-identical to what
         HF would have loaded).
 
-        Older checkpoints needing QKV-layout normalisation should be loaded via the subclass's ``from_hf_format``
+        Older checkpoints needing QKV-layout normalization should be loaded via the subclass's ``from_hf_format``
         instead.
 
         For ``channels_last``: apply it yourself after the model is on CUDA::

@@ -18,10 +18,15 @@
 ``DatabaseRestApi`` assembles a complete, runnable application surface — health check, the RBAC-gated arbitrator router,
 and the service lifespan — over an injected ``Settings`` instance.
 
-Authentication uses two API keys via the X-API-Key header:
+Authentication uses API keys via the X-API-Key header:
 - Read key: grants access to GET endpoints and /health
 - Admin key: grants access to all endpoints (read + write)
+- Worker key: grants access only to the checker job-coordination endpoints
 - /docs, /redoc, /openapi.json remain unauthenticated
+
+Most routers are mounted behind a blanket read-key guard, so their routes can only ever narrow access further. The
+checker-work router is the exception: a checker pod holds a worker key and nothing else, so a blanket read-key guard
+would reject it before its own per-route dependency ever ran. Those routers declare their auth per route instead.
 """
 
 from collections.abc import AsyncGenerator
@@ -30,17 +35,40 @@ import logging
 
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from services import utils
 from services.database.auth import require_read_key
-from services.database.routers import arbitrator
+from services.database.routers import arbitrator, checker_work
 from services.database.service import DatabaseService
 from services.database.settings import Settings
-from services.framework.response_formatters.json_response_formatter import JsonResponseFormatter
+from services.framework.response_formatters.json_response_formatter import (
+    ErrorEnvelope,
+    JsonResponseFormatter,
+    SuccessEnvelope,
+)
 from utils.environment import Environment
 
 logger = logging.getLogger(__name__)
 json_formatter = JsonResponseFormatter()
+
+
+class HealthStatus(BaseModel):
+    """Payload of ``GET /health``, probed by container readiness checks and by ``ApiClient.check_health``.
+
+    Declared here rather than in ``database.api_models`` because it describes the service rather than any row it
+    serves, and ``check_health`` only looks at the status code. ``extra="forbid"`` for the same reason the row models
+    deliberately allow extras: nothing forwards this payload onward, so there is no compatibility argument for letting
+    undeclared fields through, and forbidding them keeps the declaration honest.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    service: str
+    status: str
+    version: str
+    git_sha: str
+    environment: str
 
 
 class DatabaseRestApi:
@@ -63,6 +91,14 @@ class DatabaseRestApi:
     def routers(self) -> list[APIRouter]:
         """Routers mounted under the read-key guard."""
         return [arbitrator.router]
+
+    def self_guarded_routers(self) -> list[APIRouter]:
+        """Routers that carry their own per-route auth and must not inherit the read-key guard.
+
+        Every route in these routers is responsible for declaring its own dependency; a route that forgets is
+        unauthenticated. That is the cost of admitting callers who do not hold a read key.
+        """
+        return [checker_work.router]
 
     def _build_service(self) -> DatabaseService:
         """Build the service for the app lifespan."""
@@ -102,10 +138,17 @@ class DatabaseRestApi:
 
         for router in self.routers():
             app.include_router(router, dependencies=[Depends(require_read_key)])
+        for router in self.self_guarded_routers():
+            app.include_router(router)
 
         settings = self._settings
 
-        @app.get("/health", dependencies=[Depends(require_read_key)])
+        @app.get(
+            "/health",
+            dependencies=[Depends(require_read_key)],
+            response_model=SuccessEnvelope[HealthStatus],
+            responses={"4XX": {"model": ErrorEnvelope}, "5XX": {"model": ErrorEnvelope}},
+        )
         async def health_check() -> JSONResponse:
             """Health check endpoint."""
             return await json_formatter.format_success(

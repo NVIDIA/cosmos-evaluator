@@ -764,6 +764,14 @@ class TestParallelPatchFormer(unittest.TestCase):
         self.assertEqual(result["patch_type_logits"].shape, (B, 5, H, W))
         self.assertEqual(result["patch_similarity_logits"].shape, (B, 2, H, W))
 
+    def test_forward_camera_only_without_world_features(self) -> None:
+        model = self._make_model(use_separate_necks=True, cross_attn_frequency=None)
+        B, C, H, W = 1, 32, 4, 4
+        camera_features = torch.randn(B, C, H, W)
+        result = model(camera_features, world_features=None)
+        self.assertEqual(result["patch_type_logits"].shape, (B, 5, H, W))
+        self.assertNotIn("patch_similarity_logits", result)
+
     def test_forward_with_deformable_attn(self) -> None:
         model = self._make_model(
             use_deformable_attn=True,

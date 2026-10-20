@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
 py_library(
@@ -23,6 +22,7 @@ py_library(
     visibility = [
         "//checks/hallucination/tests:__pkg__",
         "//services/hallucination:__pkg__",
+        "//services/hallucination/tests:__pkg__",
     ],
     deps = [
         ":frame_processing",
@@ -31,6 +31,8 @@ py_library(
         "//checks/utils:multistorage",
         "//checks/utils:types",
         "//checks/utils:video",
+        "//utils:cancellation",
+        "@pypi//pydantic",
     ],
 )
 
@@ -42,7 +44,7 @@ py_library(
     ],
     deps = [
         "@opencv_python_headless",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -58,7 +60,7 @@ py_binary(
         ":processor",
         "//checks/utils:config_manager",
         "//checks/utils:multistorage",
-        requirement("python-dotenv"),
-        requirement("pyyaml"),
+        "@pypi//python_dotenv",
+        "@pypi//pyyaml",
     ],
 )

@@ -17,7 +17,7 @@
 Common CLI utilities shared across object-evaluation checks.
 
 This module provides reusable functions for command-line interface operations that are shared across multiple check
-modules (objects, egomotion, vlm, etc.).
+modules (objects, hallucination, attribute verification, physical plausibility, etc.).
 """
 
 import logging

@@ -13,25 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
-    name = "configs",
-    srcs = [
-        "model.py",
-        "pe_configs.py",
-    ],
-    visibility = [
-        "//checks/utils/models/cwip/modules:__pkg__",
-        "//checks/utils/models/cwip/modules/configs/defaults/tests:__pkg__",
-        "//checks/utils/models/cwip/modules/tests:__pkg__",
-    ],
+    name = "model",
+    srcs = ["model.py"],
+    visibility = ["//checks/utils/models/cwip:__subpackages__"],
     deps = [
-        "@detectron2//:config",
-        requirement("attrs"),
-        requirement("einops"),
-        requirement("torch"),
-        requirement("timm"),
+        "@pypi//attrs",
+        "@pypi//omegaconf",
+    ],
+)
+
+py_library(
+    name = "pe_configs",
+    srcs = ["pe_configs.py"],
+    visibility = ["//checks/utils/models/cwip:__subpackages__"],
+    deps = [
+        "@pypi//attrs",
+        "@pypi//torch",
     ],
 )

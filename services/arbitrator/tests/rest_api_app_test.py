@@ -16,11 +16,13 @@
 """End-to-end tests for the client-agnostic Arbitrator app (``rest_api_common.ArbitratorApp``).
 
 Drives the async submit-and-poll lifecycle (``POST /process/async`` + ``GET /executions/{id}``) through FastAPI's
-``TestClient`` with the lifespan (and scheduler) running. Both the per-call health-probe clients and the lifespan
-dispatch client are the single patched ``httpx.AsyncClient`` mock, and the Database REST API is a stateful in-memory
-``ApiClient`` mock, so the whole admission -> dispatch -> finalize path runs in-process without network or a DB.
+``TestClient`` with the lifespan (scheduler and job monitor) running. The health-probe clients are a patched
+``httpx.AsyncClient`` mock, and the Database REST API is a stateful in-memory ``ApiClient`` mock that also stands in
+for the checker fleet: anything the arbitrator writes to the job table comes back finished on the next poll. So the
+whole admission -> enqueue -> claim -> finalize path runs in-process without a network or a database.
 """
 
+from datetime import datetime
 import time
 from typing import Any
 import unittest
@@ -30,16 +32,24 @@ from fastapi import status
 from fastapi.testclient import TestClient
 import httpx
 
-from database.api_client import ApiClient
+from database.api_client import ApiClient, CheckerExecutionWrite
+from database.api_models import (
+    ArbitratorExecutionRow,
+    CheckerExecutionRow,
+    CheckerExecutionStateRow,
+    ClientRow,
+)
+from database.statuses import CHECKER_TERMINAL_STATUSES
 from services.arbitrator.dependency_graph import DependencyGraph
 from services.arbitrator.rest_api_common import ArbitratorApp, check_service_health
 from services.arbitrator.settings import Settings
+from services.arbitrator.waiting_room_queue import WaitingRoom
 
 _CONFIG = {"av.objects_single_view": {"enabled": True, "deps": []}}
 _ENDPOINTS = {"av.objects_single_view": "http://objects"}
 
-# ``@cosmos_eval//utils:git_sha`` is not in this test's runfiles; stub it for the whole process. The patch is
-# intentionally never stopped (mirrors the production behavior of a fixed commit sha per replica).
+# ``//utils:git_sha`` is not in this test's runfiles; stub it for the whole process. The patch is intentionally never
+# stopped (mirrors the production behavior of a fixed commit sha per replica).
 _git_sha_patcher = patch("services.utils.get_git_sha", return_value="test_sha")
 _git_sha_patcher.start()
 
@@ -58,29 +68,29 @@ def _build_settings() -> Settings:
 
 
 class _TestArbitratorApp(ArbitratorApp):
-    """Base app with an injected mock DB client and sync (non-streaming) dispatch for single-view.
-
-    Clearing the dispatch table routes ``av.objects_single_view`` through the default sync ``send_checker_request``
-    path (production routes it to streaming), so the test drives it via the mocked ``client.post``.
-    """
+    """Base app with an injected mock DB client."""
 
     def __init__(self, settings: Settings, api_client: Any) -> None:
         super().__init__(settings=settings)
         self._injected_client = api_client
-        self._dispatch_table.clear()
 
     def init_api_client(self) -> Any:
         return self._injected_client
 
 
-def make_mock_api_client(request_id: int = 100) -> AsyncMock:
+def make_mock_api_client(request_id: int = 100, checker_result: dict[str, Any] | None = None) -> AsyncMock:
     """Build a minimally-stateful ``ApiClient`` mock so ``post_and_await`` can observe finalization.
 
     ``create_execution`` mints a fresh request_id; ``update_execution`` records the latest status/response/duration
     keyed by request_id and ``get_execution`` plays it back; checker rows are tracked similarly.
+
+    ``get_checker_execution_states`` doubles as the checker fleet: every job the arbitrator has written to the table
+    reads back claimed and finished, carrying ``checker_result`` as its payload. That is the only signal the
+    arbitrator ever gets that a checker ran, so it is all a test needs to stand one up.
     """
     mock = AsyncMock(spec=ApiClient)
-    mock.record_client.return_value = {"client_id": 1, "ip_address": "127.0.0.1", "name": None, "description": None}
+    mock.record_client.return_value = ClientRow(client_id=1, ip_address="127.0.0.1", name=None, description=None)
+    mock.requeue_expired_checker_jobs.return_value = []
 
     execution_states: dict[int, dict[str, Any]] = {}
     checker_states: dict[int, dict[int, dict[str, Any]]] = {}
@@ -115,8 +125,9 @@ def make_mock_api_client(request_id: int = 100) -> AsyncMock:
                 state[key] = kwargs[key]
         return True
 
-    async def _get_execution(req_id: int) -> dict[str, Any]:
-        return dict(execution_states.get(req_id, {}))
+    async def _get_execution(req_id: int) -> ArbitratorExecutionRow | None:
+        state = execution_states.get(req_id)
+        return ArbitratorExecutionRow.model_validate(state) if state else None
 
     async def _create_checker_execution(**kwargs: Any) -> int:
         execution_id = next_checker_id[0]
@@ -132,18 +143,48 @@ def make_mock_api_client(request_id: int = 100) -> AsyncMock:
         }
         return execution_id
 
-    async def _update_checker_execution(**kwargs: Any) -> bool:
+    async def _update_checker_execution(**kwargs: Any) -> CheckerExecutionWrite:
         execution_id = kwargs.get("execution_id")
+        status = kwargs.get("status")
         for rows in checker_states.values():
-            if execution_id in rows:
-                for key, value in kwargs.items():
-                    if key != "execution_id":
-                        rows[execution_id][key] = value
-                break
-        return True
+            if execution_id not in rows:
+                continue
+            # Same terminal guard the real endpoint applies, so a test cannot pass here on a write the server
+            # would have refused.
+            existing = rows[execution_id].get("status")
+            if existing in CHECKER_TERMINAL_STATUSES and existing != status:
+                return CheckerExecutionWrite(written=False, existing_status=existing)
+            for key, value in kwargs.items():
+                if key != "execution_id":
+                    # Mirror ApiClient.update_checker_execution, which serializes datetimes to ISO strings; the
+                    # real GET plays back JSON strings, so store strings here too (not raw datetime objects).
+                    rows[execution_id][key] = value.isoformat() if isinstance(value, datetime) else value
+            break
+        return CheckerExecutionWrite(written=True, existing_status=None)
 
-    async def _get_checker_executions_for_request(req_id: int) -> list[dict[str, Any]]:
-        return [dict(row) for row in checker_states.get(req_id, {}).values()]
+    async def _get_checker_executions_for_request(req_id: int) -> list[CheckerExecutionRow]:
+        return [CheckerExecutionRow.model_validate(row) for row in checker_states.get(req_id, {}).values()]
+
+    async def _get_checker_execution_states(execution_ids: list[int]) -> list[CheckerExecutionStateRow]:
+        wanted = set(execution_ids)
+        states = []
+        for rows in checker_states.values():
+            for execution_id, row in rows.items():
+                if execution_id not in wanted:
+                    continue
+                row["status"] = "success"
+                row["response_json"] = {"success": True, "data": checker_result or {}, "metadata": {}}
+                states.append(
+                    CheckerExecutionStateRow(
+                        execution_id=execution_id,
+                        status="success",
+                        response_json=row["response_json"],
+                        error_message=None,
+                        claimed_by="checker-pod",
+                        attempt=1,
+                    )
+                )
+        return states
 
     mock.create_execution.side_effect = _create_execution
     mock.update_execution.side_effect = _update_execution
@@ -151,6 +192,7 @@ def make_mock_api_client(request_id: int = 100) -> AsyncMock:
     mock.create_checker_execution.side_effect = _create_checker_execution
     mock.update_checker_execution.side_effect = _update_checker_execution
     mock.get_checker_executions_for_request.side_effect = _get_checker_executions_for_request
+    mock.get_checker_execution_states.side_effect = _get_checker_execution_states
     return mock
 
 
@@ -194,18 +236,15 @@ def post_and_await(client: TestClient, body: dict, *, poll_interval: float = 0.0
 class TestSubmitAndPoll(unittest.TestCase):
     """The async submit-and-poll lifecycle over the client-agnostic base app."""
 
+    @patch.object(WaitingRoom, "JOB_POLL_JITTER", 0.0)
+    @patch.object(WaitingRoom, "JOB_POLL_INTERVAL", 0.01)
     @patch("services.arbitrator.rest_api_common.httpx.AsyncClient")
     def test_happy_path_runs_single_view_to_success(self, mock_client_cls: MagicMock) -> None:
         mock_http = AsyncMock()
         mock_client_cls.return_value.__aenter__.return_value = mock_http
         mock_http.get.return_value = _health_response(healthy=True)
 
-        process_response = MagicMock()
-        process_response.status_code = status.HTTP_200_OK
-        process_response.json.return_value = {"success": True, "data": {"score": 0.95}, "metadata": {}}
-        mock_http.post.return_value = process_response
-
-        api_client = make_mock_api_client()
+        api_client = make_mock_api_client(checker_result={"score": 0.95})
         app = _TestArbitratorApp(_build_settings(), api_client).create_app()
         with TestClient(app) as client:
             response = post_and_await(client, _single_view_body())

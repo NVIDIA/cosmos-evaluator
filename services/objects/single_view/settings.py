@@ -25,10 +25,11 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import SettingsConfigDict
 
+from services.framework.worker_settings import WorkerDatabaseSettings
 from services.settings_base import SettingsBase
 
 
-class Settings(SettingsBase):
+class Settings(WorkerDatabaseSettings):
     """Settings for the Objects service."""
 
     process_concurrency_limit: int = Field(default=3, ge=1)

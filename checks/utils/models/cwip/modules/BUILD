@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
@@ -28,8 +27,28 @@ py_library(
         "//checks/utils/models/cwip/modules/configs/defaults/tests:__pkg__",
         "//checks/utils/models/cwip/modules/tests:__pkg__",
         "//checks/utils/models/cwip/tests:__pkg__",
+        "//checks/utils/models/cwip/tools:__pkg__",
         "//checks/utils/models/cwip/visualization:__pkg__",
         "//checks/utils/models/cwip/visualization/tests:__pkg__",
+    ],
+    deps = ["//checks/utils/models/cwip/visualization:world_model_utils"],
+)
+
+py_library(
+    name = "presence",
+    srcs = ["presence.py"],
+    visibility = [
+        "//checks/objects/single_view:__pkg__",
+        "//checks/objects/single_view/tests:__pkg__",
+        "//checks/utils/models/cwip/modules/tests:__pkg__",
+        "//checks/utils/models/cwip/tools:__pkg__",
+        "//checks/utils/models/cwip/tools/tests:__pkg__",
+        "//checks/utils/models/cwip/visualization:__pkg__",
+        "//checks/utils/models/cwip/visualization/tests:__pkg__",
+    ],
+    deps = [
+        "//checks/utils/models/cwip/visualization:world_model_utils",
+        "@pypi//torch",
     ],
 )
 
@@ -43,37 +62,61 @@ py_library(
         "//checks/utils/models/cwip/tools:__pkg__",
     ],
     deps = [
-        "//checks/utils/models/cwip/modules/configs/defaults:configs",
+        "//checks/utils/models/cwip/modules/configs/defaults:model",
         "@perception_models//:vision_encoder",
-        requirement("huggingface_hub"),
-        requirement("torch"),
-        requirement("transformers"),
+        "@pypi//huggingface_hub",
+        "@pypi//torch",
+        "@pypi//transformers",
     ],
 )
 
 py_library(
-    name = "modules",
-    srcs = [
-        "attention.py",
-        "parallel_patchformer.py",
-        "parallel_pe.py",
-        "parallelism.py",
-    ],
-    visibility = [
-        "//checks/utils/models/cwip:__pkg__",
-        "//checks/utils/models/cwip/modules/configs/defaults/tests:__pkg__",
-        "//checks/utils/models/cwip/modules/tests:__pkg__",
-        "//checks/utils/models/cwip/visualization/tests:__pkg__",
-    ],
+    name = "attention",
+    srcs = ["attention.py"],
+    visibility = ["//checks/utils/models/cwip:__subpackages__"],
     deps = [
+        ":parallelism",
+        "@perception_models//:vision_encoder",
+        "@pypi//einops",
+        "@pypi//timm",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "parallelism",
+    srcs = ["parallelism.py"],
+    visibility = ["//checks/utils/models/cwip:__subpackages__"],
+    deps = [
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "parallel_pe",
+    srcs = ["parallel_pe.py"],
+    visibility = ["//checks/utils/models/cwip:__subpackages__"],
+    deps = [
+        ":attention",
+        ":parallelism",
+        "//checks/utils/models/cwip/modules/configs/defaults:pe_configs",
+        "@perception_models//:vision_encoder",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "parallel_patchformer",
+    srcs = ["parallel_patchformer.py"],
+    visibility = ["//checks/utils/models/cwip:__subpackages__"],
+    deps = [
+        ":attention",
         ":class_mapping",
-        "//checks/utils/models/cwip/modules/configs/defaults:configs",
+        ":parallelism",
         "//checks/utils/models/cwip/visualization:patch_vis_utils",
         "//checks/utils/models/cwip/visualization:world_model_utils",
         "@perception_models//:vision_encoder",
-        requirement("attrs"),
-        requirement("einops"),
-        requirement("torch"),
-        requirement("timm"),
+        "@pypi//einops",
+        "@pypi//torch",
     ],
 )

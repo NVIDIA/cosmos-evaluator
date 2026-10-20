@@ -27,6 +27,7 @@ import numpy as np
 from numpy.testing import assert_array_almost_equal
 
 from checks.utils.rds_data_loader import RdsDataLoader
+from checks.utils.rds_geometry import RDSGeometry
 
 
 class TestRdsDataLoader(unittest.TestCase):
@@ -193,6 +194,77 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(loader.session_uuid, self.session_uuid)
         self.assertEqual(loader.CAMERA_RESCALED_RESOLUTION_WIDTH, 1280)
         self.assertEqual(loader.CAMERA_RESCALED_RESOLUTION_HEIGHT, 720)
+
+    @patch.object(RdsDataLoader, "get_sample")
+    @patch.object(RdsDataLoader, "_get_static_objects")
+    @patch.object(RdsDataLoader, "_get_dynamic_object_data_all_frames")
+    def test_get_object_data_for_frame_stamps_ego_distance(
+        self, mock_get_dynamic: MagicMock, mock_get_static: MagicMock, mock_get_sample: MagicMock
+    ) -> None:
+        """get_object_data_for_frame stamps the loader-recorded ego_distance_m on each per-frame view (None for
+        centroid-less geometry / no ego pose), and get_object_ego_distances returns the full per-frame map."""
+        mock_get_dynamic.return_value = ({}, 0)
+        mock_get_static.return_value = {}
+        loader = RdsDataLoader(self.dataset_dir, self.clip_id)
+
+        def _geom(dist: float | None) -> MagicMock:
+            g = MagicMock(spec=RDSGeometry)  # spec so isinstance(g, RDSGeometry) holds
+            g.ego_ground_distance_m.return_value = dist
+            return g
+
+        # Dynamic obj 1 (30m at frame 0, 20m at frame 1); obj 2 centroid-less (None); obj 3 has no geometry key.
+        loader.all_dynamic_objects = {
+            0: {"1": {"geometry": _geom(30.0)}, "2": {"geometry": _geom(None)}},
+            1: {"1": {"geometry": _geom(20.0)}, "3": {"geometry": None}},
+        }
+        with patch.object(loader, "load_ego_poses", return_value={0: np.eye(4), 1: np.eye(4)}):
+            frame0 = loader.get_object_data_for_frame(0)
+            self.assertEqual(frame0["1"]["ego_distance_m"], 30.0)
+            self.assertIsNone(frame0["2"]["ego_distance_m"])  # centroid-less -> None
+            self.assertIsNone(loader.get_object_data_for_frame(1)["3"]["ego_distance_m"])  # no geometry -> None
+
+            dists = loader.get_object_ego_distances()
+            self.assertEqual(dists[0]["1"], 30.0)
+            self.assertEqual(dists[1]["1"], 20.0)  # per-frame, not min-aggregated
+            self.assertIsNone(dists[0]["2"])
+
+    @patch.object(RdsDataLoader, "get_sample")
+    @patch.object(RdsDataLoader, "_get_static_objects")
+    @patch.object(RdsDataLoader, "_get_dynamic_object_data_all_frames")
+    def test_stamp_ego_distance_none_when_no_ego_pose(
+        self, mock_get_dynamic: MagicMock, mock_get_static: MagicMock, mock_get_sample: MagicMock
+    ) -> None:
+        """A frame with no ego pose stamps ego_distance_m=None (rather than raising or recomputing)."""
+        mock_get_dynamic.return_value = ({}, 0)
+        mock_get_static.return_value = {}
+        loader = RdsDataLoader(self.dataset_dir, self.clip_id)
+        geom = MagicMock(spec=RDSGeometry)
+        geom.ego_ground_distance_m.return_value = 12.0
+        loader.all_dynamic_objects = {5: {"1": {"geometry": geom}}}
+        with patch.object(loader, "load_ego_poses", return_value={}):  # frame 5 absent
+            frame5 = loader.get_object_data_for_frame(5)
+            self.assertIsNone(frame5["1"]["ego_distance_m"])
+            geom.ego_ground_distance_m.assert_not_called()
+
+    @patch.object(RdsDataLoader, "get_sample")
+    @patch.object(RdsDataLoader, "_get_static_objects")
+    @patch.object(RdsDataLoader, "_get_dynamic_object_data_all_frames")
+    def test_get_object_ego_distances_static_only_frame(
+        self, mock_get_dynamic: MagicMock, mock_get_static: MagicMock, mock_get_sample: MagicMock
+    ) -> None:
+        """A static object on a frame with no dynamic objects is still visited, stamped, and in the ego-distance map."""
+        mock_get_dynamic.return_value = ({}, 0)
+        mock_get_static.return_value = {}
+        loader = RdsDataLoader(self.dataset_dir, self.clip_id)
+        geom = MagicMock(spec=RDSGeometry)  # spec so isinstance(geom, RDSGeometry) holds after the per-frame deepcopy
+        geom.ego_ground_distance_m.return_value = 42.0
+        loader.all_dynamic_objects = {}  # no dynamic frames at all -> frame 7 comes only from the static object
+        loader.all_static_objects = {"tl7": {"is_static": True, "geometry_per_frame": {7: geom}}}
+        with patch.object(loader, "load_ego_poses", return_value={7: np.eye(4)}):
+            dists = loader.get_object_ego_distances()
+            self.assertIn(7, dists)  # static-only frame present in the map (union of dynamic + static frames)
+            self.assertEqual(dists[7]["tl7"], 42.0)
+            self.assertEqual(loader.get_object_data_for_frame(7, include_static=True)["tl7"]["ego_distance_m"], 42.0)
 
     @patch.object(RdsDataLoader, "get_sample")
     def test_get_camera_intrinsics_array_pinhole(self, mock_get_sample: MagicMock) -> None:
@@ -367,6 +439,47 @@ class TestRdsDataLoader(unittest.TestCase):
             self.assertIn(frame_idx, result)
             self.assertEqual(result[frame_idx].shape, (4, 4))
 
+    @patch.object(RdsDataLoader, "get_camera_intrinsics")
+    @patch.object(RdsDataLoader, "get_camera_poses")
+    def test_load_camera_data(self, mock_get_poses: MagicMock, mock_get_intrinsics: MagicMock) -> None:
+        """Test load_camera_data returns poses and the ftheta intrinsics model, delegating to the getters."""
+        mock_poses = {0: np.eye(4)}
+        mock_model = Mock()
+        mock_get_poses.return_value = mock_poses
+        mock_get_intrinsics.return_value = mock_model
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+
+        camera_poses, camera_model = loader.load_camera_data("camera_front")
+
+        self.assertIs(camera_poses, mock_poses)
+        self.assertIs(camera_model, mock_model)
+        mock_get_poses.assert_called_once_with("camera_front")
+        mock_get_intrinsics.assert_called_once_with("camera_front", "ftheta")
+
+    @patch.object(RdsDataLoader, "get_camera_poses")
+    def test_load_ego_poses(self, mock_get_poses: MagicMock) -> None:
+        """Test load_ego_poses delegates to get_camera_poses using the ego reference camera."""
+        mock_poses = {0: np.eye(4), 1: np.eye(4)}
+        mock_get_poses.return_value = mock_poses
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+
+        result = loader.load_ego_poses()
+
+        self.assertIs(result, mock_poses)
+        mock_get_poses.assert_called_once_with(RdsDataLoader.EGO_REFERENCE_CAMERA)
+
+    @patch.object(RdsDataLoader, "get_camera_poses")
+    def test_load_ego_poses_propagates_error(self, mock_get_poses: MagicMock) -> None:
+        """Test load_ego_poses propagates errors from get_camera_poses (no graceful fallback in the loader)."""
+        mock_get_poses.side_effect = FileNotFoundError("pose file missing")
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+
+        with self.assertRaises(FileNotFoundError):
+            loader.load_ego_poses()
+
     @patch.object(RdsDataLoader, "get_sample")
     def test_get_dynamic_object_data_all_frames(self, mock_get_sample: MagicMock) -> None:
         """Test get_dynamic_object_data_all_frames method."""
@@ -381,16 +494,44 @@ class TestRdsDataLoader(unittest.TestCase):
         loader.clip_id = self.clip_id
         loader.OBJECT_FOLDER = "all_object_info"
 
-        result, max_object_id = loader._get_dynamic_object_data_all_frames()
+        result, next_object_id = loader._get_dynamic_object_data_all_frames()
 
         self.assertIsInstance(result, dict)
         self.assertEqual(len(result), 2)
-        self.assertEqual(max_object_id, 1)
+        # One *past* the highest dynamic ID (objects are "0" and "1"), not the highest itself: callers use
+        # this as the next free ID, so returning the maximum handed the first allocated static an ID that a
+        # dynamic object already owned. Stated as the invariant as well as the constant, because it is the
+        # invariant every ID allocator downstream depends on.
+        self.assertEqual(next_object_id, 2)
+        highest_dynamic = max(int(tid) for frame in result.values() for tid in frame)
+        self.assertGreater(next_object_id, highest_dynamic)
         for frame_idx in range(2):
             self.assertIn(frame_idx, result)
             for obj_info in result[frame_idx].values():
                 self.assertIn("geometry", obj_info)
                 self.assertFalse(obj_info["is_static"])
+
+    @patch.object(RdsDataLoader, "get_sample")
+    def test_clip_with_no_dynamic_objects_starts_the_id_space_at_zero(self, mock_get_sample: MagicMock) -> None:
+        """A static-only clip has nothing to clear, so the first free ID is 0, not 1.
+
+        The seed is "one past the highest dynamic ID", and with no dynamic objects there is no highest.
+        Starting at 1 would leave 0 held by nobody and shift every static in the clip for no reason.
+        """
+        mock_get_sample.return_value = {f"{i}.all_object_info.json": {} for i in range(2)}
+        tar_path = self.dataset_dir / "all_object_info" / f"{self.clip_id}.tar"
+        tar_path.touch()
+
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.dataset_dir = self.dataset_dir
+        loader.clip_id = self.clip_id
+        loader.OBJECT_FOLDER = "all_object_info"
+
+        result, next_object_id = loader._get_dynamic_object_data_all_frames()
+
+        self.assertEqual(len(result), 2)  # the frames exist
+        self.assertFalse(any(result.values()))  # ...and carry no objects
+        self.assertEqual(next_object_id, 0)
 
     @patch.object(RdsDataLoader, "get_sample")
     def test_get_dynamic_object_data_missing_fields(self, mock_get_sample: MagicMock) -> None:
@@ -669,6 +810,145 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(obj["object_type"], "TrafficLight")
         self.assertNotIn("state_per_frame", obj)
 
+    def test_state_per_frame_from_labels_holds_each_label_forward(self) -> None:
+        """Each 10 Hz label fills its own three RDS indices; an unlabeled slot and the uncovered tail read unknown."""
+        obj = {
+            "geometry_per_frame": {0: Mock(), 3: Mock(), 9: Mock()},
+            "attributes_per_frame": {0: {"state": "red"}, 3: {"state": "green"}, 9: {"state": "red"}},
+        }
+
+        state_per_frame = RdsDataLoader._state_per_frame_from_labels(obj, 11)
+
+        self.assertEqual(
+            state_per_frame,
+            ["red"] * 3 + ["green"] * 3 + ["unknown"] * 3 + ["red"] * 2,
+        )
+
+    def test_state_per_frame_from_labels_rejects_unusable_observations(self) -> None:
+        """A light with no observations, or with an observation whose state is missing or empty, gets no list."""
+        cases: dict[str, dict[str, Any]] = {
+            "no observations": {"geometry_per_frame": {}, "attributes_per_frame": {}},
+            "observation without attributes": {
+                "geometry_per_frame": {0: Mock(), 3: Mock()},
+                "attributes_per_frame": {0: {"state": "red"}},
+            },
+            "observation without state": {
+                "geometry_per_frame": {0: Mock(), 3: Mock()},
+                "attributes_per_frame": {0: {"state": "red"}, 3: {"feature_id": "7"}},
+            },
+            "empty state": {
+                "geometry_per_frame": {0: Mock()},
+                "attributes_per_frame": {0: {"state": " "}},
+            },
+        }
+        for name, obj in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(RdsDataLoader._state_per_frame_from_labels(obj, 6))
+
+    def _label_state_loader(self, label_frames: list[int]) -> RdsDataLoader:
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.clip_id = self.clip_id
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader._cached_per_frame_labels = {"3d_traffic_lights": {frame: [] for frame in label_frames}}
+        return loader
+
+    def test_label_state_num_frames_spans_the_pose_axis(self) -> None:
+        loader = self._label_state_loader([0, 3, 6])
+
+        self.assertEqual(loader._label_state_num_frames({i: np.eye(4) for i in range(8)}), 8)
+
+    def test_label_state_num_frames_without_poses_ends_after_last_hold(self) -> None:
+        loader = self._label_state_loader([0, 3, 6])
+
+        self.assertEqual(loader._label_state_num_frames({}), 9)
+
+    def test_label_state_num_frames_none_without_per_frame_labels(self) -> None:
+        loader = self._label_state_loader([])
+
+        self.assertIsNone(loader._label_state_num_frames({0: np.eye(4)}))
+
+    def test_label_state_num_frames_none_when_labels_are_off_grid(self) -> None:
+        loader = self._label_state_loader([0, 3, 5])
+
+        with self.assertLogs("checks.utils.rds_data_loader", level="WARNING") as logs:
+            self.assertIsNone(loader._label_state_num_frames({0: np.eye(4)}))
+        self.assertIn("off the every-3 RDS index grid", logs.output[0])
+
+    def _per_frame_traffic_light_loader(self) -> RdsDataLoader:
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader.clip_id = self.clip_id
+        loader.object_count = 0
+        loader.LANE_LINE_FOLDER = "3d_lanelines"
+        loader.ROAD_BOUNDARY_FOLDER = "3d_road_boundaries"
+        loader.WAIT_LINE_FOLDER = "3d_wait_lines"
+        loader.TRAFFIC_LIGHT_FOLDER = "3d_traffic_lights"
+        loader.TRAFFIC_SIGN_FOLDER = "3d_traffic_signs"
+        loader.CROSSWALK_FOLDER = "3d_crosswalks"
+        loader._cached_canonical_static_frame_axis = [0, 3]
+        return loader
+
+    @staticmethod
+    def _traffic_light_label(offset: float, state: str) -> dict[str, Any]:
+        vertices = np.array(
+            [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1.0]],
+            dtype=np.float32,
+        )
+        return {"vertices": vertices + offset, "geom_type": "cuboid", "attributes": {"state": state}}
+
+    def _fake_traffic_light_labels(self) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]]]:
+        """One canonical light observed at frames 0 and 3, plus a light at frame 3 that matches no canonical."""
+        canonical = [self._traffic_light_label(0.0, "red")]
+        per_frame = {
+            0: [self._traffic_light_label(0.0, "red")],
+            3: [self._traffic_light_label(0.0, "green"), self._traffic_light_label(500.0, "red")],
+        }
+        return canonical, per_frame
+
+    @patch.object(RdsDataLoader, "_ego_poses_for_synthesized_canonical")
+    @patch.object(RdsDataLoader, "get_per_frame_labels")
+    @patch.object(RdsDataLoader, "get_labels")
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
+    def test_get_static_objects_builds_traffic_light_state_from_per_frame_labels(
+        self,
+        _mock_status: MagicMock,
+        mock_get_labels: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_ego_poses: MagicMock,
+    ) -> None:
+        """Without a status entry, canonical and synthesized lights both take their state from per-frame labels."""
+        canonical, per_frame = self._fake_traffic_light_labels()
+        mock_get_labels.side_effect = lambda folder: canonical if folder == "3d_traffic_lights" else []
+        mock_get_per_frame_labels.side_effect = lambda folder: per_frame if folder == "3d_traffic_lights" else {}
+        mock_ego_poses.return_value = {i: np.eye(4) for i in range(8)}
+
+        result = self._per_frame_traffic_light_loader()._get_static_objects()
+
+        self.assertEqual(set(result), {"0", "1"})
+        self.assertEqual(result["0"]["state_per_frame"], ["red"] * 3 + ["green"] * 3 + ["unknown"] * 2)
+        self.assertIsNone(result["1"]["object_type_index"])
+        self.assertEqual(result["1"]["state_per_frame"], ["unknown"] * 3 + ["red"] * 3 + ["unknown"] * 2)
+
+    @patch.object(RdsDataLoader, "_ego_poses_for_synthesized_canonical")
+    @patch.object(RdsDataLoader, "get_per_frame_labels")
+    @patch.object(RdsDataLoader, "get_labels")
+    @patch.object(RdsDataLoader, "_get_all_traffic_light_status")
+    def test_get_static_objects_prefers_traffic_light_status_over_per_frame_labels(
+        self,
+        mock_status: MagicMock,
+        mock_get_labels: MagicMock,
+        mock_get_per_frame_labels: MagicMock,
+        mock_ego_poses: MagicMock,
+    ) -> None:
+        canonical, per_frame = self._fake_traffic_light_labels()
+        mock_status.return_value = {"0": {"state": ["yellow"] * 8}}
+        mock_get_labels.side_effect = lambda folder: canonical if folder == "3d_traffic_lights" else []
+        mock_get_per_frame_labels.side_effect = lambda folder: per_frame if folder == "3d_traffic_lights" else {}
+        mock_ego_poses.return_value = {i: np.eye(4) for i in range(8)}
+
+        result = self._per_frame_traffic_light_loader()._get_static_objects()
+
+        self.assertEqual(result["0"]["state_per_frame"], ["yellow"] * 8)
+
     @patch.object(RdsDataLoader, "get_labels")
     @patch.object(RdsDataLoader, "get_per_frame_labels", return_value={})
     @patch.object(RdsDataLoader, "_get_all_traffic_light_status", return_value={})
@@ -824,6 +1104,7 @@ class TestRdsDataLoader(unittest.TestCase):
         canonical_geometry = ("polyline", "canonical")
         per_frame_geometry = ("polyline", "frame-0")
         loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader._object_ego_distances = {}
         loader.all_dynamic_objects = {0: {"0": {"object_type": "Car"}}, 1: {"1": {"object_type": "Pedestrian"}}}
         loader.all_static_objects = {
             "100": {
@@ -860,6 +1141,29 @@ class TestRdsDataLoader(unittest.TestCase):
         # Test missing frame
         result = loader.get_object_data_for_frame(999, include_static=False)
         self.assertEqual(len(result), 0)
+
+    def test_static_object_sharing_a_dynamic_id_is_reported(self) -> None:
+        """A static whose ID collides with a dynamic one must not disappear silently.
+
+        Dynamic and static objects share one key space in the merged view, so a duplicate ID replaces a real
+        dynamic object and every occlusion-aware consumer (``SceneRasterizer`` and everything reading through
+        it) then measures the wrong geometry. That is always an ID-allocation bug upstream, so the merge is
+        required to say so rather than corrupt results quietly.
+        """
+        loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader._object_ego_distances = {}
+        loader.all_dynamic_objects = {0: {"7": {"object_type": "Car"}}}
+        loader.all_static_objects = {
+            "7": {"object_type": "LaneLine", "is_static": True, "geometry_per_frame": {0: ("polyline", "f0")}}
+        }
+
+        with self.assertLogs("checks.utils.rds_data_loader", level="WARNING") as captured:
+            result = loader.get_object_data_for_frame(0, include_static=True)
+
+        self.assertEqual(len(result), 1)
+        self.assertIn("shadows a dynamic object", "\n".join(captured.output))
+        self.assertIn("LaneLine", "\n".join(captured.output))
+        self.assertIn("Car", "\n".join(captured.output))
 
     def test_get_fps_object(self) -> None:
         """Test get_fps for object data type."""
@@ -1363,12 +1667,18 @@ class TestRdsDataLoader(unittest.TestCase):
         self.assertEqual(canonical_track["object_type"], "LaneLine")
         # Canonical geometry is preserved (frame-independent).
         self.assertIsNotNone(canonical_track["geometry"])
-        # Per-frame entries are the per-frame instances, NOT the canonical
-        # replicated. Compare object identities.
+        # Per-frame entries are the per-frame instances, NOT the canonical replicated across frames. Compare
+        # vertices rather than identity: ``geometry`` is now the greatest-coverage observation, so it may
+        # legitimately *be* one of the per-frame instances rather than the canonical label's geometry.
         self.assertIn(0, canonical_track["geometry_per_frame"])
         self.assertIn(3, canonical_track["geometry_per_frame"])
-        self.assertIsNot(canonical_track["geometry_per_frame"][0], canonical_track["geometry"])
-        self.assertIsNot(canonical_track["geometry_per_frame"][3], canonical_track["geometry"])
+        np.testing.assert_allclose(
+            canonical_track["geometry_per_frame"][0].vertices_world, per_frame_match_0, rtol=1e-6
+        )
+        np.testing.assert_allclose(
+            canonical_track["geometry_per_frame"][3].vertices_world, per_frame_match_3, rtol=1e-6
+        )
+        self.assertIsNot(canonical_track["geometry_per_frame"][0], canonical_track["geometry_per_frame"][3])
 
         # Synthesized track exists at frame 3 only and adopts that frame's
         # geometry as its canonical.
@@ -1901,6 +2211,7 @@ class TestRdsDataLoader(unittest.TestCase):
     def test_get_object_data_for_frame_does_not_modify_class_members(self) -> None:
         """Test that get_object_data_for_frame does not expose internal state to mutation."""
         loader = RdsDataLoader.__new__(RdsDataLoader)
+        loader._object_ego_distances = {}
         loader.all_dynamic_objects = {
             0: {
                 "0": {"object_type": "Car", "score": 0.9},

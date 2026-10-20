@@ -226,6 +226,7 @@ class TestCWIPPreTrainedModelInit(unittest.TestCase):
         self.assertIsNone(model.config.base_model_tp_plan)
         self.assertIsNone(model.config.base_model_ep_plan)
         self.assertIsNone(model.config.base_model_pp_plan)
+        self.assertIsNone(model.config.base_model_fsdp_plan)
 
     def test_abstract_reconstruct_raises_not_implemented(self) -> None:
         # Calling the unimplemented base hook directly must raise.

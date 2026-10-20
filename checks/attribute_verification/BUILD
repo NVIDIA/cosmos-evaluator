@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
 py_library(
@@ -27,8 +26,9 @@ py_library(
     srcs = ["question_generator.py"],
     visibility = ["//checks/attribute_verification/tests:__pkg__"],
     deps = [
-        "//checks/attribute_verification:common",
-        requirement("openai"),
+        ":common",
+        "@pypi//openai",
+        "@pypi//pydantic",
     ],
 )
 
@@ -37,9 +37,9 @@ py_library(
     srcs = ["vlm_verifier.py"],
     visibility = ["//checks/attribute_verification/tests:__pkg__"],
     deps = [
-        "//checks/attribute_verification:common",
-        requirement("openai"),
-        requirement("multi-storage-client"),
+        ":common",
+        "@pypi//multi_storage_client",
+        "@pypi//openai",
     ],
 )
 
@@ -49,11 +49,14 @@ py_library(
     data = ["//checks:config"],
     visibility = ["//visibility:public"],
     deps = [
-        "//checks/attribute_verification:question_generator",
-        "//checks/attribute_verification:vlm_verifier",
+        ":question_generator",
+        ":vlm_verifier",
         "//checks/utils:config_manager",
         "//utils:bazel",
-        requirement("fastapi"),
+        "//utils:cancellation",
+        "@pypi//fastapi",
+        "@pypi//openai",
+        "@pypi//pydantic",
     ],
 )
 
@@ -70,7 +73,7 @@ py_binary(
         "//checks/utils:config_manager",
         "//checks/utils:multistorage",
         "//utils:bazel",
-        requirement("python-dotenv"),
-        requirement("pyyaml"),
+        "@pypi//python_dotenv",
+        "@pypi//pyyaml",
     ],
 )

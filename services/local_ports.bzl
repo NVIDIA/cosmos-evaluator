@@ -19,4 +19,5 @@ LOCAL_PORTS = {
     "database": 8087,
     "hallucination": 8085,
     "objects_single_view": 8082,
+    "physical_plausibility": 8088,
 }

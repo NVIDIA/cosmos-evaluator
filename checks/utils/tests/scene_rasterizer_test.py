@@ -18,7 +18,7 @@
 import logging
 from typing import Any
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from numpy.testing import assert_array_equal
@@ -114,6 +114,47 @@ class TestSceneRasterizer(unittest.TestCase):
 
         # Check visibility ratio
         self.assertEqual(rasterizer.get_visibility_ratio("obj1"), 1.0)
+
+    def test_bottom_occluded_frac_fully_visible(self) -> None:
+        """A fully-visible object has its projected bottom visible -> bottom_occluded_frac == 0."""
+        mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        mask[10:50, 20:40] = True
+        depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        depth[10:50, 20:40] = 10.0
+        rasterizer = self._create_rasterizer({"obj": {"geometry": MockGeometry(mask, depth)}})
+        self.assertEqual(rasterizer.bottom_occluded_frac("obj"), 0.0)
+
+    def test_bottom_occluded_frac_top_only(self) -> None:
+        """A nearer object occluding the bottom half lifts the visible bottom -> ~0.5 (top-only)."""
+        far = np.zeros((self.image_height, self.image_width), dtype=bool)
+        far[10:50, 20:40] = True  # projected rows 10..49 (height 40)
+        far_depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        far_depth[10:50, 20:40] = 10.0
+        near = np.zeros((self.image_height, self.image_width), dtype=bool)
+        near[30:50, 20:40] = True  # nearer; occludes far's bottom half (rows 30..49)
+        near_depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        near_depth[30:50, 20:40] = 5.0
+        rasterizer = self._create_rasterizer(
+            {"far": {"geometry": MockGeometry(far, far_depth)}, "near": {"geometry": MockGeometry(near, near_depth)}}
+        )
+        # Only rows 10..29 of `far` stay visible -> visible bottom 29, (49 - 29) / 40 = 0.5.
+        self.assertAlmostEqual(rasterizer.bottom_occluded_frac("far"), 0.5, places=2)
+        self.assertEqual(rasterizer.bottom_occluded_frac("near"), 0.0)
+
+    def test_bottom_occluded_frac_fully_occluded(self) -> None:
+        """A fully-occluded object (no visible pixels) -> bottom_occluded_frac == 1.0."""
+        far = np.zeros((self.image_height, self.image_width), dtype=bool)
+        far[10:50, 20:40] = True
+        far_depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        far_depth[10:50, 20:40] = 10.0
+        near = np.zeros((self.image_height, self.image_width), dtype=bool)
+        near[10:50, 20:40] = True  # nearer; fully covers `far`
+        near_depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        near_depth[10:50, 20:40] = 5.0
+        rasterizer = self._create_rasterizer(
+            {"far": {"geometry": MockGeometry(far, far_depth)}, "near": {"geometry": MockGeometry(near, near_depth)}}
+        )
+        self.assertEqual(rasterizer.bottom_occluded_frac("far"), 1.0)
 
     def test_two_objects_no_overlap(self) -> None:
         """Test two non-overlapping objects."""
@@ -463,6 +504,302 @@ class TestProjectionMetadata(unittest.TestCase):
         rasterizer = self._create_rasterizer({})
         with self.assertRaises(KeyError):
             rasterizer.get_projection_metadata("does_not_exist")
+
+
+class TruncatableMockGeometry(MockGeometry):
+    """MockGeometry that reports a caller-supplied in-frame fraction and counts how often it is asked."""
+
+    def __init__(self, mask: np.ndarray, depth_mask: np.ndarray, fraction: float) -> None:
+        """Initialize with predefined masks and the in-frame fraction to report."""
+        super().__init__(mask, depth_mask)
+        self._fraction = fraction
+        self.in_frame_fraction_calls = 0
+
+    def in_frame_fraction(
+        self,
+        camera_to_world_pose: np.ndarray,
+        camera_model: CameraBase,
+        image_width: int,
+        image_height: int,
+    ) -> float:
+        self.in_frame_fraction_calls += 1
+        return self._fraction
+
+
+class TestInFrameFraction(unittest.TestCase):
+    """Tests for SceneRasterizer.in_frame_fraction — the one occlusion-free accessor on the class."""
+
+    def setUp(self) -> None:
+        self.image_width = 100
+        self.image_height = 80
+        self.camera_pose = np.eye(4)
+        self.camera_model = MagicMock()
+        self.logger = logging.getLogger("test")
+
+    def _create_rasterizer(self, objects: dict[str, dict[str, Any]]) -> SceneRasterizer:
+        return SceneRasterizer(
+            objects,
+            self.camera_pose,
+            self.camera_model,
+            self.image_width,
+            self.image_height,
+            logger=self.logger,
+        )
+
+    def _make_geometry(self, rows: slice, cols: slice, depth: float, fraction: float) -> TruncatableMockGeometry:
+        """Build a TruncatableMockGeometry covering ``rows`` x ``cols`` at a constant ``depth``."""
+        mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        mask[rows, cols] = True
+        depth_mask = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        depth_mask[rows, cols] = depth
+        return TruncatableMockGeometry(mask, depth_mask, fraction)
+
+    def test_delegates_to_geometry(self) -> None:
+        """The rasterizer reports whatever the object's own geometry computes."""
+        geom = self._make_geometry(slice(20, 40), slice(20, 60), 5.0, 0.35)
+        rasterizer = self._create_rasterizer({"obj1": {"geometry": geom}})
+        self.assertAlmostEqual(rasterizer.in_frame_fraction("obj1"), 0.35)
+
+    def test_ignores_occlusion(self) -> None:
+        """Occlusion must NOT influence the in-frame fraction: it answers 'does this cuboid cross the image
+        edge?', not 'how much of it can be seen?'. A fully occluded object with zero visible pixels still
+        reports its geometric fraction, so a traffic light hidden behind a truck is not mistaken for a
+        frame-edge-truncated one."""
+        front = self._make_geometry(slice(20, 50), slice(20, 50), 1.0, 1.0)
+        back = self._make_geometry(slice(25, 45), slice(25, 45), 10.0, 1.0)
+        rasterizer = self._create_rasterizer({"front": {"geometry": front}, "back": {"geometry": back}})
+
+        # Sanity: "back" really is fully occluded by the depth buffer.
+        self.assertEqual(rasterizer.get_visibility_ratio("back"), 0.0)
+        self.assertEqual(rasterizer.get_projection_metadata("back")["visible_area_px"], 0)
+        # ...yet it is fully in-frame.
+        self.assertEqual(rasterizer.in_frame_fraction("back"), 1.0)
+
+    def test_computed_lazily_and_memoized(self) -> None:
+        """Never computed during construction (callers that do not gate pay nothing), and computed exactly
+        once thereafter so the correspondence and traffic-light-state gates share one projection."""
+        geom = self._make_geometry(slice(20, 40), slice(20, 60), 5.0, 0.5)
+        rasterizer = self._create_rasterizer({"obj1": {"geometry": geom}})
+        self.assertEqual(geom.in_frame_fraction_calls, 0)
+
+        for _ in range(3):
+            self.assertAlmostEqual(rasterizer.in_frame_fraction("obj1"), 0.5)
+        self.assertEqual(geom.in_frame_fraction_calls, 1)
+
+    def test_memoizes_zero_fraction(self) -> None:
+        """A 0.0 result is cached like any other (a falsy value must not defeat the memo)."""
+        geom = self._make_geometry(slice(20, 40), slice(20, 60), 5.0, 0.0)
+        rasterizer = self._create_rasterizer({"obj1": {"geometry": geom}})
+        self.assertEqual(rasterizer.in_frame_fraction("obj1"), 0.0)
+        self.assertEqual(rasterizer.in_frame_fraction("obj1"), 0.0)
+        self.assertEqual(geom.in_frame_fraction_calls, 1)
+
+    def test_geometry_without_override_is_never_gated(self) -> None:
+        """Geometries that inherit the RDSGeometry default (polylines, surfaces) report 1.0, so a
+        min_in_frame_fraction configured for such a class can never gate."""
+        mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        mask[10:20, 10:20] = True
+        depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        depth[10:20, 10:20] = 5.0
+        rasterizer = self._create_rasterizer({"obj1": {"geometry": MockGeometry(mask, depth)}})
+        self.assertEqual(rasterizer.in_frame_fraction("obj1"), 1.0)
+
+    def test_object_without_geometry_reports_one(self) -> None:
+        """Objects carrying no geometry report 1.0 so they are never gated."""
+        rasterizer = self._create_rasterizer({"obj_nogeo": {"geometry": None}})
+        self.assertEqual(rasterizer.in_frame_fraction("obj_nogeo"), 1.0)
+
+    def test_key_error_for_unknown_object(self) -> None:
+        """Querying an unknown object id raises KeyError, matching the other accessors."""
+        rasterizer = self._create_rasterizer({})
+        with self.assertRaises(KeyError):
+            rasterizer.in_frame_fraction("does_not_exist")
+
+
+class SpineMockGeometry(MockGeometry):
+    """Mock geometry that also exposes a centerline, standing in for a Polyline."""
+
+    def __init__(
+        self, mask: np.ndarray, depth_mask: np.ndarray, spine_mask: np.ndarray, spine_depth: np.ndarray
+    ) -> None:
+        super().__init__(mask, depth_mask)
+        self._spine_mask = spine_mask
+        self._spine_depth = spine_depth
+
+    def get_projected_spine_mask(
+        self,
+        camera_to_world_pose: np.ndarray,
+        camera_model: CameraBase,
+        image_width: int,
+        image_height: int,
+        min_ribbon_width_px: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Stands in for a real polyline's width cutoff: this mock's ribbon is 240 px wide at 1 m, so a sample
+        at depth d measures 240 / d and is dropped when that falls below the threshold."""
+        mask, depth = self._spine_mask.copy(), self._spine_depth.copy()
+        if min_ribbon_width_px > 0.0:
+            too_narrow = np.zeros_like(mask)
+            traced = mask & np.isfinite(depth)
+            too_narrow[traced] = (240.0 / depth[traced]) < min_ribbon_width_px
+            mask &= ~too_narrow
+            depth[too_narrow] = np.inf
+        return mask, depth
+
+
+class TestVisibleSpineMask(unittest.TestCase):
+    """Occlusion-aware centerline lookup backing the ``spine`` correspondence metric."""
+
+    def setUp(self) -> None:
+        self.image_width = 20
+        self.image_height = 10
+        self.camera_pose = np.eye(4)
+        self.camera_model = MagicMock()
+        self.logger = logging.getLogger("test")
+
+    def _rasterizer(self, objects: dict[str, dict[str, Any]]) -> SceneRasterizer:
+        return SceneRasterizer(
+            objects,
+            self.camera_pose,
+            self.camera_model,
+            self.image_width,
+            self.image_height,
+            logger=self.logger,
+        )
+
+    def _visible_spine(self, rasterizer: SceneRasterizer, object_id: str, width_px: float = 0.0) -> np.ndarray:
+        """``get_visible_spine_mask`` narrowed to a real mask — these cases all use spine-bearing geometry."""
+        mask = rasterizer.get_visible_spine_mask(object_id, width_px)
+        self.assertIsNotNone(mask)
+        assert mask is not None
+        return mask
+
+    def _line_geometry(self, depth_value: float, spine_depth_value: float | None = None) -> SpineMockGeometry:
+        """A horizontal band 3 px tall at a fixed depth, whose centerline is its middle row.
+
+        ``spine_depth_value`` defaults to ``depth_value``; passing a different value models the rounding
+        disagreement between two rasterizations of one surface.
+        """
+        mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        mask[4:7, :] = True
+        depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        depth[mask] = depth_value
+
+        spine = np.zeros((self.image_height, self.image_width), dtype=bool)
+        spine[5, :] = True
+        spine_depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        spine_depth[spine] = depth_value if spine_depth_value is None else spine_depth_value
+        return SpineMockGeometry(mask, depth, spine, spine_depth)
+
+    def test_unoccluded_spine_is_returned_whole(self) -> None:
+        rasterizer = self._rasterizer({"line": {"geometry": self._line_geometry(10.0)}})
+        spine = rasterizer.get_visible_spine_mask("line")
+        self.assertIsNotNone(spine)
+        assert spine is not None
+        self.assertEqual(int(spine.sum()), self.image_width)
+        assert_array_equal(np.unique(np.nonzero(spine)[0]), np.array([5]))
+
+    def test_nearer_object_hides_part_of_the_spine(self) -> None:
+        """A vehicle standing on the line removes those centerline pixels from the denominator rather than
+        scoring them as missing."""
+        occluder_mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        occluder_mask[0:10, 5:10] = True
+        occluder_depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        occluder_depth[occluder_mask] = 2.0
+
+        rasterizer = self._rasterizer(
+            {
+                "line": {"geometry": self._line_geometry(10.0)},
+                "car": {"geometry": MockGeometry(occluder_mask, occluder_depth)},
+            }
+        )
+        spine = rasterizer.get_visible_spine_mask("line")
+        assert spine is not None
+        self.assertEqual(int(spine.sum()), self.image_width - 5)
+        self.assertFalse(spine[5, 5:10].any())
+        self.assertTrue(spine[5, 0:5].all())
+        self.assertTrue(spine[5, 10:].all())
+
+    def test_own_ribbon_never_occludes_its_spine(self) -> None:
+        """The ribbon and the spine rasterize the same surface, and the ribbon is in the scene depth buffer.
+        A spine pixel a hair behind its own ribbon must still count."""
+        # Centerline half a meter behind its own ribbon, well past the 0.05 m visibility tolerance.
+        geometry = self._line_geometry(10.0, spine_depth_value=10.5)
+        rasterizer = self._rasterizer({"line": {"geometry": geometry}})
+        spine = rasterizer.get_visible_spine_mask("line")
+        assert spine is not None
+        self.assertEqual(int(spine.sum()), self.image_width)
+
+    def test_fully_occluded_spine_is_empty(self) -> None:
+        occluder_mask = np.ones((self.image_height, self.image_width), dtype=bool)
+        occluder_depth = np.full((self.image_height, self.image_width), 1.0, dtype=np.float32)
+        rasterizer = self._rasterizer(
+            {
+                "line": {"geometry": self._line_geometry(10.0)},
+                "wall": {"geometry": MockGeometry(occluder_mask, occluder_depth)},
+            }
+        )
+        spine = rasterizer.get_visible_spine_mask("line")
+        assert spine is not None
+        self.assertFalse(spine.any())
+
+    def test_geometry_without_a_spine_returns_none(self) -> None:
+        """Cuboids and surfaces have no centerline; callers use an area metric for them."""
+        mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        mask[2:4, 2:4] = True
+        depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        depth[mask] = 5.0
+        rasterizer = self._rasterizer({"box": {"geometry": MockGeometry(mask, depth)}})
+        self.assertIsNone(rasterizer.get_visible_spine_mask("box"))
+
+    def test_object_without_geometry_returns_none(self) -> None:
+        rasterizer = self._rasterizer({"ghost": {}})
+        self.assertIsNone(rasterizer.get_visible_spine_mask("ghost"))
+
+    def test_computed_lazily_and_memoized(self) -> None:
+        """A frame that scores no polyline class must not pay for centerline projection."""
+        geometry = self._line_geometry(10.0)
+        rasterizer = self._rasterizer({"line": {"geometry": geometry}})
+        with patch.object(geometry, "get_projected_spine_mask", wraps=geometry.get_projected_spine_mask) as traced:
+            first = rasterizer.get_visible_spine_mask("line")
+            second = rasterizer.get_visible_spine_mask("line")
+        self.assertEqual(traced.call_count, 1)
+        self.assertIs(first, second)
+
+    def test_memoizes_the_absence_of_a_spine(self) -> None:
+        mask = np.zeros((self.image_height, self.image_width), dtype=bool)
+        depth = np.full((self.image_height, self.image_width), np.inf, dtype=np.float32)
+        geometry = MockGeometry(mask, depth)
+        rasterizer = self._rasterizer({"box": {"geometry": geometry}})
+        with patch.object(geometry, "get_projected_spine_mask", wraps=geometry.get_projected_spine_mask) as traced:
+            self.assertIsNone(rasterizer.get_visible_spine_mask("box"))
+            self.assertIsNone(rasterizer.get_visible_spine_mask("box"))
+        self.assertEqual(traced.call_count, 1)
+
+    def test_key_error_for_unknown_object(self) -> None:
+        rasterizer = self._rasterizer({})
+        with self.assertRaises(KeyError):
+            rasterizer.get_visible_spine_mask("does_not_exist")
+
+    def test_width_cutoff_truncates_the_traced_centerline(self) -> None:
+        """Only the scored centerline shortens; the object's area mask and its depth-buffer contribution are
+        untouched, so it still occludes whatever it did before. At 30 m the mock's ribbon measures 8 px."""
+        rasterizer = self._rasterizer({"line": {"geometry": self._line_geometry(30.0)}})
+        self.assertEqual(int(self._visible_spine(rasterizer, "line").sum()), self.image_width)
+        self.assertFalse(self._visible_spine(rasterizer, "line", width_px=12.0).any())
+        self.assertEqual(int(self._visible_spine(rasterizer, "line", width_px=6.0).sum()), self.image_width)
+
+    def test_width_cutoff_is_part_of_the_memo_key(self) -> None:
+        """Two cutoffs must not collide in the cache — a run that asks for both has to get both answers."""
+        geometry = self._line_geometry(30.0)
+        rasterizer = self._rasterizer({"line": {"geometry": geometry}})
+        with patch.object(geometry, "get_projected_spine_mask", wraps=geometry.get_projected_spine_mask) as traced:
+            full = self._visible_spine(rasterizer, "line")
+            clipped = self._visible_spine(rasterizer, "line", width_px=12.0)
+            again = self._visible_spine(rasterizer, "line", width_px=12.0)
+        self.assertEqual(traced.call_count, 2, "each distinct cutoff projects once, then memoizes")
+        self.assertIs(clipped, again)
+        self.assertTrue(full.any())
+        self.assertFalse(clipped.any())
 
 
 if __name__ == "__main__":

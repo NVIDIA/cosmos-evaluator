@@ -20,7 +20,7 @@ This module provides functions to rasterize polygons with per-pixel depth interp
 The inner triangle rasterizer is JIT-compiled with Numba for performance.
 
 The :func:`clip_and_project_polygon` helper consolidates near/far-plane clipping and projection into a single call
-with early-out optimisations for geometry that is entirely behind the camera.
+with early-out optimizations for geometry that is entirely behind the camera.
 """
 
 from collections.abc import Callable
@@ -44,7 +44,7 @@ def clip_and_project_polygon(
     Clip a 3D polygon in camera space against z-planes and project to 2D.
 
     This function consolidates near/far-plane clipping and 2D projection into a single call with fast-path
-    optimisations that avoid unnecessary work:
+    optimizations that avoid unnecessary work:
 
     1. **Early-out** – if *every* vertex is behind the near plane the polygon is invisible; return ``None`` without
        touching the clipper or projector.
@@ -73,11 +73,11 @@ def clip_and_project_polygon(
 
     z_vals = pts_cam[:, 2]
 
-    # --- Optimisation 1: entire polygon behind the near plane ---------------
+    # --- Optimization 1: entire polygon behind the near plane ---------------
     if np.all(z_vals < near_z):
         return None
 
-    # --- Optimisation 2: entire polygon within valid range ------------------
+    # --- Optimization 2: entire polygon within valid range ------------------
     all_in_front = bool(np.all(z_vals >= near_z))
     all_within_far = far_z is None or bool(np.all(z_vals <= far_z))
 

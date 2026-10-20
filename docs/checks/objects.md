@@ -4,7 +4,7 @@ The Objects check evaluates whether dynamic objects (vehicles, pedestrians, moto
 
 ## How It Works
 
-The check uses a **SegFormer** semantic segmentation model (the dynamic processor) to analyze dynamic objects — vehicles, pedestrians, motorcycles, and bicycles — in a driving scene. It requires the generated video and an RDS-HQ dataset as inputs. When a world-model video is also supplied, the static processor additionally runs the **CWIP** (Contrastive World-Image Pre-training) model to score camera-to-world consistency and detect per-patch object presence.
+The check uses a **SegFormer** semantic segmentation model (the dynamic processor) to analyze dynamic objects — vehicles, pedestrians, motorcycles, and bicycles — in a driving scene. It requires the generated video and an RDS-HQ dataset as inputs. The static processor additionally runs the **CWIP** (Contrastive World-Image Pre-training) model to detect per-patch object presence: two-stream (scoring camera-to-world consistency) when a world-model video is supplied, and camera-only otherwise.
 
 For each frame, the check:
 1. Projects 3D object cuboids from the RDS-HQ ground truth into the camera's image space
@@ -24,7 +24,7 @@ The dynamic processor uses the SegFormer ONNX model for semantic segmentation. T
 
 ### CWIP Model (Static Processor)
 
-The static processor uses the CWIP (Contrastive World-Image Pre-training) model, which projects a camera frame and a world-model frame into a joint embedding space to score camera-to-world consistency and emit per-patch object-presence and object-type classifications. The weights are **bundled with the repository** in HuggingFace format (`config.json` + `model.safetensors`) at `checks/utils/models/cwip/checkpoints/` (tracked via [Git LFS](https://git-lfs.com/)), so no separate download is required — they are loaded automatically at runtime. The static processor only runs when a world-model video is provided (`--world_video_path` on the CLI / `world_model_video_url` on the REST path).
+The static processor uses the CWIP (Contrastive World-Image Pre-training) model, which projects a camera frame and a world-model frame into a joint embedding space to score camera-to-world consistency and emit per-patch object-presence and object-type classifications. The weights are **bundled with the repository** in HuggingFace format (`config.json` + `model.safetensors`) at `checks/utils/models/cwip/checkpoints/` (tracked via [Git LFS](https://git-lfs.com/)), so no separate download is required — they are loaded automatically at runtime. The static processor runs two-stream when a world-model video is provided (`--world_video_path` on the CLI / `world_model_video_url` on the REST path) and camera-only otherwise — without a world reference the similarity head is unavailable, so the per-patch presence mask is derived from the type head instead.
 
 > **Note:** Because the weights are stored via Git LFS, make sure Git LFS is installed before cloning (or run `git lfs pull` in an existing clone) so `model.safetensors` is materialized rather than left as a pointer.
 
@@ -85,7 +85,8 @@ First, extract the sample RDS-HQ dataset:
 unzip checks/sample_data/morning/rds_hq.zip -d checks/sample_data/morning/
 ```
 
-Run the objects check directly from the command line (dynamic processor only):
+Run the objects check directly from the command line. With no `--world_video_path`, the dynamic processor runs
+and the static (CWIP) check runs **camera-only** (add `--world_video_path <world.mp4>` to run it two-stream):
 
 ```bash
 dazel run //checks/objects/single_view:run -- \
@@ -98,7 +99,7 @@ dazel run //checks/objects/single_view:run -- \
 
 > **Note:** Pass file and directory arguments as **absolute paths** (the `$(pwd)/` prefix above). `dazel run` executes the binary from its Bazel runfiles directory rather than your shell's working directory, so relative paths like `checks/sample_data/...` are resolved against the wrong root and fail with a "does not exist" error. The repo is bind-mounted into the dazel container at the same absolute path, so `$(pwd)/...` paths resolve correctly inside the container.
 
-To also run the static (CWIP) processor, add `--world_video_path` pointing at the world-model video for the same clip and camera. The repo bundles a matching sample set — RDS-HQ dataset, camera (augmented) video, and world-model video for clip `0d21d408-…` — under `checks/sample_data/`. First extract its single-clip RDS-HQ dataset:
+To run the static (CWIP) processor **two-stream** instead of camera-only, add `--world_video_path` pointing at the world-model video for the same clip and camera. The repo bundles a matching sample set — RDS-HQ dataset, camera (augmented) video, and world-model video for clip `0d21d408-…` — under `checks/sample_data/`. First extract its single-clip RDS-HQ dataset:
 
 ```bash
 unzip checks/sample_data/rds_hq_single_clip.zip -d checks/sample_data/rds_hq_single_clip/
@@ -118,7 +119,7 @@ dazel run //checks/objects/single_view:run -- \
 
 > **Note:** The `--clip_id` timestamp (`…189000`) is the one baked into the RDS-HQ tar filenames, which differs from the timestamp in the video filenames (`…200000`). Match `--clip_id` to the RDS-HQ dataset; the video paths are passed explicitly and their filenames need not match the `clip_id`.
 
-With `--world_video_path` supplied, the check produces both `{clip_id}.dynamic.objects.results.json` and `{clip_id}.static.objects.results.json`; without it, only the dynamic results are produced.
+The check produces both `{clip_id}.dynamic.objects.results.json` and `{clip_id}.static.objects.results.json`. With `--world_video_path` supplied the static results are two-stream; without it they are camera-only.
 
 **Arguments:**
 
@@ -129,10 +130,9 @@ With `--world_video_path` supplied, the check produces both `{clip_id}.dynamic.o
 | `--camera_name` | Yes | — | Camera stream name (e.g., `camera_front_wide_120fov`) |
 | `--video_path` | Yes | — | Path to the generated video file (MP4) |
 | `--output_dir` | Yes | — | Directory to write results, logs, and visualizations |
-| `--world_video_path` | No | None | Path to the world model video used by the static (CWIP) processor. If omitted, static processing is skipped and only the dynamic results are produced. |
+| `--world_video_path` | No | None | Path to the world model video used by the static (CWIP) processor. If omitted, the static check runs camera-only (no world-model reference) instead of two-stream. |
 | `--model_device` | No | `cuda` | Device for model inference: `cuda` or `cpu` |
-| `--trial` | No | None | Process only the first N frames (useful for debugging) |
-| `--target_fps` | No | `30.0` | Target FPS for processing |
+| `--trial` | No | None | Evaluate only the first N steps of the 10 fps object-check timeline (for debugging) |
 | `--verbose` | No | `INFO` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `--config` | No | `cosmos_evaluator` | Name of the config file to load (without the `.yaml` extension) |
 
@@ -154,11 +154,10 @@ Storage is configured through the following environment variables:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `COSMOS_EVALUATOR_STORAGE_TYPE` | No | `s3` | Storage backend: `s3` or `local` |
-| `COSMOS_EVALUATOR_STORAGE_BUCKET` | Yes (S3) | — | S3 bucket name for storing outputs |
-| `COSMOS_EVALUATOR_STORAGE_REGION` | Yes (S3) | — | AWS region (also reads `AWS_DEFAULT_REGION`) |
-| `COSMOS_EVALUATOR_STORAGE_ACCESS_KEY` | No | — | AWS access key (also reads `AWS_ACCESS_KEY_ID`) |
-| `COSMOS_EVALUATOR_STORAGE_SECRET_KEY` | No | — | AWS secret key (also reads `AWS_SECRET_ACCESS_KEY`) |
+| `COSMOS_EVALUATOR_STORAGE_TYPE` | No | `s3` | Storage backend: `s3`, `azure`, or `local` |
+| `COSMOS_EVALUATOR_STORAGE_URL` | Yes, unless `local` | — | Target address for the output bucket or container; an AWS URL must name its region |
+| `COSMOS_EVALUATOR_STORAGE_ACCESS_KEY` | No | — | S3 access key ID (unset falls back to `AWS_ACCESS_KEY_ID`, then boto3's own chain) |
+| `COSMOS_EVALUATOR_STORAGE_SECRET_KEY` | No | — | S3 secret access key, or the Azure account key |
 
 For convenience, create a `~/.cosmos_evaluator/.env` file with your storage configuration so it is automatically loaded at startup:
 
@@ -166,14 +165,13 @@ For convenience, create a `~/.cosmos_evaluator/.env` file with your storage conf
 mkdir -p ~/.cosmos_evaluator
 cat > ~/.cosmos_evaluator/.env << 'EOF'
 COSMOS_EVALUATOR_STORAGE_TYPE=s3
-COSMOS_EVALUATOR_STORAGE_BUCKET=my-bucket
-COSMOS_EVALUATOR_STORAGE_REGION=us-west-2
+COSMOS_EVALUATOR_STORAGE_URL=https://my-bucket.s3.us-west-2.amazonaws.com
 COSMOS_EVALUATOR_STORAGE_ACCESS_KEY=your_access_key
 COSMOS_EVALUATOR_STORAGE_SECRET_KEY=your_secret_key
 EOF
 ```
 
-If you already have AWS credentials in a `~/.aws/.env` file, the storage settings will also read from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_DEFAULT_REGION` as fallbacks if passed via `--env-file` below.
+If you already have AWS credentials in a `~/.aws/.env` file (passed via `--env-file` below), S3 storage falls back to `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` when no `COSMOS_EVALUATOR_STORAGE_*` credential is set. Only the credentials fall back: `AWS_DEFAULT_REGION` is not read, so `COSMOS_EVALUATOR_STORAGE_URL` is still required and must name the region. Azure never reads the `AWS_*` variables.
 
 The storage type also determines how input URLs in the `/process` request are resolved. With `s3`, input URLs can be `s3://` URIs, presigned URLs, or any HTTPS URL. With `local`, input paths are mounted filesystem paths. Output storage follows the same provider — S3 uploads for `s3`, local file copies for `local`.
 
@@ -196,7 +194,7 @@ curl http://localhost:8000/health
 
 #### Test the Service
 
-> **The `/process` path auto-derives the `clip_id` from the RDS-HQ archive, so the archive must contain exactly one clip with its layer folders at the top level.** After download, the service unzips `rds_hq_url` and derives `clip_id` from the first `*.tar` it finds; the RDS loader then resolves each layer as `<layer>/<clip_id>.tar` (e.g. `pose/<clip_id>.tar`) directly under the extraction root. A multi-clip archive makes the derived `clip_id` ambiguous, and an archive whose layer folders sit under an extra wrapper directory (e.g. `rds_hq/pose/...`) will not resolve. The shipped `checks/sample_data/morning/rds_hq.zip` is both multi-clip and wrapped in an `rds_hq/` directory, so it is intended for the [CLI](#cli) path (which takes an explicit `--input_data` and `--clip_id`), not this REST example. Note also that `world_model_video_url` is **required** by the REST request (unlike the CLI's optional `--world_video_path`).
+> **The `/process` path auto-derives the `clip_id` from the RDS-HQ archive, so the archive must contain exactly one clip with its layer folders at the top level.** After download, the service unzips `rds_hq_url` and derives `clip_id` from the first `*.tar` it finds; the RDS loader then resolves each layer as `<layer>/<clip_id>.tar` (e.g. `pose/<clip_id>.tar`) directly under the extraction root. A multi-clip archive makes the derived `clip_id` ambiguous, and an archive whose layer folders sit under an extra wrapper directory (e.g. `rds_hq/pose/...`) will not resolve. The shipped `checks/sample_data/morning/rds_hq.zip` is both multi-clip and wrapped in an `rds_hq/` directory, so it is intended for the [CLI](#cli) path (which takes an explicit `--input_data` and `--clip_id`), not this REST example. Note also that `world_model_video_url` is optional on the REST path just as `--world_video_path` is on the CLI: omit it to run the static check camera-only.
 >
 > The repo ships a ready-made REST fixture — `checks/sample_data/rds_hq_single_clip.zip` — a flat, single-clip archive (clip `0d21d408-...189000`) that pairs with the `0d21d408` world-model (`_0.mp4`) and augmented (`_rgb.mp4`) sample videos, all for the `camera_front_wide_120fov` camera. The example below uses it directly.
 
@@ -220,9 +218,9 @@ curl -X POST http://localhost:8000/process \
 |-------|----------|---------|-------------|
 | `rds_hq_url` | Yes | — | URL (or mounted filesystem path) to the RDS-HQ dataset archive. The `clip_id` is auto-derived from the archive and is not accepted as a request field. |
 | `augmented_video_url` | Yes | — | URL or mounted filesystem path to the generated video (e.g. `/data/video.mp4`) |
-| `world_model_video_url` | Yes | — | URL or mounted filesystem path to the world-model video used by the static (CWIP) processor. Required on the REST path (the CLI's `--world_video_path` is optional). |
+| `world_model_video_url` | No | None | URL or mounted filesystem path to the world-model video used for two-stream static (CWIP) processing. Optional: omit it to run the static check camera-only. |
 | `camera_name` | Yes | — | Camera stream name (e.g., `camera_front_wide_120fov`) |
-| `config` | No | None | Full configuration dictionary (replaces the default config entirely). If omitted, the default config from `checks/cosmos_evaluator.yaml` is used. Use the `/config` endpoint to retrieve the defaults as a starting point. |
+| `config` | No | None | **Full** configuration dictionary that **replaces** the defaults from `checks/cosmos_evaluator.yaml` — if you send a non-empty `config` it must be complete (no partial configs, no assumed defaults), so each run is self-describing. Omitting it, or sending `null` or an empty `{}`, is treated identically and uses the image defaults; use the `/config` endpoint to retrieve them as a starting point. |
 | `trial_frames` | No | None | Process only the first N frames (useful for debugging) |
 | `verbose` | No | `INFO` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `output_storage_prefix` | No | `{service_name}/{clip_id}/` | Storage prefix for outputs. For cloud storage this is a key prefix and any leading slash is stripped before being used as a key. For local storage this is a directory path: an absolute path (e.g. `/tmp/output`) anchors uploads at the filesystem root, while a relative path resolves against the service's working directory. The storage backend itself (S3 vs local) and bucket / region are picked up from environment variables; service-specific overrides (e.g. `OBJECTS_*`) take precedence over the global defaults. |
@@ -265,17 +263,62 @@ Default assignments:
 
 ```yaml
 overlap_check:
-  vehicle:        { method: ratio }
-  pedestrian:     { method: cluster }
-  motorcycle:     { method: cluster }
+  vehicle:        { method: ratio,   bottom_occlusion_abstain_frac: 0.5, min_in_frame_fraction: 0.5 }
+  pedestrian:     { method: cluster, bottom_occlusion_abstain_frac: 0.5, min_in_frame_fraction: 1.0 }
+  motorcycle:     { method: cluster, bottom_occlusion_abstain_frac: 0.5, min_in_frame_fraction: 1.0 }
   bicycle:        { method: cluster }
-  traffic_light:  { method: ratio }
-  traffic_sign:   { method: ratio }
-  lane_line:      { method: ratio }
-  road_boundary:  { method: ratio }
-  wait_line:      { method: ratio }
-  crosswalk:      { method: ratio }
+  traffic_light:  { method: ratio,   min_projection_area: 200, min_in_frame_fraction: 0.0, state_min_in_frame_fraction: 1.0 }
+  traffic_sign:   { method: ratio,   min_projection_area: 300 }
+  lane_line:      { method: ratio,   min_projection_area: 50 }
+  road_boundary:  { method: ratio,   min_projection_area: 50 }
+  wait_line:      { method: ratio,   min_projection_area: 50 }
+  crosswalk:      { method: ratio,   min_projection_area: 200 }
 ```
+
+### Frame-Edge Truncation Abstain
+
+A cuboid that projects partly outside the image is cut off by the frame edge. The remaining sliver carries too
+little signal to score: segmentation cannot match it, and a clipped traffic light exposes only part of its bulb
+housing, so its color mass is measured over an arbitrary crop. Scoring either as a near-zero correspondence
+would produce a false "missing" verdict, so the detector **abstains** — it leaves the per-frame score `NaN`
+(excluded from the per-track mean), exactly as for an out-of-frame object.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `min_in_frame_fraction` | `1.0` (pedestrian, motorcycle), `0.5` (vehicle), `0.0` (traffic_light) | Abstain on a frame when the fraction of the object's projected bounding box lying inside the image is strictly below (`<`) this value, for the **correspondence** score. Accepts `0.0`–`1.0`: `1.0` requires the projection to be fully in-frame, so any single clipped pixel abstains; `0` or absent disables the gate. Values above `1.0` gate every frame (the measured fraction is capped at `1.0`); negative values behave like `0` and disable the gate. |
+| `state_min_in_frame_fraction` | `1.0` (traffic_light); unused elsewhere | The same gate applied to the traffic-light **state** and multi-color scores. Same range and disable semantics. Independent of `min_in_frame_fraction` — there is no fallback in either direction. |
+
+Notes:
+
+- **Occlusion is deliberately not considered.** The fraction is computed from the object's own projected
+  geometry against the image rectangle, ignoring the scene depth buffer — it asks "does this cuboid cross the
+  image edge?", not "how much of it can be seen?". A cuboid fully hidden behind a nearer object still reports
+  `1.0`. Use `bottom_occlusion_abstain_frac` and `min_projection_area` for occlusion-aware gating.
+- Applies to **static and dynamic classes alike**. Only cuboids can be truncated; polyline and surface types
+  (`lane_line`, `road_boundary`, `wait_line`, `crosswalk`) inherit the `RDSGeometry` default of `1.0`, so
+  setting the key on them has no effect at any threshold within the valid range.
+- **Correspondence and traffic-light state are gated separately, and traffic-light correspondence is ungated
+  by default.** A clipped cuboid is far more damaging to reading bulb colors — a red bulb cut off at the frame
+  edge can read as green — than to deciding whether a box is present at all. Correspondence also doubles as the
+  **existence** verdict downstream (`collect_track_scores` feeds the `missing` / `detected` / `observed` buckets
+  in `kpi/automotive/`), and a track gated in every frame has no valid scores at all, so
+  it leaves the in-FOV denominator rather than counting as either present or missing. Gating existence to
+  protect color reading would therefore move a metric that has nothing to do with color, which is why
+  `traffic_light` ships `min_in_frame_fraction: 0.0` and `state_min_in_frame_fraction: 1.0`.
+- Gated state frames record nothing, so they are excluded from the per-track `traffic_light_state_score` and
+  `traffic_light_multi_color_score` means.
+- `traffic_sign` intentionally has no threshold today, leaving the gate off for signs.
+
+### Top-Only Occlusion Abstain
+
+A dynamic object can be occluded from the bottom up by a nearer object so that only the top of its cuboid stays
+visible. Scoring that thin sliver as a near-zero correspondence would produce a false "missing" verdict, so the
+detector instead **abstains** — it leaves the per-frame score `NaN` (excluded from the per-track mean), exactly as
+for an out-of-frame object — once the bottom-up occluded fraction reaches a threshold.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `bottom_occlusion_abstain_frac` | `0.5` (vehicle, pedestrian, motorcycle) | Abstain on a frame when the cuboid is occluded from its ground-contact bottom upward by greater than or equal to this fraction (`>=`) of its projected height. `0` or absent disables the gate. Applies to dynamic classes only and requires the scene rasterizer (occlusion is computed cuboid-vs-cuboid); when the rasterizer is absent the object is scored normally. |
 
 ### Hallucination Detector
 
@@ -309,9 +352,9 @@ Default minimum cluster areas:
 The check produces one JSON result file per processor that runs:
 
 - `{clip_id}.dynamic.objects.results.json` — Dynamic processor results (always produced)
-- `{clip_id}.static.objects.results.json` — Static (CWIP) processor results (produced when a world-model video is provided: it is optional via `--world_video_path` on the CLI, and required via `world_model_video_url` in a `/process` request. If omitted on the CLI, static processing is skipped)
+- `{clip_id}.static.objects.results.json` — Static (CWIP) processor results (always produced: two-stream when a world-model video is supplied — `--world_video_path` on the CLI, `world_model_video_url` on a `/process` request — and camera-only when it is omitted)
 
-If visualization is enabled, corresponding video files are also generated (the static video is likewise only produced when the static processor runs):
+If visualization is enabled, corresponding video files are also generated:
 
 - `{clip_id}.dynamic.object.viz.mp4`
 - `{clip_id}.static.object.viz.mp4`

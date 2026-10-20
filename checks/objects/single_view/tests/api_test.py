@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from checks.objects.single_view.api import run_object_processors as run
+from checks.objects.single_view.object_processor_base import ObjectProcessorBase
 
 
 class TestRunObjectProcessors(unittest.TestCase):
@@ -36,7 +37,6 @@ class TestRunObjectProcessors(unittest.TestCase):
             "model_device": "cpu",
             "verbose": "INFO",
             "trial_frames": 5,
-            "target_fps": 30.0,
         }
         self.mock_dynamic_result = {"processed_frames": 10, "mean_score": 0.85}
         self.mock_static_result = {"processed_frames": 10, "mean_score": 0.90}
@@ -161,10 +161,10 @@ class TestRunObjectProcessors(unittest.TestCase):
 
     @patch("checks.objects.single_view.api.ObjectProcessorStatic")
     @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
-    def test_run_static_objects_without_world_video_path(
+    def test_run_static_objects_camera_only_without_world_video_path(
         self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock
     ) -> None:
-        """Test that static processor is NOT run when world_video_path is None."""
+        """An absent world_video_path runs the static processor camera-only rather than skipping it."""
         # Config with only static objects
         config = {
             "av.objects_single_view": {
@@ -180,19 +180,41 @@ class TestRunObjectProcessors(unittest.TestCase):
         mock_dynamic_cls.return_value = mock_dynamic_instance
 
         mock_static_instance = MagicMock()
+        mock_static_instance.process_clip.return_value = self.mock_static_result
         mock_static_cls.return_value = mock_static_instance
 
         # Call run WITHOUT world_video_path
         result = run(config=config, world_video_path=None, **self.base_args)
 
-        # Verify neither processor was created or called
+        # The static processor ran camera-only; the dynamic one did not (config has only static objects).
         mock_dynamic_cls.assert_not_called()
-        mock_static_cls.assert_not_called()
-
-        # Verify empty results
+        mock_static_cls.assert_called_once()
+        _, process_kwargs = mock_static_instance.process_clip.call_args
+        self.assertIs(process_kwargs["camera_only"], True)
+        self.assertIsNone(process_kwargs["world_video_path"])
         self.assertNotIn("dynamic", result)
-        self.assertNotIn("static", result)
-        self.assertEqual(result, {})
+        self.assertEqual(result["static"], self.mock_static_result)
+
+    @patch("checks.objects.single_view.api.ObjectProcessorStatic")
+    @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
+    def test_camera_only_runs_static_without_world_video(
+        self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock
+    ) -> None:
+        """Omitting the world video runs the static processor camera-only and forwards camera_only=True."""
+        config = {"av.objects_single_view": {"overlap_check": {"traffic_light": {"method": "ratio"}}}}
+
+        mock_static_instance = MagicMock()
+        mock_static_instance.process_clip.return_value = self.mock_static_result
+        mock_static_cls.return_value = mock_static_instance
+
+        result = run(config=config, world_video_path=None, **self.base_args)
+
+        mock_static_cls.assert_called_once()
+        mock_static_instance.process_clip.assert_called_once()
+        _, call_kwargs = mock_static_instance.process_clip.call_args
+        self.assertIsNone(call_kwargs["world_video_path"])
+        self.assertIs(call_kwargs["camera_only"], True)
+        self.assertEqual(result["static"], self.mock_static_result)
 
     @patch("checks.objects.single_view.api.ObjectProcessorStatic")
     @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
@@ -218,29 +240,64 @@ class TestRunObjectProcessors(unittest.TestCase):
         # Verify empty results
         self.assertEqual(result, {})
 
+    @patch.object(
+        ObjectProcessorBase,
+        "get_default_config",
+        return_value={"av.objects_single_view": {"overlap_check": {"vehicle": {"method": "ratio"}}}},
+    )
     @patch("checks.objects.single_view.api.ObjectProcessorStatic")
     @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
-    def test_run_with_missing_config_sections(self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock) -> None:
-        """Test that no processors are run when config sections are missing."""
-        # Empty config
-        config: dict[str, Any] = {}
-
-        # Setup mocks
+    def test_run_with_empty_config_uses_defaults(
+        self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock, _mock_defaults: MagicMock
+    ) -> None:
+        """An empty {} config resolves to the image defaults, so the processors the defaults configure still run."""
         mock_dynamic_instance = MagicMock()
+        mock_dynamic_instance.process_clip.return_value = self.mock_dynamic_result
         mock_dynamic_cls.return_value = mock_dynamic_instance
 
         mock_static_instance = MagicMock()
         mock_static_cls.return_value = mock_static_instance
 
-        # Call run
-        result = run(config=config, world_video_path="/path/to/world.mp4", **self.base_args)
+        result = run(config={}, world_video_path="/path/to/world.mp4", **self.base_args)
 
-        # Verify neither processor was created or called
+        # The default config configures a dynamic object, so the dynamic processor runs rather than silently
+        # processing nothing.
+        mock_dynamic_cls.assert_called_once()
+        mock_static_cls.assert_not_called()
+        self.assertEqual(result, {"dynamic": self.mock_dynamic_result})
+
+    @patch("checks.objects.single_view.api.ObjectProcessorStatic")
+    @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
+    def test_run_with_non_empty_config_missing_section_raises(
+        self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock
+    ) -> None:
+        """A non-empty config replaces the defaults, so omitting 'av.objects_single_view' is a hard error.
+
+        Previously this silently selected no processors at all and reported a successful, empty run.
+        """
+        with self.assertRaises(ValueError) as ctx:
+            run(config={"unrelated_key": 1}, world_video_path="/path/to/world.mp4", **self.base_args)
+
+        self.assertIn("av.objects_single_view", str(ctx.exception))
         mock_dynamic_cls.assert_not_called()
         mock_static_cls.assert_not_called()
 
-        # Verify empty results
-        self.assertEqual(result, {})
+    @patch("checks.objects.single_view.api.ObjectProcessorStatic")
+    @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
+    def test_run_with_section_missing_overlap_check_raises(
+        self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock
+    ) -> None:
+        """'overlap_check' gates which processors run, so a section omitting it must fail rather than no-op."""
+        with self.assertRaises(ValueError) as ctx:
+            run(
+                config={"av.objects_single_view": {"importance_filter": {}}},
+                world_video_path="/path/to/world.mp4",
+                **self.base_args,
+            )
+
+        self.assertIn("overlap_check", str(ctx.exception))
+        mock_dynamic_cls.assert_not_called()
+        mock_static_cls.assert_not_called()
 
     @patch("checks.objects.single_view.api.ObjectProcessorStatic")
     @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
@@ -422,13 +479,15 @@ class TestRunObjectProcessors(unittest.TestCase):
         # Call run
         run(config=config, world_video_path=world_video_path, **self.base_args)
 
-        # Verify dynamic processor initialization
+        # Verify dynamic processor initialization. ``seg_session=None`` is the local-CLI shape: no caller supplied a
+        # pre-built session, so the processor builds and owns one.
         mock_dynamic_cls.assert_called_once_with(
             config=config,
             model_device=self.base_args["model_device"],
             verbose=self.base_args["verbose"],
             clip_id=self.base_args["clip_id"],
             output_dir=self.base_args["output_dir"],
+            seg_session=None,
         )
 
         # Verify dynamic processor process_clip call
@@ -439,9 +498,8 @@ class TestRunObjectProcessors(unittest.TestCase):
             video_path=self.base_args["video_path"],
             output_dir=self.base_args["output_dir"],
             trial_frames=self.base_args["trial_frames"],
-            target_fps=self.base_args["target_fps"],
             mask_cache_dir=None,
-            perturbation_spec=None,
+            cancel_event=None,
         )
 
         # Verify static processor initialization
@@ -451,6 +509,7 @@ class TestRunObjectProcessors(unittest.TestCase):
             verbose=self.base_args["verbose"],
             clip_id=self.base_args["clip_id"],
             output_dir=self.base_args["output_dir"],
+            seg_model=None,
         )
 
         # Verify static processor process_clip call
@@ -462,43 +521,29 @@ class TestRunObjectProcessors(unittest.TestCase):
             world_video_path=world_video_path,
             output_dir=self.base_args["output_dir"],
             trial_frames=self.base_args["trial_frames"],
-            target_fps=self.base_args["target_fps"],
             mask_cache_dir=None,
-            perturbation_spec=None,
+            cancel_event=None,
+            camera_only=False,
         )
 
-    @patch("checks.objects.single_view.api.ObjectProcessorStatic")
     @patch("checks.objects.single_view.api.ObjectProcessorDynamic")
-    def test_perturbation_spec_forwarded_to_both_processors(
-        self, mock_dynamic_cls: MagicMock, mock_static_cls: MagicMock
-    ) -> None:
-        """Test that a non-None perturbation_spec is forwarded to both process_clip() calls."""
-        config = {
-            "av.objects_single_view": {
-                "overlap_check": {
-                    "vehicle": {"method": "ratio"},
-                    "traffic_sign": {"method": "ratio"},
-                }
-            }
-        }
+    def test_supplied_seg_session_reaches_dynamic_processor(self, mock_dynamic_cls: MagicMock) -> None:
+        """A caller-supplied SegFormer session must be handed to the processor rather than quietly ignored.
 
-        mock_dynamic_instance = MagicMock()
-        mock_dynamic_instance.process_clip.return_value = self.mock_dynamic_result
-        mock_dynamic_cls.return_value = mock_dynamic_instance
+        This is the whole point of the argument: a service that pre-builds one session and then finds each job
+        building its own anyway would keep racing on ``cublasCreate`` while looking like it had been fixed. Asserting
+        identity rather than presence, since a copy would be a separate CUDA context.
+        """
+        mock_dynamic_cls.return_value.process_clip.return_value = self.mock_dynamic_result
+        session = object()
 
-        mock_static_instance = MagicMock()
-        mock_static_instance.process_clip.return_value = self.mock_static_result
-        mock_static_cls.return_value = mock_static_instance
+        run(
+            config={"av.objects_single_view": {"overlap_check": {"vehicle": {"method": "ratio"}}}},
+            dynamic_seg_session=session,
+            **self.base_args,
+        )
 
-        mock_spec = MagicMock()
-
-        run(config=config, world_video_path="/path/to/world.mp4", perturbation_spec=mock_spec, **self.base_args)
-
-        _, dynamic_kwargs = mock_dynamic_instance.process_clip.call_args
-        self.assertIs(dynamic_kwargs["perturbation_spec"], mock_spec)
-
-        _, static_kwargs = mock_static_instance.process_clip.call_args
-        self.assertIs(static_kwargs["perturbation_spec"], mock_spec)
+        self.assertIs(mock_dynamic_cls.call_args.kwargs["seg_session"], session)
 
 
 if __name__ == "__main__":

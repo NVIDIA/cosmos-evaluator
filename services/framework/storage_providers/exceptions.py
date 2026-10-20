@@ -44,6 +44,23 @@ class S3StorageError(StorageError):
         self.aws_error_code = aws_error_code
 
 
+class AzureBlobStorageError(StorageError):
+    """Exception for Azure Blob Storage-specific storage errors."""
+
+    def __init__(
+        self,
+        message: str,
+        key: str | None = None,
+        operation: str | None = None,
+        container: str | None = None,
+        error_code: str | None = None,
+        details: Any | None = None,
+    ):
+        super().__init__(message, key, operation, details)
+        self.container = container
+        self.error_code = error_code
+
+
 class StorageConnectionError(StorageError):
     """Exception for storage connection failures."""
 

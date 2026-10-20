@@ -181,6 +181,42 @@ class TestObjectProcessorBase(unittest.TestCase):
         self.assertEqual(track_101["object_type_index"], 8)
         self.assertEqual(track_101["object_type"], "TrafficLight")
 
+    def test_finalize_surfaces_synthetic_source_id(self) -> None:
+        """A synthesized track's synthetic_source_id marker is surfaced on the result track."""
+        proc = ObjectProcessorBase(
+            clip_id=self.clip_id, output_dir=self.temp_dir, config=self.basic_config, model_device="cpu"
+        )
+        results = proc._init_results_container(total_video_frames=2)
+        results["processed_frame_ids"] = [0, 1]
+        results["track_ids"] = {100, 101}
+        score_matrix = np.full((2, 102), np.nan)
+        score_matrix[0, 100] = 0.8
+        score_matrix[1, 101] = 0.9
+
+        # Track 101 is the injected object (carries the synthetic_source_id marker); 100 is a real object.
+        track_output_agg = {
+            100: {"object_types": {"TrafficLight"}, "object_type_index": 8, "output_counts": {"scored": 1}},
+            101: {
+                "object_types": {"TrafficLight"},
+                "object_type_index": 8,
+                "synthetic_source_id": "tl_add_between_pair",
+                "output_counts": {"scored": 1},
+            },
+        }
+
+        proc._finalize_and_summarize(
+            results=results,
+            score_matrix=score_matrix,
+            track_output_agg=track_output_agg,
+            skipped_frames=0,
+            total_video_frames=2,
+        )
+
+        track_100 = next(t for t in results["tracks"] if t["track_id"] == 100)
+        track_101 = next(t for t in results["tracks"] if t["track_id"] == 101)
+        self.assertNotIn("synthetic_source_id", track_100)
+        self.assertEqual(track_101["synthetic_source_id"], "tl_add_between_pair")
+
     def test_finalize_traffic_light_state_aggregation(self) -> None:
         """Traffic light state/multi-color/confidence are averaged across frames per track."""
         proc = ObjectProcessorBase(
@@ -402,10 +438,9 @@ class TestObjectProcessorBase(unittest.TestCase):
         seg.get_video_dataloader.return_value = (mock_dl, mock_ds)
         proc.seg_model = seg
 
-        dataloader, video_fps, target_fps = proc._prepare_video("test_fixtures/video.mp4", MagicMock(), None)
+        dataloader, video_fps = proc._prepare_video("test_fixtures/video.mp4", MagicMock())
         self.assertIs(dataloader, mock_dl)
         self.assertEqual(video_fps, 20.0)
-        self.assertEqual(target_fps, 30.0)
         mock_get_dataloader.assert_not_called()
 
     @patch("checks.objects.single_view.object_processor_base.get_dataloader")
@@ -424,10 +459,10 @@ class TestObjectProcessorBase(unittest.TestCase):
         mock_dl.__len__ = MagicMock(return_value=5)
         mock_get_dataloader.return_value = (mock_dl, mock_ds)
 
-        dataloader, video_fps, target_fps = proc._prepare_video("test_fixtures/video.mp4", MagicMock(), 15)
+        dataloader, video_fps = proc._prepare_video("test_fixtures/video.mp4", MagicMock())
         self.assertIs(dataloader, mock_dl)
-        self.assertEqual(video_fps, 15.0)
-        self.assertEqual(target_fps, 15.0)
+        # The container reports no usable rate, so the caller is told so rather than handed a made-up one.
+        self.assertIsNone(video_fps)
 
     def test_create_frame_visualization_delegates(self) -> None:
         proc = ObjectProcessorBase(
@@ -446,37 +481,6 @@ class TestObjectProcessorBase(unittest.TestCase):
         )
         proc.vis_helper.create_frame_visualization.assert_called()
         proc.vis_helper.write_frame.assert_called()
-
-    @patch("checks.objects.single_view.object_processor_base.RdsDataLoader")
-    def test_init_data_loader_applies_perturbation_spec(self, mock_loader_cls: MagicMock) -> None:
-        """Test that _init_data_loader calls apply_perturbations when a spec is provided."""
-        mock_loader = MagicMock()
-        mock_loader_cls.return_value = mock_loader
-
-        mock_spec = MagicMock()
-
-        proc = ObjectProcessorBase(
-            clip_id=self.clip_id, output_dir=self.temp_dir, config=self.basic_config, model_device="cpu"
-        )
-        proc.profiler = MagicMock()
-        loader = proc._init_data_loader("/data", self.clip_id, perturbation_spec=mock_spec)
-
-        mock_loader.apply_perturbations.assert_called_once_with(mock_spec)
-        self.assertIs(loader, mock_loader)
-
-    @patch("checks.objects.single_view.object_processor_base.RdsDataLoader")
-    def test_init_data_loader_skips_perturbation_when_none(self, mock_loader_cls: MagicMock) -> None:
-        """Test that _init_data_loader does not call apply_perturbations when spec is None."""
-        mock_loader = MagicMock()
-        mock_loader_cls.return_value = mock_loader
-
-        proc = ObjectProcessorBase(
-            clip_id=self.clip_id, output_dir=self.temp_dir, config=self.basic_config, model_device="cpu"
-        )
-        proc.profiler = MagicMock()
-        proc._init_data_loader("/data", self.clip_id, perturbation_spec=None)
-
-        mock_loader.apply_perturbations.assert_not_called()
 
     def test_get_config_summary_includes_hallucination(self) -> None:
         cfg = {

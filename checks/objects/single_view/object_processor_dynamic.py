@@ -20,9 +20,12 @@ This module implements the dynamic (SegFormer-based) objects processor, which pr
 overlap between dynamic world model objects and segmentation masks to check for type correctness.
 """
 
+import threading
 from typing import Any, ClassVar
 
 import numpy as np
+import onnxruntime as ort
+from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
 
 from checks.objects.single_view.hallucination_detector import HallucinationDetector
 from checks.objects.single_view.hallucination_tracking import track_hallucinations
@@ -31,9 +34,10 @@ from checks.objects.single_view.overlap_detector import OverlapDetector
 from checks.objects.single_view.seg_helper import SegHelper
 from checks.objects.single_view.seg_mask_cache import SegMaskCache
 from checks.utils.coord_transforms import extract_rpy_in_flu
-from checks.utils.perturbation_schema import PerturbationSpec
+from checks.utils.frame_rates import ObjectCheckTimeline, validate_annotation_axis
 from checks.utils.rds_data_loader import RdsDataLoader
 from checks.utils.scene_rasterizer import SceneRasterizer
+from utils.cancellation import check_cancelled
 
 
 class ObjectProcessorDynamic(ObjectProcessorBase):
@@ -61,6 +65,7 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
         config: dict[str, Any] | None = None,
         model_device: str = "cuda",
         verbose: str = "INFO",
+        seg_session: ort.InferenceSession | None = None,
     ):
         """Initialize dynamic (SegFormer-based) processing components.
 
@@ -70,15 +75,19 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
             config: Processor configuration dictionary.
             model_device: Device for models, e.g. 'cuda' or 'cpu'.
             verbose: Logging verbosity level.
+            seg_session: Pre-built SegFormer inference session to run on, or None to let this processor build its own.
+                A caller serving concurrent requests should build one at startup and pass it here; constructing a
+                session initializes the CUDA execution provider, which is too expensive and too failure-prone to do
+                once per job.
         """
         super().__init__(clip_id, output_dir, config, model_device, verbose)
-        self._init_dynamic_components()
+        self._init_dynamic_components(seg_session)
 
-    def _init_dynamic_components(self) -> None:
+    def _init_dynamic_components(self, seg_session: ort.InferenceSession | None = None) -> None:
         """Initialize dynamic segmentation, overlap, and hallucination components."""
         self.naming_suffix = "dynamic"
         self.setup_logging()
-        self.seg_model = SegHelper(self.model_device)
+        self.seg_model = SegHelper(self.model_device, session=seg_session)
         # Overlap detector owns its internal filters
         self.overlap_detector = OverlapDetector(
             self.oc_config, self.seg_model, self.logger, debug_enabled=(self.verbose == "DEBUG")
@@ -103,27 +112,25 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
     def _process_frames_dynamic(
         self,
         video_dataloader: Any,
-        camera_poses: Any,
-        camera_model: Any,
+        camera_poses: dict[int, np.ndarray],
+        camera_model: CameraBase,
         data_loader: RdsDataLoader,
-        target_fps: float,
-        video_fps: float,
-        trial_frames: int | None,
+        timeline: ObjectCheckTimeline,
         results: dict[str, Any],
         track_output_agg: dict[int, dict[str, Any]],
         mask_cache: SegMaskCache | None = None,
         ego_poses: dict[int, Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[np.ndarray, np.ndarray, int]:
         """Iterate video frames and process each one.
 
         Args:
             video_dataloader (Any): Iterable of video frames.
-            camera_poses (Any): Sequence or dict of camera poses.
-            camera_model (Any): Camera intrinsics/projection model.
+            camera_poses (dict[int, np.ndarray]): RDS frame index to 4x4 camera-to-world pose.
+            camera_model (CameraBase): Camera intrinsics/projection model.
             data_loader (RdsDataLoader): Loader for per-frame object data and sizes.
-            target_fps (float): Effective processing FPS.
-            video_fps (float): Source video FPS used for frame mapping.
-            trial_frames (int | None): If set, process at most this many frames.
+            timeline (ObjectCheckTimeline): The object-check timeline; supplies the step count, which camera frames
+                carry a step, and the RDS index behind each one.
             results (Dict[str, Any]): Results container to populate.
             track_output_agg (Dict[int, Dict[str, Any]]): Per-track aggregated metadata.
             mask_cache (SegMaskCache | None): Optional cache for resized segmentation masks.
@@ -132,52 +139,63 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
 
         Returns:
             tuple: `(score_matrix, importance_matrix, skipped_frames)` where ``score_matrix`` and
-            ``importance_matrix`` are ``np.ndarray`` instances shaped ``(num_video_frames, max_track_id + 1)`` and
-            ``skipped_frames`` is the number of frames without object data.
+            ``importance_matrix`` are ``np.ndarray`` instances shaped ``(num_steps, max_track_id + 1)`` — rows are
+            object-check steps, not source video frames — and ``skipped_frames`` is the number of steps without
+            object data.
         """
         self.logger.info("Starting frame processing")
-        if trial_frames is not None:
-            self.logger.info("Trial mode enabled: processing up to %s frames", trial_frames)
 
         max_track_id = max(data_loader.object_count, 1)
-        score_matrix = np.full((len(video_dataloader), max_track_id + 1), np.nan)
-        importance_matrix = np.zeros((len(video_dataloader), max_track_id + 1), dtype=np.int32)
+        score_matrix = np.full((timeline.num_steps, max_track_id + 1), np.nan)
+        importance_matrix = np.zeros((timeline.num_steps, max_track_id + 1), dtype=np.int32)
+
+        # The dataloader is sequential, so walk it and pick out the camera frames that carry a step. Frames between
+        # steps are decoded but never segmented, which is where the saving is: at 30 fps two of every three frames
+        # have no object annotation to be scored against and used to run SegFormer for nothing.
+        step_by_camera_frame = {timeline.camera_frame(step): step for step in range(timeline.num_steps)}
+        last_camera_frame = timeline.camera_frame(timeline.num_steps - 1) if timeline.num_steps else -1
 
         self.logger.info("Video dataloader length: %s", len(video_dataloader))
         self.logger.info("Camera poses available: %s", len(camera_poses))
+        self.logger.info("Evaluating %s steps at %s camera frames apart", timeline.num_steps, timeline.camera_stride)
 
         skipped_frames = 0
         for frame_idx, frame in enumerate(video_dataloader):
-            mapped_idx = round((frame_idx * target_fps) / max(video_fps, 1e-6))
-            # Guard against index overflow if pose stream is shorter than video
-            if trial_frames is not None and frame_idx >= trial_frames:
-                self.logger.info("Trial mode: stopping at frame %s (limit: %s)", frame_idx, trial_frames)
+            # Cooperative-cancellation checkpoint: bail out promptly if the owning request was cancelled so this thread
+            # stops touching files the service is about to delete.
+            check_cancelled(cancel_event)
+            if frame_idx > last_camera_frame:
                 break
-            if mapped_idx >= len(camera_poses):
+            step = step_by_camera_frame.get(frame_idx)
+            if step is None:
+                continue
+
+            mapped_idx = timeline.rds_index(step)
+            # The timeline is bounded by the pose stream, so a miss here means the stream is sparse rather than short.
+            if mapped_idx not in camera_poses:
                 self.logger.warning(
-                    "Mapped frame %s (from video idx %s) exceeds available camera poses (%s)",
+                    "Step %s maps to RDS index %s, which the camera pose stream does not carry; stopping",
+                    step,
                     mapped_idx,
-                    frame_idx,
-                    len(camera_poses),
                 )
                 break
 
             camera_pose = camera_poses[mapped_idx]
             num_objects = len(data_loader.get_object_data_for_frame(mapped_idx, include_static=False))
             if num_objects == 0:
-                self.logger.debug("Skipping frame %s - no object data available", frame_idx)
+                self.logger.debug("Skipping step %s (video frame %s) - no object data available", step, frame_idx)
                 skipped_frames += 1
                 continue
 
             self.profiler.start("frame_processing")
             self.logger.debug(
-                "Processing frame video_idx=%s -> mapped_idx=%s / %s (objects: %s)",
+                "Processing step=%s video_idx=%s -> mapped_idx=%s (objects: %s)",
+                step,
                 frame_idx,
                 mapped_idx,
-                len(camera_poses) - 1,
                 num_objects,
             )
-            ego_pose = ego_poses[mapped_idx] if ego_poses and mapped_idx < len(ego_poses) else None
+            ego_pose = ego_poses.get(mapped_idx) if ego_poses else None
             frame_scores = self._process_frame(
                 mapped_idx,
                 frame,
@@ -196,13 +214,13 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
                 for track_id, score in frame_scores.items():
                     tid = int(track_id)
                     results["track_ids"].add(tid)
-                    score_matrix[frame_idx, tid] = score
+                    score_matrix[step, tid] = score
                     # Set importance flag from track_output_agg (keys may be str or int)
                     agg_entry = track_output_agg.get(tid) or track_output_agg.get(track_id) or {}
                     imp_attrs = agg_entry.get("importance_attrs", [])
                     if imp_attrs and imp_attrs[-1].get("is_important", False):
-                        importance_matrix[frame_idx, tid] = 1
-                results["processed_frame_ids"].append(frame_idx)
+                        importance_matrix[step, tid] = 1
+                results["processed_frame_ids"].append(step)
 
         return score_matrix, importance_matrix, skipped_frames
 
@@ -212,7 +230,7 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
         frame: Any,
         data_loader: RdsDataLoader,
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         track_output_agg: dict[int, dict[str, Any]],
         results: dict[str, Any],
         video_frame_idx: int | None = None,
@@ -226,7 +244,7 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
             frame (Any): Raw image/frame data for segmentation.
             data_loader (RdsDataLoader): Loader for object data and dimensions.
             camera_pose (np.ndarray): 4x4 camera pose matrix.
-            camera_model (Any): Camera intrinsics/projection model.
+            camera_model (CameraBase): Camera intrinsics/projection model.
             track_output_agg (Dict[int, Dict[str, Any]]): Per-track aggregation store (updated in-place).
             results (Dict[str, Any]): Results container for IDs and detections.
             video_frame_idx (int | None): Optional original video index for visualization.
@@ -411,9 +429,8 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
         video_path: str,
         output_dir: str,
         trial_frames: int | None = None,
-        target_fps: float = 30.0,
         mask_cache_dir: str | None = None,
-        perturbation_spec: PerturbationSpec | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Run the dynamic objects pipeline for a single clip.
 
@@ -423,14 +440,13 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
             camera_name (str): Camera stream name for poses/intrinsics.
             video_path (str): Path to the camera video file.
             output_dir (str): Output directory for logs/visualizations.
-            trial_frames (int | None): If provided, process at most this many frames.
-            target_fps (float): Desired processing FPS (defaults to 30.0).
+            trial_frames (int | None): If provided, evaluate at most this many object-check steps, i.e. the
+                first ``trial_frames / OBJECT_CHECK_FPS`` seconds of the clip.
             mask_cache_dir (str | None): Directory for caching per-frame SegFormer masks.
                 When provided, masks are loaded from cache on subsequent runs with the same video, skipping SegFormer
-                inference entirely. Useful for KPI runs that re-process the same video with different world model
-                perturbations.
-            perturbation_spec (PerturbationSpec | None): If provided, apply world model perturbations to the loaded
-                data before processing.
+                inference entirely.
+            cancel_event (threading.Event | None): Optional cooperative-cancellation event polled at each frame; when
+                set, the frame loop raises ``ProcessingCancelled``. ``None`` disables cancellation (local CLI).
 
         Returns:
             Dict[str, Any]: Aggregated results including score matrix and statistics.
@@ -438,32 +454,76 @@ class ObjectProcessorDynamic(ObjectProcessorBase):
         self.profiler.start("total_processing")
 
         # Initialization
-        data_loader = self._init_data_loader(input_data, clip_id, perturbation_spec)
-        camera_poses, camera_model = self._load_camera_data(data_loader, camera_name)
-        ego_poses = self._load_ego_poses(data_loader)
-        video_dataloader, video_fps, target_fps = self._prepare_video(video_path, data_loader, target_fps)
+        data_loader = self._create_data_loader(input_data, clip_id)
+        camera_poses, camera_model = data_loader.load_camera_data(camera_name)
+        try:
+            ego_poses = data_loader.load_ego_poses()
+        except Exception:
+            self.logger.warning(
+                "Could not load ego poses from %s - importance filter will use camera pose",
+                RdsDataLoader.EGO_REFERENCE_CAMERA,
+                exc_info=True,
+            )
+            ego_poses = None
+
+        # Cooperative-cancellation checkpoint after data loading. Building the video dataset and initializing
+        # visualization below are expensive enough that a request cancelled during the RDS load would otherwise run
+        # for a long time before reaching the first per-frame checkpoint.
+        check_cancelled(cancel_event)
+
+        video_dataloader, video_fps = self._prepare_video(video_path, data_loader)
+        if video_fps is None:
+            raise RuntimeError(f"Failed to get video FPS from video path: {video_path}")
         self._maybe_init_visualization(video_path, data_loader)
+
+        # One timeline for the three inputs this check reads: the camera video, the pose stream and the object
+        # annotations. No world video is involved — the dynamic check scores the camera video directly.
+        annotation_axis = sorted(data_loader.all_dynamic_objects)
+        timeline = ObjectCheckTimeline.build(
+            camera_video_fps=video_fps,
+            camera_frame_count=len(video_dataloader),
+            pose_frame_count=(max(camera_poses) + 1) if camera_poses else 0,
+            annotated_frame_count=len(annotation_axis),
+            trial_steps=trial_frames,
+            log=self.logger,
+        )
+        validate_annotation_axis(annotation_axis, timeline.num_steps, self.logger)
 
         mask_cache = SegMaskCache(mask_cache_dir, video_path) if mask_cache_dir is not None else None
         if mask_cache is not None:
             self.logger.info("SegFormer mask cache enabled: %s", mask_cache_dir)
 
         # Dynamic frame processing
+        # total_video_frames stays on the source-video axis, which is what the persisted schema documents and
+        # what every result consumer reads; the evaluation length is a separate field.
         results = self._init_results_container(len(video_dataloader))
+        results["total_evaluation_steps"] = timeline.num_steps
         track_output_agg: dict[int, dict[str, Any]] = {}
-        score_matrix, importance_matrix, skipped_frames = self._process_frames_dynamic(
-            video_dataloader,
-            camera_poses,
-            camera_model,
-            data_loader,
-            target_fps,
-            video_fps,
-            trial_frames,
-            results,
-            track_output_agg,
-            mask_cache=mask_cache,
-            ego_poses=ego_poses,
-        )
+        try:
+            # Inside the try, not before it: visualization is already initialized by this point, so an abort here has
+            # ffmpeg children to release and must reach the handler below.
+            check_cancelled(cancel_event)
+            score_matrix, importance_matrix, skipped_frames = self._process_frames_dynamic(
+                video_dataloader,
+                camera_poses,
+                camera_model,
+                data_loader,
+                timeline,
+                results,
+                track_output_agg,
+                mask_cache=mask_cache,
+                ego_poses=ego_poses,
+                cancel_event=cancel_event,
+            )
+        except BaseException:
+            # On ProcessingCancelled (or any other abort) the happy-path release inside _finalize_and_summarize never
+            # runs, leaving the visualization helper's ffmpeg children alive on a temp dir that is about to be deleted.
+            self._release_visualization()
+            raise
+        finally:
+            # On every exit, since an aborted job strands its arena regions just as a completed one does. The session
+            # is shared, so these regions otherwise accumulate across jobs for the life of the replica.
+            self.seg_model.release_arena_memory()
 
         # Finalization
         self._finalize_and_summarize(

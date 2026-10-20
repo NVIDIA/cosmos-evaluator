@@ -14,10 +14,8 @@
 # limitations under the License.
 
 # Client-agnostic Arbitrator service. Orchestrates only the objects/single_view checker and records orchestration rows
-# through the cosmos_eval ApiClient + Database REST API. The standalone cosmos_eval release ships a self-contained
-# image built from this package's own py_binary (not a thin wrapper).
+# through the ApiClient + Database REST API. Ships a self-contained image built from this package's own py_binary.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_multirun//:defs.bzl", "command")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
@@ -47,9 +45,7 @@ py_library(
     name = "dependency_graph",
     srcs = ["dependency_graph.py"],
     visibility = ["//visibility:public"],
-    deps = [
-        ":checker_queue",
-    ],
+    deps = [":checker_queue"],
 )
 
 py_library(
@@ -58,27 +54,26 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         ":checker_queue",
+        "//database:api_models",
+        "//database:statuses",
         "//services/arbitrator/records:checker_execution_record",
         "//services/arbitrator/records:execution_record",
-        requirement("httpx"),
     ],
 )
 
 py_library(
     name = "settings",
     srcs = ["settings.py"],
-    data = [
-        "//checks:config",
-    ],
+    data = ["//checks:config"],
     visibility = ["//visibility:public"],
     deps = [
         ":dependency_graph",
         "//services:settings_base",
         "//services:utils",
         "//utils:environment",
-        requirement("pydantic"),
-        requirement("pydantic-settings"),
-        requirement("pyyaml"),
+        "@pypi//pydantic",
+        "@pypi//pydantic_settings",
+        "@pypi//pyyaml",
     ],
 )
 
@@ -92,8 +87,13 @@ py_library(
         ":settings",
         ":waiting_room_queue",
         "//database:api_client",
+        "//database:api_models",
+        "//database:statuses",
         "//services:settings_base",
         "//services:utils",
+        "//services/arbitrator/models:contract",
+        "//services/arbitrator/models:endpoints",
+        "//services/arbitrator/models:envelopes",
         "//services/arbitrator/records:checker_execution_record",
         "//services/arbitrator/records:execution_record",
         "//services/attribute_verification:models",
@@ -102,10 +102,11 @@ py_library(
         "//services/framework/url:expiry",
         "//services/hallucination:models",
         "//services/objects/single_view:models",
+        "//services/physical_plausibility:models",
         "//utils:environment",
-        requirement("fastapi"),
-        requirement("httpx"),
-        requirement("uvicorn"),
+        "@pypi//fastapi",
+        "@pypi//httpx",
+        "@pypi//uvicorn",
     ],
 )
 
@@ -114,17 +115,11 @@ py_binary(
     srcs = ["rest_api.py"],
     data = ["//utils:git_sha"],
     visibility = ["//services/arbitrator/tests:__pkg__"],
-    deps = [
-        ":rest_api_common",
-        ":settings",
-        "//services:settings_base",
-        "//services:utils",
-        requirement("uvicorn"),
-    ],
+    deps = [":rest_api_common"],
 )
 
-# Run the Rest API command with the local port + required checker-endpoints env set so the standalone cosmos_eval stack
-# boots without an external env
+# Run the Rest API command with the local port + required checker-endpoints env set so the local stack boots without
+# an external env
 command(
     name = "rest_api_command",
     command = ":rest_api",
@@ -134,6 +129,7 @@ command(
             "av.objects_single_view": "http://localhost:" + str(LOCAL_PORTS["objects_single_view"]),
             "metropolis.hallucination": "http://localhost:" + str(LOCAL_PORTS["hallucination"]),
             "metropolis.attribute_verification": "http://localhost:" + str(LOCAL_PORTS["attribute_verification"]),
+            "metropolis.physical_plausibility": "http://localhost:" + str(LOCAL_PORTS["physical_plausibility"]),
         }),
         "COSMOS_EVALUATOR_DATABASE_API_URL": "http://localhost:" + str(LOCAL_PORTS["database"]),
     },
@@ -145,17 +141,10 @@ command(
 # //services:git_sha_layer.
 py_binary(
     name = "rest_api_deployment",
-    srcs = ["rest_api.py"],
-    data = [":generate_version_txt"],
-    main = "rest_api.py",
+    srcs = ["rest_api_deployment.py"],
     tags = ["manual"],
-    deps = [
-        ":rest_api_common",
-        ":settings",
-        "//services:settings_base",
-        "//services:utils",
-        requirement("uvicorn"),
-    ],
+    visibility = ["//:__subpackages__"],
+    deps = [":rest_api_common"],
 )
 
 # ======================================

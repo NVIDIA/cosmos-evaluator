@@ -55,7 +55,7 @@ def _vision_transformer_from_config(cfg: pe_configs.VisionTransformerConfig) -> 
 
 
 # Register a tiny test config for fast ParallelImageEncoder tests
-_TEST_PE_CFG = VisionTransformerConfig(  # type: ignore[call-arg]
+_TEST_PE_CFG = VisionTransformerConfig(
     patch_size=16,
     width=64,
     layers=2,
@@ -78,7 +78,7 @@ _TEST_CFG_NAME = "_test-tiny"
 
 
 def _tiny_pe_vit_cfg(**overrides: object) -> VisionTransformerConfig:
-    cfg = pe_configs.VisionTransformerConfig(  # type: ignore[call-arg]
+    cfg = pe_configs.VisionTransformerConfig(
         patch_size=16,
         width=64,
         layers=2,
@@ -211,7 +211,7 @@ class TestPeConfigForwardFeaturesIdempotentAutoAppend(unittest.TestCase):
             torch.allclose(result["spatial_features"], x_list[-1], atol=1e-6),
             "spatial_features and spatial_features_list[-1] are byte-equal; "
             "ln_post should have changed the value, but it didn't -- check "
-            "that norm=True is being honoured and that the list entry stayed pre-LN.",
+            "that norm=True is being honored and that the list entry stayed pre-LN.",
         )
 
     def test_layer_idx_explicit_duplicate_returns_two_pre_ln_entries(self) -> None:
@@ -234,7 +234,7 @@ class TestPeConfigForwardFeaturesIdempotentAutoAppend(unittest.TestCase):
     def test_layer_idx_zero_keeps_single_pre_ln_layer0_entry(self) -> None:
         """``layer_idx=[0]`` -> ``len(spatial_features_list) == 1`` and the entry is the pre-LN layer-0 output
         (auto-append fires because ``-1`` is not in the request; the conditional pop then removes the auto-appended
-        final, leaving just layer-0). Matches pre-migration behaviour exactly."""
+        final, leaving just layer-0). Matches pre-migration behavior exactly."""
         cfg = _tiny_pe_vit_cfg()
         vit = _vision_transformer_from_config(cfg)
         x = torch.randn(1, 3, cfg.image_size, cfg.image_size)
@@ -366,7 +366,7 @@ class TestPeConfigStripClsToken(unittest.TestCase):
 
 class TestPeConfigNanCheck(unittest.TestCase):
     def test_nan_in_output_detected(self) -> None:
-        cfg = pe_configs.VisionTransformerConfig(  # type: ignore[call-arg]
+        cfg = pe_configs.VisionTransformerConfig(
             patch_size=16,
             width=64,
             layers=2,
@@ -714,9 +714,6 @@ class TestVisionTransformerWithCls(unittest.TestCase):
         self.assertEqual(pos.shape[0], 1)
 
 
-@unittest.skip(
-    "pe.AttentionPooler is not available in the current perception_models version (class is AttentionPooling)"
-)
 class TestVisionTransformerAttnPool(unittest.TestCase):
     """Test with attention pooling."""
 

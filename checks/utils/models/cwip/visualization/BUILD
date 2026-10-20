@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 # Utility libraries used by visualization modules
@@ -21,19 +20,16 @@ py_library(
     name = "image_video_utils",
     srcs = ["image_video_utils.py"],
     visibility = [
-        "//checks/utils/models/cwip:__pkg__",
-        "//checks/utils/models/cwip/tests:__pkg__",
-        "//checks/utils/models/cwip/tools:__pkg__",
-        "//checks/utils/models/cwip/visualization:__pkg__",
-        "//checks/utils/models/cwip/visualization/tests:__pkg__",
+        "//checks/objects/single_view:__pkg__",
+        "//checks/utils/models/cwip:__subpackages__",
     ],
     deps = [
-        requirement("numpy"),
+        "//checks/utils:video",
         "@opencv_python_headless",
-        requirement("torch"),
-        requirement("torchcodec"),
-        requirement("torchvision"),
-        requirement("tqdm"),
+        "@pypi//numpy",
+        "@pypi//torch",
+        "@pypi//torchvision",
+        "@pypi//tqdm",
     ],
 )
 
@@ -42,17 +38,9 @@ py_library(
     srcs = ["world_model_utils.py"],
     data = ["@cosmos_drive_dreams_toolkits//:config"],
     visibility = [
-        "//checks/utils/models/cwip:__pkg__",
-        "//checks/utils/models/cwip/modules:__pkg__",
-        "//checks/utils/models/cwip/modules/configs/defaults/tests:__pkg__",
-        "//checks/utils/models/cwip/modules/tests:__pkg__",
-        "//checks/utils/models/cwip/tests:__pkg__",
-        "//checks/utils/models/cwip/visualization:__pkg__",
-        "//checks/utils/models/cwip/visualization/tests:__pkg__",
-    ],
-    deps = [
-        requirement("numpy"),
-        requirement("torch"),
+        "//checks/objects/single_view:__pkg__",
+        "//checks/objects/single_view/tests:__pkg__",
+        "//checks/utils/models/cwip:__subpackages__",
     ],
 )
 
@@ -67,10 +55,10 @@ py_library(
     deps = [
         ":image_video_utils",
         ":world_model_utils",
-        requirement("matplotlib"),
-        requirement("numpy"),
         "@opencv_python_headless",
-        requirement("torch"),
+        "@pypi//matplotlib",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -83,7 +71,7 @@ py_library(
         "//checks/utils/models/cwip/visualization/tests:__pkg__",
     ],
     deps = [
-        requirement("torch"),
+        "@pypi//torch",
     ],
 )
 
@@ -98,10 +86,12 @@ py_library(
     deps = [
         ":basic_vis_utils",
         ":feature_similarity_utils",
-        requirement("einops"),
-        requirement("numpy"),
+        ":image_video_utils",
         "@opencv_python_headless",
-        requirement("torch"),
+        "@pypi//einops",
+        "@pypi//matplotlib",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )
 
@@ -121,11 +111,10 @@ py_library(
         ":metrics_utils",
         ":world_model_utils",
         "//checks/utils/models/cwip/modules:class_mapping",
-        requirement("einops"),
-        requirement("numpy"),
         "@opencv_python_headless",
-        requirement("torch"),
-        requirement("tqdm"),
+        "@pypi//numpy",
+        "@pypi//torch",
+        "@pypi//tqdm",
     ],
 )
 
@@ -133,14 +122,31 @@ py_library(
     name = "metrics_utils",
     srcs = ["metrics_utils.py"],
     visibility = [
-        "//checks/utils/models/cwip:__pkg__",
-        "//checks/utils/models/cwip/visualization:__pkg__",
-        "//checks/utils/models/cwip/visualization/tests:__pkg__",
+        "//checks/objects/single_view:__pkg__",
+        "//checks/utils/models/cwip:__subpackages__",
     ],
     deps = [
         ":world_model_utils",
         "//checks/utils/models/cwip/modules:class_mapping",
-        requirement("numpy"),
-        requirement("torch"),
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "presence_vis",
+    srcs = ["presence_vis.py"],
+    visibility = [
+        "//checks/utils/models/cwip/tools:__pkg__",
+        "//checks/utils/models/cwip/visualization/tests:__pkg__",
+    ],
+    deps = [
+        ":image_video_utils",
+        ":metrics_utils",
+        ":world_model_utils",
+        "//checks/utils/models/cwip/modules:class_mapping",
+        "//checks/utils/models/cwip/modules:presence",
+        "@opencv_python_headless",
+        "@pypi//numpy",
+        "@pypi//torch",
     ],
 )

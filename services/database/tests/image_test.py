@@ -21,8 +21,6 @@ Loads and runs the base Database REST API OCI image to verify it starts successf
 import json
 import logging
 import os
-import re
-import subprocess
 import time
 from typing import Any
 import unittest
@@ -32,48 +30,10 @@ import urllib.request
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
-from utils.bazel import get_runfiles_path
+from utils.container_images import load_image
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-def load_image() -> str:
-    """Load the OCI image into Docker using the image_load.sh script.
-
-    Returns:
-        The name/tag of the loaded image.
-
-    Raises:
-        FileNotFoundError: If the loader script cannot be found.
-        subprocess.CalledProcessError: If loading fails.
-        ValueError: If the image tag cannot be parsed from the script output.
-    """
-    loader_script = get_runfiles_path("services/database/tests/test_image_load.sh")
-
-    if not loader_script or not os.path.isfile(loader_script):
-        raise FileNotFoundError(
-            "Could not find test_image_load.sh script. Make sure the test depends on :test_image_load."
-        )
-
-    logger.info("Loading image using script: %s", loader_script)
-
-    try:
-        result = subprocess.run(["bash", loader_script], capture_output=True, text=True, check=True, timeout=300)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Image load timed out after 300s: {loader_script}") from exc
-
-    logger.info("Image load output: %s", result.stdout)
-    if result.stderr:
-        logger.warning("Image load stderr: %s", result.stderr)
-
-    match = re.search(r"Loaded image:\s*(\S+)", result.stdout)
-    if not match:
-        raise ValueError(f"Could not parse image tag from image_load.sh output: {result.stdout}")
-
-    image_tag = match.group(1)
-    logger.info("Parsed image tag: %s", image_tag)
-    return image_tag
 
 
 _raw_port = os.environ.get("UVICORN_PORT")
@@ -119,7 +79,7 @@ class TestDatabaseImage(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """Loads the Docker image and start the container."""
-        cls.image_name = load_image()
+        cls.image_name = load_image("services/database/tests/test_image_load.sh")
         logger.info("Using image: %s", cls.image_name)
 
         cls.container = DatabaseImageContainer(cls.image_name)

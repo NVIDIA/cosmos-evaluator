@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
+load("@rules_oci//oci:defs.bzl", "oci_load")
 load("@rules_python//python:py_library.bzl", "py_library")
 
 py_library(
@@ -23,6 +23,24 @@ py_library(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# Tagged with testcontainers' default Ryuk image name so testcontainers finds the reaper locally instead of pulling it.
+oci_load(
+    name = "ryuk_image_load",
+    testonly = True,
+    image = "@ryuk_image_linux_amd64",
+    repo_tags = ["testcontainers/ryuk:0.8.1"],
+    tags = ["manual"],
+)
+
+py_library(
+    name = "container_images",
+    testonly = True,
+    srcs = ["container_images.py"],
+    data = [":ryuk_image_load"],
+    visibility = ["//visibility:public"],
+    deps = [":bazel"],
+)
+
 py_library(
     name = "environment",
     srcs = ["environment.py"],
@@ -30,10 +48,19 @@ py_library(
 )
 
 py_library(
+    name = "cancellation",
+    srcs = ["cancellation.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "s3",
     srcs = ["s3.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("boto3")],
+    deps = [
+        "@pypi//boto3",
+        "@pypi//botocore",
+    ],
 )
 
 # Generate image labels file with dynamic values
@@ -49,5 +76,17 @@ genrule(
     """,
     stamp = True,
     tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "gpu",
+    srcs = ["gpu.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "storage_url",
+    srcs = ["storage_url.py"],
     visibility = ["//visibility:public"],
 )

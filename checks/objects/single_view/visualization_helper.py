@@ -26,12 +26,30 @@ from typing import Any
 
 import cv2
 import numpy as np
+from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
 import torch
 
 from checks.utils.overlay_video_helper import OverlayVideoHelper
 from checks.utils.rds_data_loader import RdsDataLoader
 from checks.utils.scene_rasterizer import SceneRasterizer
-from checks.utils.video import VideoWriter
+from checks.utils.video import VideoWriter, get_video_encode_args
+
+
+def hallucination_overlay_label(class_name: str) -> str:
+    """Compact overlay tag for a hallucination class, e.g. ``H:TL`` (TrafficLight), ``H:TS`` (TrafficSign).
+
+    The hallucinations dict is keyed by RDS labels (CamelCase, e.g. ``TrafficLight``); older snake_case names are
+    also handled. The code is the class's uppercase initials, so any class gets a short, readable tag instead of a
+    truncated word.
+    """
+    caps = [ch for ch in class_name if ch.isupper()]
+    if len(caps) >= 2:  # CamelCase RDS label: TrafficLight -> TL, TrafficSign -> TS
+        code = "".join(caps)
+    elif "_" in class_name:  # snake_case: traffic_light -> TL
+        code = "".join(tok[0] for tok in class_name.split("_") if tok).upper()
+    else:  # single word: Vehicle -> VE, Pedestrian -> PE
+        code = class_name[:2].upper()
+    return f"H:{code}"
 
 
 class VisualizationHelper(OverlayVideoHelper):
@@ -105,7 +123,7 @@ class VisualizationHelper(OverlayVideoHelper):
         segmentation_masks: Any,
         frame_scores: dict[str, float],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         frame_objects: dict[str, Any],
         filtered_objects: dict[str, Any],
         hallucinations: dict[str, Any] | None = None,
@@ -225,9 +243,14 @@ class VisualizationHelper(OverlayVideoHelper):
         # Convert segmentation masks to overlay
         seg_overlay = seg_rgb.astype(np.float32) / 255.0
 
-        # Blend segmentation with base image (increased transparency to see more background)
-        alpha = 0.4  # Reduced from 0.7 to 0.4 for more transparency
-        vis_image = (base_image * (1 - alpha) + seg_overlay * 255 * alpha).astype(np.uint8)
+        # Only blend pixels where the segmentation color is non-black (foreground classes).
+        # Background / unlabeled pixels are black (0,0,0) in both CWIP (DONT_CARE) and
+        # SegFormer (Cityscapes class 0). Blending them unconditionally darkens those regions
+        # to (1-alpha) * base, making the background appear dimmer than the original frame.
+        alpha = 0.4
+        fg_mask = seg_overlay.sum(axis=-1, keepdims=True) > 1e-6  # (H, W, 1) bool
+        blended = base_image * (1 - alpha) + seg_overlay * 255 * alpha
+        vis_image = np.where(fg_mask, blended, base_image).astype(np.uint8)
 
         return vis_image
 
@@ -262,14 +285,22 @@ class VisualizationHelper(OverlayVideoHelper):
                 x1 = np.clip(x + w, 0, vis_image.shape[1])
                 y1 = np.clip(y + h, 0, vis_image.shape[0])
 
-                cv2.rectangle(vis_image, (x0, y0), (x1, y1), color, thickness)
+                # Polyline classes carry a centerline; draw that instead of the box, which for a long diagonal
+                # shape covers a large region of unrelated image. Classes without one are unchanged.
+                spine = det.get("spine_px")
+                if spine and len(spine) >= 2:
+                    cv2.polylines(
+                        vis_image,
+                        [np.asarray(spine, dtype=np.int32)],
+                        isClosed=False,
+                        color=color,
+                        thickness=thickness,
+                    )
+                else:
+                    cv2.rectangle(vis_image, (x0, y0), (x1, y1), color, thickness)
 
-                # Label: H:<class>
-                label = f"H:{class_name[:3]}"
-                if class_name == "traffic_light":
-                    label = "H:TL"
-                elif class_name == "traffic_sign":
-                    label = "H:TS"
+                # Compact label, e.g. H:TL / H:TS (the dict is keyed by RDS labels like "TrafficLight").
+                label = hallucination_overlay_label(class_name)
 
                 (tw, th), _ = cv2.getTextSize(label, font, font_scale, text_thickness)
                 tx = x0
@@ -287,7 +318,7 @@ class VisualizationHelper(OverlayVideoHelper):
         tl_results: dict[str, Any],
         frame_objects: dict[str, Any],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         scene_rasterizer: SceneRasterizer | None = None,
     ) -> np.ndarray:
         """Draw traffic light state score below each traffic light bbox.
@@ -440,24 +471,7 @@ class VisualizationHelper(OverlayVideoHelper):
                     frame_width=self.frame_width,
                     frame_height=self.frame_height,
                     preprocessor=preprocessor,
-                    ffmpeg_args=[
-                        "-c:v",
-                        "h264_nvenc",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-preset",
-                        "p4",
-                        "-tune",
-                        "hq",
-                        "-rc",
-                        "vbr",
-                        "-cq",
-                        "23",
-                        "-b:v",
-                        "0",
-                        "-movflags",
-                        "+faststart",
-                    ],
+                    ffmpeg_args=get_video_encode_args(),
                 )
                 if not writer.open():
                     self.logger.warning("Failed to initialize mask video writer for %s", mask_name)
@@ -481,7 +495,7 @@ class VisualizationHelper(OverlayVideoHelper):
         frame_scores: dict[str, float],
         frame_objects: dict[str, Any],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         filtered_objects: dict[str, Any],
         scene_rasterizer: SceneRasterizer | None = None,
     ) -> np.ndarray:
@@ -626,7 +640,7 @@ class VisualizationHelper(OverlayVideoHelper):
         vis_image: np.ndarray,
         tracked_object: dict[str, Any],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         track_id: int | str,
         filter_info: dict[str, Any],
     ) -> np.ndarray:

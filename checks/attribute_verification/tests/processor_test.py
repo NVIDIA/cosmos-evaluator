@@ -15,15 +15,22 @@
 
 """Unit tests for the attribute verification processor."""
 
-from typing import Any, cast
+import asyncio
+import threading
+from typing import cast
 import unittest
 from unittest.mock import MagicMock
 
 import openai
 
 from checks.attribute_verification.processor import AttributeVerificationProcessor, AttributeVerificationResult
-from checks.attribute_verification.question_generator import LLMQuestionGenerator
+from checks.attribute_verification.question_generator import GeneratedQuestion, LLMQuestionGenerator
 from checks.attribute_verification.vlm_verifier import VLMVerifier
+from utils.cancellation import ProcessingCancelled
+
+# Ceiling on every await in the cancellation tests. Generous next to the sub-millisecond work they actually do, so it
+# only ever fires when cancellation failed to propagate -- which must fail the test rather than hang the suite.
+_CANCEL_TEST_TIMEOUT_SECONDS = 10.0
 
 
 def _make_openai_status_error_response(status_code: int = 404) -> MagicMock:
@@ -120,6 +127,118 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.checks[1].expected_answer, "C")
         self.assertEqual(result.checks[1].vlm_answer, "C")
         self.assertEqual(result.checks[1].error, None)
+        self.assertGreaterEqual(result.duration_seconds, 0.0)
+
+    async def test_failed_verification_logs_multiple_choice_options(self) -> None:
+        """A failed answer log includes the text associated with every choice."""
+        self.processor.vlm_verifier = cast(VLMVerifier, _IncorrectVLMVerifier())
+
+        with self.assertLogs(self.processor.logger, level="WARNING") as captured:
+            await self.processor.process("test_clip", "test_video.mp4")
+
+        self.assertIn(
+            "Verification failed for 'color': expected A, got B; options: A='blue', B='red', C='green', D='yellow'",
+            captured.output[0],
+        )
+
+    async def test_unknown_vlm_verdict_is_recorded_as_errored_check(self) -> None:
+        """An unparseable VLM verdict is not an explicit verification failure."""
+        self.processor.vlm_verifier = cast(VLMVerifier, _UnknownVLMVerifier())
+
+        result = await self.processor.process("test_clip", "test_video.mp4")
+
+        self.assertFalse(result.passed)
+        self.assertEqual(result.summary.passed_checks, 0)
+        self.assertEqual(result.summary.failed_checks, 0)
+        self.assertEqual(result.summary.errored_checks, result.summary.total_checks)
+        self.assertTrue(all(check.vlm_answer == "UNKNOWN" and check.error is None for check in result.checks))
+
+    async def test_fixed_question_can_run_without_selected_variables(self) -> None:
+        self.processor.config = {
+            "selected_variables": {},
+            "variable_options": {},
+            "extra_questions": [
+                {
+                    "variable": "consistency",
+                    "value": "consistent",
+                    "question": "Are the views consistent?",
+                    "options": {"A": "no", "B": "yes"},
+                    "correct_answer": "B",
+                    "request_reasoning": True,
+                }
+            ],
+        }
+        result = await self.processor.process("clip", "person.png")
+        self.assertTrue(result.passed)
+        self.assertEqual(result.summary.total_checks, 1)
+        self.assertTrue(result.checks[0].request_reasoning)
+        self.assertEqual(result.checks[0].vlm_reasoning, "reason")
+
+    async def test_excluding_every_variable_returns_structured_no_questions_failure(self) -> None:
+        self.processor.config = {
+            "selected_variables": {"weather": "sunny"},
+            "variable_options": {"weather": ["sunny", "rainy"]},
+            "exclude_variables": ["weather"],
+        }
+        result = await self.processor.process("clip", "video.mp4")
+        self.assertFalse(result.passed)
+        self.assertEqual(result.summary.reason, "no_questions")
+        self.assertEqual(result.checks, [])
+
+    async def test_invalid_fixed_questions_are_skipped(self) -> None:
+        self.processor.config = {
+            "selected_variables": {},
+            "variable_options": {},
+            "extra_questions": [
+                {"question": "Missing options"},
+                {
+                    "question": "Too many options",
+                    "options": {"A": "one", "B": "two", "C": "three", "D": "four", "E": "five"},
+                    "correct_answer": "E",
+                },
+                {
+                    "question": "Ambiguous option keys",
+                    "options": {"A": "one", "a": "two"},
+                    "correct_answer": "A",
+                },
+                "not-an-object",
+            ],
+        }
+        result = await self.processor.process("clip", "video.mp4")
+        self.assertFalse(result.passed)
+        self.assertEqual(result.summary.reason, "no_questions")
+
+    def test_fixed_question_normalizes_lowercase_option_keys(self) -> None:
+        self.processor.config = {
+            "extra_questions": [
+                {
+                    "question": "Is the light on?",
+                    "options": {"a": "no", "b": "yes"},
+                    "correct_answer": "b",
+                }
+            ]
+        }
+
+        questions = self.processor._fixed_questions()
+
+        self.assertEqual(questions[0].options, {"A": "no", "B": "yes"})
+        self.assertEqual(questions[0].correct_answer, "B")
+
+    def test_fixed_question_remaps_non_mcq_keys_and_correct_answer(self) -> None:
+        self.processor.config = {
+            "extra_questions": [
+                {
+                    "question": "Are the views consistent?",
+                    "options": {"E": "no", "F": "yes"},
+                    "correct_answer": "F",
+                }
+            ]
+        }
+
+        questions = self.processor._fixed_questions()
+
+        self.assertEqual(questions[0].options, {"A": "no", "B": "yes"})
+        self.assertEqual(questions[0].correct_answer, "B")
 
     def _make_processor_with_dummy_question_generator(self) -> AttributeVerificationProcessor:
         """Return a processor with dummy VLM verifier; caller sets question_generator."""
@@ -214,7 +333,7 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(result.checks), 1)
         for check in result.checks:
             self.assertFalse(check.passed)
-            self.assertEqual(check.vlm_answer, "")
+            self.assertEqual(check.vlm_answer, "ERROR")
             self.assertIsNotNone(check.error)
             self.assertIn(expected_in_error, str(check.error))
 
@@ -225,6 +344,8 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
 
         result = await processor.process("test_clip", "test_video.mp4")
         self._assert_recorded_failure(result, "Max retries reached")
+        self.assertEqual(result.summary.failed_checks, 0)
+        self.assertEqual(result.summary.errored_checks, result.summary.total_checks)
 
     async def test_process_verify_question_not_found_error(self) -> None:
         """openai.NotFoundError from verify_question is captured on the check, not raised."""
@@ -295,26 +416,94 @@ class TestAttributeVerificationProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second.passed)
         self.assertIsNone(second.error)
 
+    # --- cancellation tests ---
+
+    async def test_an_already_cancelled_job_never_reaches_the_llm(self) -> None:
+        """Cancellation that arrives before the work starts costs nothing at all."""
+        generator = _DummyQuestionGenerator()
+        self.processor.question_generator = cast(LLMQuestionGenerator, generator)
+        cancel_event = threading.Event()
+        cancel_event.set()
+
+        with self.assertRaises(ProcessingCancelled):
+            await self.processor.process("test_clip", "test_video.mp4", cancel_event)
+
+        self.assertEqual(generator.calls, 0)
+
+    async def test_cancelling_mid_batch_abandons_the_outstanding_vlm_calls(self) -> None:
+        """Every question is in flight at once, so cancellation has to tear the batch down rather than wait it out."""
+        verifier = _HangingVLMVerifier()
+        processor = self._make_processor_with_dummy_vlm_verifier()
+        processor.vlm_verifier = cast(VLMVerifier, verifier)
+        cancel_event = threading.Event()
+
+        async def cancel_once_underway() -> None:
+            # Bounded so a verifier that never reports itself started fails this test instead of hanging it: the
+            # hanging verifier's own sleep is an hour long, and nothing else here would ever end the wait.
+            await asyncio.wait_for(verifier.started.wait(), _CANCEL_TEST_TIMEOUT_SECONDS)
+            cancel_event.set()
+
+        canceller = asyncio.create_task(cancel_once_underway())
+        try:
+            with self.assertRaises(ProcessingCancelled):
+                await asyncio.wait_for(
+                    processor.process("test_clip", "test_video.mp4", cancel_event), _CANCEL_TEST_TIMEOUT_SECONDS
+                )
+            await asyncio.wait_for(canceller, _CANCEL_TEST_TIMEOUT_SECONDS)
+        finally:
+            canceller.cancel()
+
+        # Both questions had begun and neither was left running once the batch was abandoned.
+        self.assertEqual(verifier.in_flight, 0)
+        self.assertEqual(verifier.cancelled, 2)
+
+    async def test_cancelling_while_the_questions_are_being_generated_abandons_the_llm_call(self) -> None:
+        """The generation call is as long as a verification one, so waiting it out would cost the whole round trip."""
+        generator = _HangingQuestionGenerator()
+        processor = self._make_processor_with_dummy_vlm_verifier()
+        processor.question_generator = cast(LLMQuestionGenerator, generator)
+        cancel_event = threading.Event()
+
+        async def cancel_once_underway() -> None:
+            await asyncio.wait_for(generator.started.wait(), _CANCEL_TEST_TIMEOUT_SECONDS)
+            cancel_event.set()
+
+        canceller = asyncio.create_task(cancel_once_underway())
+        try:
+            with self.assertRaises(ProcessingCancelled):
+                await asyncio.wait_for(
+                    processor.process("test_clip", "test_video.mp4", cancel_event), _CANCEL_TEST_TIMEOUT_SECONDS
+                )
+            await asyncio.wait_for(canceller, _CANCEL_TEST_TIMEOUT_SECONDS)
+        finally:
+            canceller.cancel()
+
+        self.assertEqual(generator.cancelled, 1)
+
 
 class _DummyQuestionGenerator:
     """Returns a fixed list of questions (used by tests that only need verify_question to run)."""
 
-    async def generate_questions(self, selected_variables: dict, variable_options: dict) -> list[dict[str, Any]]:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def generate_questions(self, selected_variables: dict, variable_options: dict) -> list[GeneratedQuestion]:
+        self.calls += 1
         return [
-            {
-                "variable": "color",
-                "value": "blue",
-                "question": "What is the color of the car?",
-                "options": {"A": "blue", "B": "red", "C": "green", "D": "yellow"},
-                "correct_answer": "A",
-            },
-            {
-                "variable": "type",
-                "value": "sedan",
-                "question": "What type of car is it?",
-                "options": {"A": "truck", "B": "SUV", "C": "sedan", "D": "van"},
-                "correct_answer": "C",
-            },
+            GeneratedQuestion(
+                variable="color",
+                value="blue",
+                question="What is the color of the car?",
+                options={"A": "blue", "B": "red", "C": "green", "D": "yellow"},
+                correct_answer="A",
+            ),
+            GeneratedQuestion(
+                variable="type",
+                value="sedan",
+                question="What type of car is it?",
+                options={"A": "truck", "B": "SUV", "C": "sedan", "D": "van"},
+                correct_answer="C",
+            ),
         ]
 
 
@@ -327,8 +516,92 @@ class _DummyVLMVerifier:
         question: str,
         options: dict,
         correct_answer: str,
-    ) -> tuple[bool, str]:
-        return True, correct_answer
+        request_reasoning: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        return True, correct_answer, "reason" if request_reasoning else None
+
+
+class _IncorrectVLMVerifier:
+    """Returns the wrong answer for every verify_question call."""
+
+    async def verify_question(
+        self,
+        augmented_video_path: str,
+        question: str,
+        options: dict,
+        correct_answer: str,
+        request_reasoning: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        return False, "B", None
+
+
+class _UnknownVLMVerifier:
+    """Returns an unparseable verdict for every question."""
+
+    async def verify_question(
+        self,
+        augmented_video_path: str,
+        question: str,
+        options: dict,
+        correct_answer: str,
+        request_reasoning: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        return False, "UNKNOWN", None
+
+
+class _HangingVLMVerifier:
+    """Never answers, and records how each of its calls ended.
+
+    Stands in for a VLM round trip that outlives the job: ``started`` fires once every question is genuinely in
+    flight, which is the only moment at which cancelling the batch proves anything.
+    """
+
+    def __init__(self, expected_calls: int = 2) -> None:
+        self.started = asyncio.Event()
+        self.in_flight = 0
+        self.cancelled = 0
+        self._expected_calls = expected_calls
+
+    async def verify_question(
+        self,
+        augmented_video_path: str,
+        question: str,
+        options: dict,
+        correct_answer: str,
+        request_reasoning: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        self.in_flight += 1
+        if self.in_flight == self._expected_calls:
+            self.started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        finally:
+            self.in_flight -= 1
+        raise AssertionError("unreachable: the verifier is meant to be cancelled")
+
+
+class _HangingQuestionGenerator:
+    """Never answers, and records whether its call was cancelled.
+
+    Stands in for an LLM round trip that outlives the job: ``started`` fires once the call is genuinely in flight,
+    which is the only moment at which cancelling it proves anything.
+    """
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = 0
+
+    async def generate_questions(self, selected_variables: dict, variable_options: dict) -> list[GeneratedQuestion]:
+        self.started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        raise AssertionError("unreachable: the generator is meant to be cancelled")
 
 
 class _RaisingQuestionGenerator:
@@ -337,7 +610,7 @@ class _RaisingQuestionGenerator:
     def __init__(self, exc: BaseException) -> None:
         self._exc = exc
 
-    async def generate_questions(self, selected_variables: dict, variable_options: dict) -> list[dict[str, Any]]:
+    async def generate_questions(self, selected_variables: dict, variable_options: dict) -> list[GeneratedQuestion]:
         raise self._exc
 
 
@@ -353,7 +626,8 @@ class _RaisingVLMVerifier:
         question: str,
         options: dict,
         correct_answer: str,
-    ) -> tuple[bool, str]:
+        request_reasoning: bool = False,
+    ) -> tuple[bool, str, str | None]:
         raise self._exc
 
 
@@ -370,13 +644,14 @@ class _PartiallyFailingVLMVerifier:
         question: str,
         options: dict,
         correct_answer: str,
-    ) -> tuple[bool, str]:
+        request_reasoning: bool = False,
+    ) -> tuple[bool, str, str | None]:
         idx = self._idx
         self._idx += 1
         exc = self._exceptions[idx] if idx < len(self._exceptions) else None
         if exc is not None:
             raise exc
-        return True, correct_answer
+        return True, correct_answer, "reason" if request_reasoning else None
 
 
 if __name__ == "__main__":

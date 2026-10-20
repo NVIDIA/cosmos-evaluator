@@ -22,6 +22,7 @@ This module handles 3D cuboid geometry and projection operations.
 import numpy as np
 from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
 
+from checks.utils.coord_transforms import get_object_to_camera_pose
 from checks.utils.rasterization import clip_and_project_polygon, rasterize_polygon_with_depth
 from checks.utils.rds_geometry import RDSGeometry
 
@@ -321,6 +322,16 @@ class Cuboid(RDSGeometry):
         center_dist = float(np.linalg.norm(self.get_center_point() - other.get_center_point()))
         size_dist = float(np.linalg.norm(self.lwh.flatten() - other.lwh.flatten()))
         return center_dist + 0.5 * size_dist
+
+    def ego_ground_distance_m(self, ego_pose: np.ndarray) -> float | None:
+        """Ground-plane distance (m) from ego to this cuboid's centroid (forward/lateral; ignores height).
+
+        Computed in the ego(camera) RDF frame — ``sqrt(right^2 + forward^2)`` — matching the checker's
+        distance convention. A cuboid always has a centroid, so this never returns ``None``.
+        """
+        object_to_ego_rdf = get_object_to_camera_pose(self, ego_pose)
+        right, _down, forward = object_to_ego_rdf[:3, 3]
+        return round(float(np.hypot(right, forward)), 2)
 
     @staticmethod
     def compute_pose_and_lwh_from_corners(corners_world: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

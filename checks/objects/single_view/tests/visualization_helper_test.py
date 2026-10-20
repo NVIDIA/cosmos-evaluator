@@ -25,7 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from checks.objects.single_view.visualization_helper import VisualizationHelper
+from checks.objects.single_view.visualization_helper import VisualizationHelper, hallucination_overlay_label
 from checks.utils.rds_geometry import RDSGeometry
 from checks.utils.scene_rasterizer import SceneRasterizer
 
@@ -136,11 +136,10 @@ class TestVisualizationHelper(unittest.TestCase):
         self.assertEqual(frame.shape, expected_shape)
         self.assertTrue(np.all(frame == 128))  # Gray background
 
-    @patch("checks.utils.overlay_video_helper.read_video_frame")
-    def test_get_original_frame_with_capture(self, mock_read: MagicMock) -> None:
+    def test_get_original_frame_with_capture(self) -> None:
         """Test getting original frame via the ffmpeg-backed frame reader."""
-        mock_read.return_value = np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8)
-        self.vis_helper.original_video_path = "/path/to/input.mp4"
+        mock_read = MagicMock(return_value=np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8))
+        self.vis_helper.frame_reader = MagicMock(read=mock_read)
         self.vis_helper.frame_width = 1280
         self.vis_helper.frame_height = 720
 
@@ -155,14 +154,13 @@ class TestVisualizationHelper(unittest.TestCase):
             np.testing.assert_array_equal(frame, expected_frame)
 
         # Should read the requested frame index and convert/resize it
-        mock_read.assert_called_once_with("/path/to/input.mp4", 5)
+        mock_read.assert_called_once_with(5)
         mock_cvtcolor.assert_called_once()
         mock_resize.assert_called_once()
 
-    @patch("checks.utils.overlay_video_helper.read_video_frame", return_value=None)
-    def test_get_original_frame_read_fails(self, _mock_read: MagicMock) -> None:
+    def test_get_original_frame_read_fails(self) -> None:
         """Test getting original frame when frame read fails."""
-        self.vis_helper.original_video_path = "/path/to/input.mp4"
+        self.vis_helper.frame_reader = MagicMock(read=MagicMock(return_value=None))
         self.vis_helper.frame_width = 1280
         self.vis_helper.frame_height = 720
 
@@ -934,6 +932,23 @@ class TestAddTrafficLightStateTags(unittest.TestCase):
         labels = [call[0][1] for call in mock_put.call_args_list]
         self.assertIn("TLS:0.40", labels)
         self.assertIn("TLS:0.95", labels)
+
+
+class TestHallucinationOverlayLabel(unittest.TestCase):
+    """The hallucination overlay tag is compact and derived from the class's initials."""
+
+    def test_rds_camelcase_labels(self) -> None:
+        # The hallucinations dict is keyed by RDS labels; these are what actually appear in the overlay.
+        self.assertEqual(hallucination_overlay_label("TrafficLight"), "H:TL")
+        self.assertEqual(hallucination_overlay_label("TrafficSign"), "H:TS")
+
+    def test_snake_case_labels(self) -> None:
+        self.assertEqual(hallucination_overlay_label("traffic_light"), "H:TL")
+        self.assertEqual(hallucination_overlay_label("traffic_sign"), "H:TS")
+
+    def test_single_word_fallback(self) -> None:
+        self.assertEqual(hallucination_overlay_label("Vehicle"), "H:VE")
+        self.assertEqual(hallucination_overlay_label("Pedestrian"), "H:PE")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,9 @@ from checks.utils.coord_transforms import (
     clip_polygon_to_z_planes,
     extract_rpy_in_flu,
     get_object_to_camera_pose,
+    rdf_pose_to_flu,
+    rdf_position_to_flu,
+    world_position_to_ego_flu,
 )
 from checks.utils.cuboid import Cuboid
 
@@ -323,6 +326,152 @@ class TestCoordTransforms(unittest.TestCase):
         if out.shape[0] >= 2:
             diffs = np.linalg.norm(out[1:] - out[:-1], axis=1)
             self.assertTrue(np.all(diffs > 1e-12))
+
+
+class TestRdfPositionToFlu(unittest.TestCase):
+    """Test RDF to FLU coordinate conversion.
+
+    Moved here with the function itself, which several call sites — the importance filter among them — each
+    used to carry their own copy of.
+    """
+
+    def test_identity(self) -> None:
+        """RDF (0,0,0) -> FLU (0,0,0)."""
+        self.assertTrue(np.allclose(rdf_position_to_flu(np.array([0, 0, 0])), [0, 0, 0]))
+
+    def test_forward(self) -> None:
+        """RDF z=10 (forward) -> FLU x=10 (forward)."""
+        flu = rdf_position_to_flu(np.array([0.0, 0.0, 10.0]))
+        self.assertAlmostEqual(flu[0], 10.0)  # forward
+        self.assertAlmostEqual(flu[1], 0.0)  # left
+        self.assertAlmostEqual(flu[2], 0.0)  # up
+
+    def test_right(self) -> None:
+        """RDF x=5 (right) -> FLU y=-5 (right = negative left)."""
+        flu = rdf_position_to_flu(np.array([5.0, 0.0, 0.0]))
+        self.assertAlmostEqual(flu[0], 0.0)  # forward
+        self.assertAlmostEqual(flu[1], -5.0)  # left (negative = right)
+        self.assertAlmostEqual(flu[2], 0.0)  # up
+
+    def test_down(self) -> None:
+        """RDF y=3 (down) -> FLU z=-3 (down = negative up)."""
+        flu = rdf_position_to_flu(np.array([0.0, 3.0, 0.0]))
+        self.assertAlmostEqual(flu[0], 0.0)
+        self.assertAlmostEqual(flu[1], 0.0)
+        self.assertAlmostEqual(flu[2], -3.0)
+
+    def test_combined(self) -> None:
+        """RDF (2, 1, 10) -> FLU (10, -2, -1)."""
+        flu = rdf_position_to_flu(np.array([2.0, 1.0, 10.0]))
+        np.testing.assert_allclose(flu, [10.0, -2.0, -1.0])
+
+
+class TestWorldPositionToEgoFlu(unittest.TestCase):
+    """The world -> ego-FLU chain every ego-relative measurement is built on."""
+
+    @staticmethod
+    def _ego_pose(x: float = 0.0, y: float = 0.0, yaw_deg: float = 0.0) -> np.ndarray:
+        """Camera-to-world pose at ``(x, y)`` facing ``yaw_deg``, in RDF (right, down, forward) column order."""
+        angle = np.radians(yaw_deg)
+        forward = np.array([np.cos(angle), np.sin(angle), 0.0])
+        right = np.array([np.sin(angle), -np.cos(angle), 0.0])
+        pose = np.eye(4)
+        pose[:3, 0] = right
+        pose[:3, 1] = [0.0, 0.0, -1.0]
+        pose[:3, 2] = forward
+        pose[:3, 3] = [x, y, 0.0]
+        return pose
+
+    def test_a_point_ahead_is_pure_forward(self) -> None:
+        flu = world_position_to_ego_flu(np.array([10.0, 0.0, 0.0]), self._ego_pose())
+        assert_array_almost_equal(flu, [10.0, 0.0, 0.0])
+
+    def test_left_of_the_ego_is_positive_lateral(self) -> None:
+        # The sign that decides every left/right lane verdict downstream.
+        flu = world_position_to_ego_flu(np.array([10.0, 3.5, 0.0]), self._ego_pose())
+        assert_array_almost_equal(flu, [10.0, 3.5, 0.0])
+
+    def test_the_result_is_relative_to_a_rotated_ego(self) -> None:
+        # World axes are not ego axes: 10 m along +Y is straight ahead of an ego facing +Y, not beside it.
+        flu = world_position_to_ego_flu(np.array([0.0, 10.0, 0.0]), self._ego_pose(yaw_deg=90.0))
+        assert_array_almost_equal(flu, [10.0, 0.0, 0.0])
+
+    def test_the_result_is_relative_to_a_translated_ego(self) -> None:
+        flu = world_position_to_ego_flu(np.array([30.0, 0.0, 0.0]), self._ego_pose(x=20.0))
+        assert_array_almost_equal(flu, [10.0, 0.0, 0.0])
+
+    def test_height_reads_as_up(self) -> None:
+        flu = world_position_to_ego_flu(np.array([10.0, 0.0, 2.0]), self._ego_pose())
+        assert_array_almost_equal(flu, [10.0, 0.0, 2.0])
+
+    def test_a_point_behind_the_ego_reads_negative_forward(self) -> None:
+        flu = world_position_to_ego_flu(np.array([-10.0, 0.0, 0.0]), self._ego_pose())
+        assert_array_almost_equal(flu, [-10.0, 0.0, 0.0])
+
+    def test_a_homogeneous_input_is_accepted(self) -> None:
+        flu = world_position_to_ego_flu(np.array([10.0, 0.0, 0.0, 1.0]), self._ego_pose())
+        assert_array_almost_equal(flu, [10.0, 0.0, 0.0])
+
+
+class TestRdfPoseToFlu(unittest.TestCase):
+    """The pose-level sibling: the same convention applied to a transform's columns."""
+
+    def test_columns_are_relabeled_and_translation_kept(self) -> None:
+        pose = np.array(
+            [
+                [1.0, 2.0, 3.0, 10.0],
+                [4.0, 5.0, 6.0, 20.0],
+                [7.0, 8.0, 9.0, 30.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        expected = np.array(
+            [
+                [3.0, -1.0, -2.0, 10.0],
+                [6.0, -4.0, -5.0, 20.0],
+                [9.0, -7.0, -8.0, 30.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        assert_array_almost_equal(rdf_pose_to_flu(pose), expected)
+
+    def test_an_identity_rdf_pose_becomes_the_flu_basis(self) -> None:
+        # RDF identity means right=+x, down=+y, forward=+z; as FLU that is forward=+z, left=-x, up=-y.
+        flu = rdf_pose_to_flu(np.eye(4))
+        assert_array_almost_equal(flu[:3, 0], [0.0, 0.0, 1.0])
+        assert_array_almost_equal(flu[:3, 1], [-1.0, 0.0, 0.0])
+        assert_array_almost_equal(flu[:3, 2], [0.0, -1.0, 0.0])
+
+    def test_relabeling_preserves_a_rotation(self) -> None:
+        # Column swaps and sign flips chosen so the result stays right-handed: a relabeled pose is still a
+        # pose, and code that inverts it would otherwise be inverting a reflection.
+        angle = np.radians(37.0)
+        pose = np.eye(4)
+        pose[:3, :3] = np.array(
+            [
+                [np.cos(angle), -np.sin(angle), 0.0],
+                [np.sin(angle), np.cos(angle), 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        rotation = rdf_pose_to_flu(pose)[:3, :3]
+        assert_array_almost_equal(rotation @ rotation.T, np.eye(3))
+        self.assertAlmostEqual(float(np.linalg.det(rotation)), 1.0)
+
+    def test_inverting_a_relabeled_pose_is_the_world_to_ego_chain(self) -> None:
+        # Why this is not the way to put a world point in the ego frame: relabeling then inverting cancels
+        # into world_position_to_ego_flu exactly. Two call sites had taken that long way round, so the
+        # equivalence is pinned here rather than left as a comment.
+        angle = np.radians(-52.0)
+        pose = np.eye(4)
+        pose[:3, 0] = [np.sin(angle), -np.cos(angle), 0.0]
+        pose[:3, 1] = [0.0, 0.0, -1.0]
+        pose[:3, 2] = [np.cos(angle), np.sin(angle), 0.0]
+        pose[:3, 3] = [12.0, -7.0, 1.5]
+        point = np.array([31.0, 4.0, 2.5])
+
+        the_long_way = np.linalg.inv(rdf_pose_to_flu(pose)) @ np.append(point, 1.0)
+        assert_array_almost_equal(the_long_way[:3], world_position_to_ego_flu(point, pose))
 
 
 if __name__ == "__main__":

@@ -93,6 +93,8 @@ class TestExecutionRecord(unittest.IsolatedAsyncioTestCase):
             version="1.0.0",
             commit_sha="abc123",
             metadata=None,
+            claimed_by=None,
+            lease_seconds=None,
         )
 
     async def test_execution_record_save_with_metadata(self) -> None:
@@ -117,6 +119,8 @@ class TestExecutionRecord(unittest.IsolatedAsyncioTestCase):
             version="1.0.0",
             commit_sha="abc123",
             metadata={"source": "test"},
+            claimed_by=None,
+            lease_seconds=None,
         )
 
     async def test_execution_record_save_returns_false_when_none(self) -> None:
@@ -145,13 +149,12 @@ class TestExecutionRecord(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result)
         self.assertIsNone(record.request_id)
 
-    async def test_execution_record_dispatched(self) -> None:
-        """Test ExecutionRecord.dispatched flips the row from 'queued' to 'in_progress'.
+    async def test_execution_record_in_progress(self) -> None:
+        """Test ExecutionRecord.in_progress flips the row from 'queued' to 'in_progress'.
 
-        Under the waiting-room design the parent row is born ``queued`` at admission and
-        only flips to ``in_progress`` once any of its checker jobs is accepted by a checker
-        service (sync 200 or streaming ``accepted`` event). This is a single status-only
-        update — ``response_json``/``duration_ms`` come later from ``complete()``/``fail()``.
+        The parent row is born ``queued`` at admission and only flips to ``in_progress`` once a pod is seen holding
+        one of its checker jobs. This is a single status-only update — ``response_json``/``duration_ms`` come later
+        from ``complete()``/``fail()``.
         """
         mock_client = AsyncMock()
         record = ExecutionRecord(
@@ -159,10 +162,10 @@ class TestExecutionRecord(unittest.IsolatedAsyncioTestCase):
         )
         record.request_id = 123
 
-        await record.dispatched()
+        await record.in_progress()
 
         mock_client.update_execution.assert_awaited_once_with(
-            request_id=123, status="in_progress", response_json=None, duration_ms=None
+            request_id=123, status="in_progress", response_json=None, duration_ms=None, claimed_by=None
         )
 
     async def test_execution_record_complete(self) -> None:
@@ -241,7 +244,7 @@ class TestExecutionRecord(unittest.IsolatedAsyncioTestCase):
             api_client=mock_client, client_id=42, request_json={"test": "data"}, version="1.0.0", commit_sha="abc123"
         )
 
-        await record.dispatched()
+        await record.in_progress()
         await record.complete({"result": "ok"})
         await record.fail({"error": "test"})
 
@@ -258,9 +261,74 @@ class TestExecutionRecord(unittest.IsolatedAsyncioTestCase):
         record.request_id = 123
 
         # Should not raise
-        await record.dispatched()
+        await record.in_progress()
         await record.complete({"result": "ok"})
         await record.fail({"error": "test"})
+
+
+class TestOwnership(unittest.IsolatedAsyncioTestCase):
+    """Holding, renewing and losing the claim on a request."""
+
+    def _owned(self, client: AsyncMock, request_id: int | None = 123) -> ExecutionRecord:
+        record = ExecutionRecord(
+            api_client=client,
+            client_id=42,
+            request_json={},
+            version="1.0.0",
+            commit_sha="abc123",
+            claimed_by="replica-a",
+            lease_seconds=90.0,
+        )
+        record.request_id = request_id
+        return record
+
+    async def test_a_claim_is_taken_at_insert(self) -> None:
+        client = AsyncMock()
+        client.create_execution.return_value = 123
+
+        await self._owned(client, request_id=None).save()
+
+        kwargs = client.create_execution.call_args[1]
+        self.assertEqual((kwargs["claimed_by"], kwargs["lease_seconds"]), ("replica-a", 90.0))
+
+    async def test_every_write_carries_the_claim(self) -> None:
+        client = AsyncMock()
+        record = self._owned(client)
+
+        await record.complete({"result": "ok"})
+
+        self.assertEqual(client.update_execution.call_args[1]["claimed_by"], "replica-a")
+
+    async def test_a_superseded_record_writes_nothing_further(self) -> None:
+        """Its aggregation is stale; writing it would overwrite the adopter's answer with an older one."""
+        client = AsyncMock()
+        record = self._owned(client)
+        record.stand_down()
+
+        await record.complete({"result": "stale"})
+
+        client.update_execution.assert_not_awaited()
+
+    def test_standing_down_needs_no_round_trip(self) -> None:
+        """Whoever holds the row now is the only one entitled to write it, so giving it up is purely local."""
+        client = AsyncMock()
+        record = self._owned(client)
+
+        record.stand_down()
+        record.stand_down()
+
+        self.assertTrue(record.adopted_away)
+        client.update_execution.assert_not_awaited()
+
+    async def test_a_rejected_write_supersedes_the_record_too(self) -> None:
+        """The loss can surface on the terminal write itself, between two renewals."""
+        client = AsyncMock()
+        client.update_execution.return_value = False
+        record = self._owned(client)
+
+        await record.complete({"result": "stale"})
+
+        self.assertTrue(record.adopted_away)
 
 
 if __name__ == "__main__":

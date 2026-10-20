@@ -24,14 +24,15 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import numpy as np
+from third_party.cosmos_drive_dreams_toolkits.utils.camera.base import CameraBase
 
 from checks.objects.results import compute_signal_group_scores, save_results_to_json
 from checks.objects.single_view.importance_filter import ImportanceFilter
 from checks.objects.single_view.visualization_helper import VisualizationHelper
-from checks.utils.config_manager import ConfigManager
+from checks.utils.config_manager import ConfigManager, resolve_check_config
+from checks.utils.frame_rates import OBJECT_CHECK_FPS
 from checks.utils.object_class_names import class_name_to_rds_label
 from checks.utils.onnx import configure_onnx_logging
-from checks.utils.perturbation_schema import PerturbationSpec
 from checks.utils.profiler import Profiler
 from checks.utils.rds_data_loader import RdsDataLoader
 from checks.utils.scene_rasterizer import SceneRasterizer
@@ -47,8 +48,6 @@ class ObjectProcessorBase:
     Holds common configuration, logging, helpers, profiling, and utilities used by both dynamic (SegFormer-based) and
     static (CWIP-based) processors.
     """
-
-    EGO_REFERENCE_CAMERA: ClassVar[str] = "camera_front_wide_120fov"
 
     DYNAMIC_OBJECTS: ClassVar[list[str]] = [
         "bicycle",
@@ -79,9 +78,13 @@ class ObjectProcessorBase:
         Args:
             clip_id: Clip identifier used for logging/visualization file names.
             output_dir: Directory where outputs (logs, videos) are written.
-            config: Processor configuration dictionary (expects key 'av.objects_single_view').
+            config: Processor configuration dictionary (expects key 'av.objects_single_view'). A non-empty config
+                replaces the defaults wholesale, so it must be complete; None or an empty {} uses the defaults.
             model_device: Torch/ONNX device to run models on, e.g. 'cuda' or 'cpu'.
             verbose: Logging verbosity level (e.g. 'DEBUG', 'INFO').
+
+        Raises:
+            ValueError: If a non-empty config omits 'av.objects_single_view' or its required 'overlap_check' key.
         """
         self.model_device = model_device
         self.verbose = verbose
@@ -89,11 +92,14 @@ class ObjectProcessorBase:
         self.output_dir = output_dir
         self.naming_suffix = "base"
 
-        # Extract configuration
-        updated_config = ObjectProcessorBase.get_default_config()
-        if config is not None:
-            updated_config["av.objects_single_view"].update(config.get("av.objects_single_view", {}))
-        self.oc_config = updated_config["av.objects_single_view"]
+        # 'overlap_check' is required because it also gates which processors run at all (see api.run_object_processors);
+        # without it an incomplete config would silently process nothing rather than failing.
+        self.oc_config = resolve_check_config(
+            config,
+            ObjectProcessorBase.get_default_config(),
+            section_key="av.objects_single_view",
+            required_keys=("overlap_check",),
+        )
 
         # Setup logging
         self.logger = logging.getLogger(__name__)
@@ -126,6 +132,22 @@ class ObjectProcessorBase:
 
         # Initialize profiler
         self.profiler = Profiler()
+
+    def _create_data_loader(self, input_data: str, clip_id: str) -> RdsDataLoader:
+        """Construct the world model data loader used by ``process_clip``.
+
+        Extension point: subclasses that need a specialized loader (or that want to mutate the loaded world model
+        before processing starts) override this rather than duplicating ``process_clip``. The returned loader must
+        satisfy the ``RdsDataLoader`` interface.
+
+        Args:
+            input_data: Path to the dataset root or run directory.
+            clip_id: Clip identifier.
+
+        Returns:
+            A loader with the clip's world model data already read.
+        """
+        return RdsDataLoader(input_data, clip_id)
 
     def setup_logging(self) -> None:
         """Setup logging handlers and levels.
@@ -171,79 +193,17 @@ class ObjectProcessorBase:
                 self.logger.debug("DEBUG logging is enabled")
                 configure_onnx_logging(verbose=True)
 
-    def _init_data_loader(
-        self, input_data: str, clip_id: str, perturbation_spec: PerturbationSpec | None = None
-    ) -> RdsDataLoader:
-        """Create and time the `RdsDataLoader` initialization.
-
-        Args:
-            input_data (str): Path to the dataset root or run directory.
-            clip_id (str): Identifier of the clip to load from the dataset.
-            perturbation_spec (PerturbationSpec | None): If provided, apply world model perturbations to the loaded
-                data before returning.
-
-        Returns:
-            RdsDataLoader: Initialized data loader for the clip.
-        """
-        self.profiler.start("data_loader_init")
-        self.logger.info("Loading data for clip %s", clip_id)
-        loader = RdsDataLoader(input_data, clip_id)
-        if perturbation_spec is not None:
-            loader.apply_perturbations(perturbation_spec)
-        self.profiler.end()
-        return loader
-
-    def _load_camera_data(self, data_loader: RdsDataLoader, camera_name: str) -> tuple[dict[int, np.ndarray], Any]:
-        """Load camera poses and intrinsics used for projection.
-
-        Args:
-            data_loader (RdsDataLoader): Loader providing pose and intrinsic streams.
-            camera_name (str): Name of the camera stream to load (e.g. 'front').
-
-        Returns:
-            tuple: `(camera_poses, camera_model)` where `camera_poses` is an array/dict of poses and `camera_model`
-            is the intrinsic model object used for projection.
-        """
-        self.profiler.start("camera_data_load")
-        camera_poses = data_loader.get_camera_poses(camera_name)
-        camera_model = data_loader.get_camera_intrinsics(camera_name, "ftheta")
-        self.profiler.end()
-        return camera_poses, camera_model
-
-    def _load_ego_poses(self, data_loader: RdsDataLoader) -> dict[int, Any] | None:
-        """Load ego-vehicle reference poses for importance filtering.
-
-        Uses the front_wide camera pose stream as the ego-vehicle reference frame (camera-to-vehicle extrinsic is
-        approximately identity).
-
-        Returns:
-            Mapping of frame index to 4x4 pose matrix, or None if unavailable.
-        """
-        try:
-            ego_poses = data_loader.get_camera_poses(self.EGO_REFERENCE_CAMERA)
-            self.logger.info("Loaded %d ego poses from %s", len(ego_poses), self.EGO_REFERENCE_CAMERA)
-            return ego_poses
-        except Exception:
-            self.logger.warning(
-                "Could not load ego poses from %s — importance filter will use camera pose",
-                self.EGO_REFERENCE_CAMERA,
-                exc_info=True,
-            )
-            return None
-
-    def _prepare_video(
-        self, video_path: str, data_loader: RdsDataLoader, target_fps: float | None
-    ) -> tuple[Any, float, float]:
-        """Prepare the video dataloader and derive effective FPS used for frame mapping.
+    def _prepare_video(self, video_path: str, data_loader: RdsDataLoader) -> tuple[Any, float | None]:
+        """Prepare the video dataloader and report the source video's frame rate.
 
         Args:
             video_path (str): Path to the input video file.
             data_loader (RdsDataLoader): Loader providing camera resolution metadata.
-            target_fps (float | None): Desired processing FPS; if None, defaults to 30.0.
 
         Returns:
-            tuple: `(video_dataloader, video_fps, target_fps)` where `video_fps` is detected or inferred FPS and
-            `target_fps` is the effective processing FPS.
+            tuple: `(video_dataloader, video_fps)` where `video_fps` is the detected rate, or ``None`` when the
+            container does not report a usable one. The caller decides how to proceed; the evaluation rate itself is
+            fixed by :class:`checks.utils.frame_rates.ObjectCheckTimeline` and is not derived from the video.
         """
         self.profiler.start("video_loader_init")
         # Prefer seg_helper-provided dataloader in tests/mocks; fallback to default
@@ -257,7 +217,6 @@ class ObjectProcessorBase:
             video_dataloader, video_dataset = get_dataloader(video_path)
 
         # Log video dataset information
-        target_fps = 30.0 if target_fps is None else float(target_fps)
         video_fps = None
         if hasattr(video_dataset, "number_frames"):
             self.logger.info("Original video frames: %s", video_dataset.number_frames)
@@ -271,12 +230,11 @@ class ObjectProcessorBase:
             self.logger.info("Video FPS: %s", video_fps if video_fps is not None else "unknown")
             if hasattr(video_dataset, "_skip"):
                 self.logger.info("Frame skip: %s", video_dataset._skip)
-        if video_fps is None or video_fps <= 0:
-            video_fps = target_fps
-        self.logger.info("Target (object/pose) FPS: %s", target_fps)
+        if video_fps is not None and video_fps <= 0:
+            video_fps = None
 
         self.profiler.end()
-        return video_dataloader, video_fps, target_fps
+        return video_dataloader, video_fps
 
     def _maybe_init_visualization(self, video_path: str, data_loader: RdsDataLoader) -> None:
         """Initialize the visualization writer when verbose mode is enabled.
@@ -308,8 +266,9 @@ class ObjectProcessorBase:
             total_video_frames (int): Total number of frames in the input video.
 
         Returns:
-            Dict[str, Any]: Results dict with keys such as `processed_frames`, `total_video_frames`, `score_matrix`,
-            `track_ids`, `processed_frame_ids`, `hallucination_detections`, and `hallucination_tracks`.
+            Dict[str, Any]: Results dict with keys such as `processed_frames`, `total_video_frames`,
+            `total_evaluation_steps`, `evaluation_fps`, `score_matrix`, `track_ids`, `processed_frame_ids`,
+            `hallucination_detections`, and `hallucination_tracks`.
         """
         hallucination_detections: dict[str, list[Any]] = {}
         for class_name in self._hallucination_classes:
@@ -317,6 +276,13 @@ class ObjectProcessorBase:
         return {
             "processed_frames": 0,
             "total_video_frames": int(total_video_frames),
+            # Steps the check could have evaluated, i.e. the denominator ``processed_frames`` belongs over.
+            # ``total_video_frames`` stays on the source-video axis, so the two differ whenever the video is
+            # denser than the evaluation rate; the processor overwrites this once its timeline is built.
+            "total_evaluation_steps": 0,
+            # The rate ``processed_frame_ids`` and the score-matrix rows are on. Fixed, but recorded so a
+            # consumer can tell what a "frame" in this file means without knowing the checker's internals.
+            "evaluation_fps": OBJECT_CHECK_FPS,
             "score_matrix": None,
             "track_ids": set(),
             "processed_frame_ids": [],
@@ -325,6 +291,19 @@ class ObjectProcessorBase:
         }
 
     # Dynamic frame processing lives in ObjectProcessorDynamic
+
+    def _release_visualization(self) -> None:
+        """Finalize the overlay video and terminate its ffmpeg children. Idempotent; safe on an abort path.
+
+        Called both from the happy path in :meth:`_finalize_and_summarize` and from the frame loop's abort handler,
+        so a cancelled run does not leave a decoder reading from a temp dir that is about to be deleted.
+        """
+        if self.vis_helper is None:
+            return
+        try:
+            self.vis_helper.release()
+        except Exception:
+            self.logger.warning("Failed to release visualization helper", exc_info=True)
 
     def _finalize_and_summarize(
         self,
@@ -349,14 +328,18 @@ class ObjectProcessorBase:
         results["processed_frames"] = processed_frames
 
         self.logger.info("Frame processing complete:")
+        self.logger.info("  - Evaluation rate: %s fps", OBJECT_CHECK_FPS)
         self.logger.info("  - Total video frames: %s", total_video_frames)
-        self.logger.info("  - Frames with object data: %s", processed_frames)
-        self.logger.info("  - Frames skipped (no objects): %s", skipped_frames)
+        self.logger.info("  - Evaluation steps available: %s", results["total_evaluation_steps"])
+        self.logger.info("  - Steps with object data: %s", processed_frames)
+        self.logger.info("  - Steps skipped (no objects): %s", skipped_frames)
+        total_steps = results["total_evaluation_steps"]
         self.logger.info(
-            "  - Processing rate: %s/%s (%.1f%%)",
+            "  - Step coverage: %s/%s (%.1f%%); source video frames: %s",
             processed_frames,
+            total_steps,
+            processed_frames / max(total_steps, 1) * 100,
             total_video_frames,
-            processed_frames / max(total_video_frames, 1) * 100,
         )
 
         # Log filter configuration for reference
@@ -372,8 +355,7 @@ class ObjectProcessorBase:
         # Hallucination results already aggregated directly into results["hallucination_detections"]
 
         # Release visualization helper resources
-        if self.vis_helper:
-            self.vis_helper.release()
+        self._release_visualization()
 
         # Trim score matrix to processed frames and tracks
         if results["processed_frame_ids"] and results["track_ids"]:
@@ -418,6 +400,10 @@ class ObjectProcessorBase:
                 }
                 if "object_type_index" in entry:
                     track_entry["object_type_index"] = entry["object_type_index"]
+                # Surface a synthesized object's stable identity (carried as the ``synthetic_source_id``
+                # attribute)
+                if "synthetic_source_id" in entry:
+                    track_entry["synthetic_source_id"] = entry["synthetic_source_id"]
 
                 tl_state_data = results.get("traffic_light_state", {}).get(str(t_id))
                 if tl_state_data:
@@ -437,6 +423,23 @@ class ObjectProcessorBase:
                     ]
                     if confidences:
                         track_entry["traffic_light_state_confidence"] = float(np.nanmean(confidences))
+                    # Expected GT color for this track (stable across frames); a result consumer maps it to the
+                    # color that was rendered wrong. Use the most common non-None value.
+                    expected_states = [f["expected_state"] for f in tl_state_data if f.get("expected_state")]
+                    if expected_states:
+                        # Most common non-None value; break count ties by sorted order so the same track always
+                        # picks the same state (set iteration order is not stable across runs) and the reported
+                        # ``expected_state`` stays deterministic.
+                        track_entry["expected_state"] = max(sorted(set(expected_states)), key=expected_states.count)
+                    # Per-color mass breakdown, mean over frames (diagnostic: which color CWIP read for this track).
+                    sp_frames = [
+                        f["traffic_light_state_probs"] for f in tl_state_data if f.get("traffic_light_state_probs")
+                    ]
+                    if sp_frames:
+                        track_entry["traffic_light_state_probs"] = {
+                            c: float(np.nanmean([sp.get(c, float("nan")) for sp in sp_frames]))
+                            for c in ("red", "yellow", "green", "unknown")
+                        }
 
                 imp_attrs_list = entry.get("importance_attrs", [])
                 if imp_attrs_list:
@@ -451,8 +454,11 @@ class ObjectProcessorBase:
                             oncoming_frames += 1
                         if attrs.get("is_important", False):
                             important_frames += 1
-                        d = attrs.get("distance_m", float("inf"))
-                        min_distance = min(min_distance, d)
+                        # distance_m is None for objects without a centroid (lanelines, road boundaries); skip those
+                        # so min_distance_m reflects only frames where a real GT distance was computed.
+                        d = attrs.get("distance_m")
+                        if d is not None:
+                            min_distance = min(min_distance, d)
                     track_entry["importance"] = {
                         "lane_counts": lane_counts,
                         "oncoming_frames": oncoming_frames,
@@ -515,7 +521,7 @@ class ObjectProcessorBase:
         segmentation_masks: Any,
         frame_scores: dict[str, float],
         camera_pose: np.ndarray,
-        camera_model: Any,
+        camera_model: CameraBase,
         frame_objects: dict[str, Any],
         filtered_objects: dict[str, Any],
         hallucinations: dict[str, Any] | None = None,
@@ -529,7 +535,7 @@ class ObjectProcessorBase:
             segmentation_masks (Any): Segmentation masks or mask RGB image for the frame.
             frame_scores (Dict[int, float]): Per-track correspondence scores for the frame.
             camera_pose (np.ndarray): 4x4 pose matrix of the camera in world coordinates.
-            camera_model (Any): Camera intrinsics/projection model instance.
+            camera_model (CameraBase): Camera intrinsics/projection model instance.
             frame_objects (Dict[str, Any]): Raw object data for the frame.
             filtered_objects (Dict[str, Any]): Filtered/relevant objects for visualization.
             hallucinations (Dict[str, Any] | None): Optional hallucination detections for overlays.

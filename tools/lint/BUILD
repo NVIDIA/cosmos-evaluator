@@ -14,7 +14,6 @@
 # limitations under the License.
 
 load("@aspect_rules_lint//format:defs.bzl", "format_multirun")
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_mypy//mypy:mypy.bzl", "mypy_cli")
 
 format_multirun(
@@ -22,23 +21,27 @@ format_multirun(
     jobs = 4,  # Number of parallel threads (corresponds to CPU cores) to use for formatting
     print_command = True,
     starlark = "@buildifier_prebuilt//:buildifier",
+    # `third_party/*/BUILD.*` appends the vendored-archive overlays to rules_lint's Starlark file list (which covers
+    # `BUILD` and `BUILD.bazel`, never `BUILD.<archive>`); it filters nothing. The shell expands it without `globstar`,
+    # so `*` spans one path segment and the pattern must track the one-directory-per-archive layout, and must keep
+    # matching something: an unmatched glob reaches buildifier as a literal path and fails.
     starlark_check_args = [
         "-warnings=-constant-glob,-module-docstring",
         "-lint=warn",
         "-mode=check",
-        "**/BUILD.*",
+        "third_party/*/BUILD.*",
     ],
     starlark_fix_args = [
         "-lint=fix",
         "-mode=fix",
-        "**/BUILD.*",
+        "third_party/*/BUILD.*",
     ],
     visibility = ["//:__pkg__"],
 )
 
 mypy_cli(
     name = "mypy_cli",
-    mypy_requirement = requirement("mypy"),
+    mypy_requirement = "@pypi//mypy",
     python_version = "3.13",
-    deps = [requirement("pydantic")],
+    deps = ["@pypi//pydantic"],
 )

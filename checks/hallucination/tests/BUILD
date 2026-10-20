@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
 py_test(
@@ -26,7 +25,8 @@ py_test(
     deps = [
         "//checks/hallucination:processor",
         "//checks/utils:video",
-        requirement("numpy"),
+        "//utils:cancellation",
+        "@pypi//numpy",
     ],
 )
 
@@ -35,7 +35,7 @@ py_test(
     srcs = ["frame_processing_test.py"],
     deps = [
         "//checks/hallucination:frame_processing",
-        requirement("numpy"),
+        "@pypi//numpy",
     ],
 )
 
@@ -49,6 +49,6 @@ py_test(
     ],
     deps = [
         "//checks/hallucination:run",
-        requirement("pyyaml"),
+        "@pypi//pyyaml",
     ],
 )

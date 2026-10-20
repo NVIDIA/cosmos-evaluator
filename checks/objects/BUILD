@@ -13,12 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_library")
 
 py_library(
     name = "results",
     srcs = ["results.py"],
     visibility = ["//visibility:public"],
-    deps = [requirement("numpy")],
+    deps = ["@pypi//numpy"],
 )

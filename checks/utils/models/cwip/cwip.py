@@ -56,8 +56,20 @@ from checks.utils.models.cwip.visualization import (
 logger = logging.getLogger(__name__)
 
 
+def _log_safe(value: object) -> str:
+    """
+    Render ``value`` for logging with CR/LF escaped.
+
+    Checkpoint paths, ``config.json`` fields, tensor names, and backend exception text all originate outside this
+    process, and the logger treats a newline as a record separator: an embedded ``\\n`` would let that data forge
+    additional, attacker-authored log entries. Escaping keeps the payload visible on a single record instead of
+    dropping it.
+    """
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
 # Valid values for ``CWIPInference.create_inference_visualizations``'s ``similarity_plots`` argument. The implementation
-# still has a friendly warn-and-fall-back-to-``"all"`` branch for unknown values, so the runtime behaviour is unchanged
+# still has a friendly warn-and-fall-back-to-``"all"`` branch for unknown values, so the runtime behavior is unchanged
 # — this alias just lets IDEs and mypy catch typos at the call site (the HF inference tool passes ``"radial"``
 # literally).
 SimilarityPlotMode = Literal["all", "radial", "none"]
@@ -287,9 +299,10 @@ class CWIPInference(CWIPPreTrainedModel):
     def _encode_and_classify(
         self,
         camera_image: torch.Tensor,
-        world_image: torch.Tensor,
+        world_image: torch.Tensor | None,
         camera_layer_idx: list[int],
         world_layer_idx: list[int],
+        camera_only: bool | None = None,
     ) -> dict[str, torch.Tensor | list | None]:
         """
         Encode camera and world images and apply patch classifier if available.
@@ -317,7 +330,15 @@ class CWIPInference(CWIPPreTrainedModel):
                 - camera_patch_features: Camera patch features if PatchFormer is used
 
         Per-class bias and temperature are applied only when ``config.inference.mode`` is True.
+
+        ``camera_only`` defaults to ``config.inference.camera_only_mode`` when not passed; :meth:`forward` passes the
+        value it resolved so the mode is consistent across the pass without a second config read.
         """
+        if camera_only is None:
+            camera_only = getattr(self.config.inference, "camera_only_mode", False)
+        if not camera_only and world_image is None:
+            raise ValueError("world_image is required unless camera_only_mode=True")
+
         # Encode images
         camera_features = self.encode_image(
             camera_image,
@@ -326,28 +347,33 @@ class CWIPInference(CWIPPreTrainedModel):
             input_type="camera",
             rearrange_feature_list_to_spatial=True,
         )
-        world_features = self.encode_image(
-            world_image,
-            normalize=True,
-            layer_idx=world_layer_idx,
-            input_type="world",
-            rearrange_feature_list_to_spatial=True,
-        )
+        world_features: dict[str, torch.Tensor | list[torch.Tensor]] | None = None
+        if not camera_only:
+            assert world_image is not None  # validated by early raise in this method
+            world_features = self.encode_image(
+                world_image,
+                normalize=True,
+                layer_idx=world_layer_idx,
+                input_type="world",
+                rearrange_feature_list_to_spatial=True,
+            )
 
         # Generic extension point for post-encoder transforms. ``CWIPInference`` itself defines this as a no-op;
         # subclasses can override it to apply transforms to ``spatial_features`` and every entry of
         # ``spatial_features_list`` before they reach the patch classifier and the visualization tensors.
-        self._post_encode_hook(
-            camera_features=camera_features,
-            world_features=world_features,
-            world_image=world_image,
-        )
+        if world_features is not None and world_image is not None:
+            self._post_encode_hook(
+                camera_features=camera_features,
+                world_features=world_features,
+                world_image=world_image,
+            )
 
         # Apply patch classifier when present; bias/temperature only when ``inference.mode``.
         if self.patch_classifier is not None:
+            world_spatial = world_features["spatial_features_list"][-1] if world_features is not None else None
             patch_classifier_output = self.patch_classifier(
                 camera_features["spatial_features_list"][-1],
-                world_features["spatial_features_list"][-1],
+                world_spatial,
                 apply_bias=self.config.inference.mode,
                 apply_temperature=self.config.inference.mode,
             )
@@ -358,6 +384,16 @@ class CWIPInference(CWIPPreTrainedModel):
             # For PatchFormer, patch_features are also available in the dict
             camera_patch_features = patch_classifier_output.get("camera_patch_features", None)
             camera_type_features = patch_classifier_output.get("camera_type_features", None)
+            # ``camera_type_features`` / ``camera_patch_features`` are high-resolution
+            # (B, D, H_out, W_out) maps consumed *only* by the tiled-feature video
+            # (``feature_vis_utils.create_tiled_video``), which is skipped in camera-only
+            # mode. Retaining them there is pure dead weight -- at native/high resolution
+            # a single one is ~90 MB/frame, so a full clip is tens of GB that never gets
+            # used. Drop them from the camera-only output so they don't accumulate across
+            # the chunked inference loop or blow up visualization.
+            if camera_only:
+                camera_type_features = None
+                camera_patch_features = None
         else:
             patch_similarity_logits = None
             patch_type_logits = None
@@ -366,11 +402,13 @@ class CWIPInference(CWIPPreTrainedModel):
 
         output = {
             "camera_global_features": camera_features["global_features"],
-            "world_global_features": world_features["global_features"],
+            "world_global_features": world_features["global_features"] if world_features is not None else None,
             "camera_spatial_features": camera_features["spatial_features"],
-            "world_spatial_features": world_features["spatial_features"],
+            "world_spatial_features": world_features["spatial_features"] if world_features is not None else None,
             "camera_spatial_features_list": camera_features["spatial_features_list"],
-            "world_spatial_features_list": world_features["spatial_features_list"],
+            "world_spatial_features_list": (
+                world_features["spatial_features_list"] if world_features is not None else None
+            ),
             "patch_similarity_logits": patch_similarity_logits,
             "patch_type_logits": patch_type_logits,
             "camera_patch_features": camera_patch_features,
@@ -402,7 +440,8 @@ class CWIPInference(CWIPPreTrainedModel):
     def forward(
         self,
         camera_image: torch.Tensor,
-        world_image: torch.Tensor,
+        world_image: torch.Tensor | None = None,
+        camera_only_mode: bool | None = None,
     ) -> dict[str, torch.Tensor | list | None]:
         """
         Forward the camera and world images through the model.
@@ -410,6 +449,10 @@ class CWIPInference(CWIPPreTrainedModel):
         Args:
             camera_image: (B * N, C, H, W)
             world_image: (B * N, C, H, W)
+            camera_only_mode: Per-call override of the camera-only branch. When ``None`` (default), the mode is read
+                from ``config.inference.camera_only_mode``. Passing it explicitly lets a caller that shares one model
+                across concurrent clips select the mode per forward without mutating shared config, so it needs no
+                outer lock to keep the mode stable against a concurrent clip.
 
         Returns:
             Dictionary containing:
@@ -425,68 +468,93 @@ class CWIPInference(CWIPPreTrainedModel):
                 - patch_type_logits: (B * N, num_classes, H/P, W/P) if PatchFormer is used
                 - camera_patch_features: Camera patch features if PatchFormer is used
         """
-        # Move input tensors to model device (keep float32 for transform)
-        tensor_device = next(self.parameters()).device
-        camera_image = camera_image.to(device=tensor_device)
-        world_image = world_image.to(device=tensor_device)
-
-        # Ensure camera and world images have the same shape
-        if camera_image.shape != world_image.shape:
-            logger.info(
-                "Camera image shape %s does not match world image shape %s. Resize to world image shape.",
-                camera_image.shape,
-                world_image.shape,
-            )
-
-        # Get image dimensions and update transform if needed
-        _, _, world_height, world_width = world_image.shape
-
-        if world_height != self.image_size[0] or world_width != self.image_size[1]:
-            self.image_size = (world_height, world_width)
-            # inplace=False: see comment in __init__
-            self.image_transform = image_video_utils.get_pe_image_transform(
-                image_size=self.image_size,
-                normalize=True,
-                inplace=False,
-            )
-            logger.info("Updated image size to %s", self.image_size)
-
-        # Apply image transforms
-        camera_image = self.image_transform(camera_image)
-        world_image = self.image_transform(world_image)
-
-        # Convert to model's precision
-        camera_image = camera_image.to(dtype=self.precision)
-        world_image = world_image.to(dtype=self.precision)
-
-        # Match the model's memory layout when channels_last was opted in by the loader (see ``self._use_channels_last``
-        # in ``__init__``). The image transform above re-materializes contiguous NCHW tensors, so the layout swap has to
-        # happen *after* it.
-        if self._use_channels_last:
-            camera_image = camera_image.contiguous(memory_format=torch.channels_last)
-            world_image = world_image.contiguous(memory_format=torch.channels_last)
-
-        # Encode images and apply patch classifier. When ``viz_capture_backbone_features`` is set, also retain the
-        # pre-alignment (frozen-backbone) layer for both streams so the debug 3x3 tile can populate row 2 during
-        # deployment-time inference. Adds one ``(B, D, H', W')`` tensor per stream; no extra compute.
-        if self.config.viz_capture_backbone_features:
-            camera_layer_idx = (
-                [-self.camera.num_alignment_layers - 1, -1] if self.camera.num_alignment_layers > 0 else [-1]
-            )
-            world_layer_idx = (
-                [-self.world.num_alignment_layers - 1, -1]
-                if (self.world is not None and self.world.num_alignment_layers > 0)
-                else [-1]
-            )
-        else:
-            camera_layer_idx = [-1]
-            world_layer_idx = [-1]
-        return self._encode_and_classify(
-            camera_image=camera_image,
-            world_image=world_image,
-            camera_layer_idx=camera_layer_idx,
-            world_layer_idx=world_layer_idx,
+        camera_only = (
+            camera_only_mode
+            if camera_only_mode is not None
+            else getattr(self.config.inference, "camera_only_mode", False)
         )
+
+        # Held for the whole pass: the resolution-dependent state below and the Rope2D grids inside the encoders are
+        # instance state, and a checker service shares one model across the jobs it runs concurrently. See
+        # ``CWIPPreTrainedModel.__init__``.
+        with self.inference_lock:
+            # Move input tensors to model device (keep float32 for transform)
+            tensor_device = next(self.parameters()).device
+            camera_image = camera_image.to(device=tensor_device)
+            if not camera_only:
+                if world_image is None:
+                    raise ValueError("world_image is required unless camera_only_mode=True")
+                world_image = world_image.to(device=tensor_device)
+
+            # Ensure camera and world images have the same shape
+            if not camera_only:
+                assert world_image is not None  # validated by earlier raise
+                if camera_image.shape != world_image.shape:
+                    logger.info(
+                        "Camera image shape %s does not match world image shape %s. Resize to world image shape.",
+                        camera_image.shape,
+                        world_image.shape,
+                    )
+
+            # Get image dimensions and update transform if needed
+            if camera_only:
+                _, _, image_height, image_width = camera_image.shape
+            else:
+                assert world_image is not None  # validated by earlier raise
+                _, _, image_height, image_width = world_image.shape
+
+            if image_height != self.image_size[0] or image_width != self.image_size[1]:
+                self.image_size = (image_height, image_width)
+                # inplace=False: see comment in __init__
+                self.image_transform = image_video_utils.get_pe_image_transform(
+                    image_size=self.image_size,
+                    normalize=True,
+                    inplace=False,
+                )
+                logger.info("Updated image size to %s", self.image_size)
+
+            # Apply image transforms
+            camera_image = self.image_transform(camera_image)
+            if not camera_only:
+                world_image = self.image_transform(world_image)
+
+            # Convert to model's precision
+            camera_image = camera_image.to(dtype=self.precision)
+            if not camera_only:
+                assert world_image is not None  # validated by earlier raise
+                world_image = world_image.to(dtype=self.precision)
+
+            # Match the model's memory layout when channels_last was opted in by the loader (see
+            # ``self._use_channels_last`` in ``__init__``). The image transform above re-materializes contiguous NCHW
+            # tensors, so the layout swap has to happen *after* it.
+            if self._use_channels_last:
+                camera_image = camera_image.contiguous(memory_format=torch.channels_last)
+                if not camera_only:
+                    assert world_image is not None  # validated by earlier raise
+                    world_image = world_image.contiguous(memory_format=torch.channels_last)
+
+            # Encode images and apply patch classifier. When ``viz_capture_backbone_features`` is set, also retain the
+            # pre-alignment (frozen-backbone) layer for both streams so the debug 3x3 tile can populate row 2 during
+            # deployment-time inference. Adds one ``(B, D, H', W')`` tensor per stream; no extra compute.
+            if self.config.viz_capture_backbone_features:
+                camera_layer_idx = (
+                    [-self.camera.num_alignment_layers - 1, -1] if self.camera.num_alignment_layers > 0 else [-1]
+                )
+                world_layer_idx = (
+                    [-self.world.num_alignment_layers - 1, -1]
+                    if (self.world is not None and self.world.num_alignment_layers > 0)
+                    else [-1]
+                )
+            else:
+                camera_layer_idx = [-1]
+                world_layer_idx = [-1]
+            return self._encode_and_classify(
+                camera_image=camera_image,
+                world_image=world_image,
+                camera_layer_idx=camera_layer_idx,
+                world_layer_idx=world_layer_idx,
+                camera_only=camera_only,
+            )
 
     # Canonical default: ``MATCH + EXTRA + WRONG`` — the three classes that all say "the model thinks an object is
     # here". ``MATCH`` ("object that's also in the world frame") and ``EXTRA`` ("object the model detected that's NOT in
@@ -496,7 +564,7 @@ class CWIPInference(CWIPPreTrainedModel):
     # is here, but the world says something should be") are deliberately excluded — they are the two non-presence
     # classes.
     #
-    # The constant itself lives in :mod:`checks.utils.models.cwip.visualization.patch_vis_utils` so the visualisation
+    # The constant itself lives in :mod:`checks.utils.models.cwip.visualization.patch_vis_utils` so the visualization
     # module — the primary consumer — can use it without a runtime circular import on ``cwip.py``. Re-exported here as a
     # class attribute for back-compat with existing callers/tests that reference
     # ``CWIPInference.DEFAULT_PATCH_SIMILARITY_MASK_CLASSES``.
@@ -505,8 +573,8 @@ class CWIPInference(CWIPPreTrainedModel):
     )
 
     # The implementation and full docstring live in :func:`patch_vis_utils.compute_patch_similarity_class_mask` — moved
-    # there to break a runtime circular import (visualisation is the primary consumer and ``cwip.py`` imports
-    # ``patch_vis_utils`` at top, so visualisation unit tests that didn't carry ``cwip`` in their runfiles couldn't
+    # there to break a runtime circular import (visualization is the primary consumer and ``cwip.py`` imports
+    # ``patch_vis_utils`` at top, so visualization unit tests that didn't carry ``cwip`` in their runfiles couldn't
     # lazy-import ``CWIPInference``). Re-exported as a ``@staticmethod`` here so existing callers that reach for
     # ``CWIPInference.compute_patch_similarity_class_mask`` keep working unchanged. ``help()`` / IDE hover surface the
     # underlying function's docstring transparently.
@@ -520,6 +588,8 @@ class CWIPInference(CWIPPreTrainedModel):
         output_dir: str,
         similarity_plots: SimilarityPlotMode = "all",
         save_patch_data_dumps: bool = True,
+        presence_mask: torch.Tensor | np.ndarray | None = None,
+        presence_label: str | None = None,
     ) -> None:
         """
         Create and save comprehensive inference visualizations.
@@ -560,6 +630,10 @@ class CWIPInference(CWIPPreTrainedModel):
             save_patch_data_dumps: When ``True`` dumps per-frame patch scores (CSV/JSON), per-frame consistency scores
                 (CSV/JSON), and ``.npy`` prediction arrays. The HF inference CLI passes ``False`` because those are
                 offline-analysis artifacts, not visualizations.
+            presence_mask: Optional ``(N, h, w)`` 0/1 mask shown in the combined patch visualization's row-3 trio in
+                place of the soft similarity mask (see
+                :func:`~checks.utils.models.cwip.visualization.patch_vis_utils.create_combined_patch_visualization`).
+            presence_label: Text naming ``presence_mask`` in that trio's labels.
 
         Returns:
             None. All visualizations are saved to disk at output_dir.
@@ -722,6 +796,7 @@ class CWIPInference(CWIPPreTrainedModel):
 
         # 2. Create tiled video visualization
         step_start_time = time.time()
+        camera_only = getattr(self.config.inference, "camera_only_mode", False)
         logger.info("Step 2: Creating tiled video visualization...")
         # Get frame offsets from config
         camera_start_frame = getattr(self.config.inference, "camera_start_frame", 0)
@@ -737,16 +812,29 @@ class CWIPInference(CWIPPreTrainedModel):
         else:
             logger.info("Using CPU video encoding")
 
-        feature_vis_utils.create_tiled_video(
-            output_batch,
-            data_batch,
-            iteration,
-            output_dir,
-            camera_start_frame,
-            world_start_frame,
-            output_mode=basic_vis_utils.TilingOutputMode.VIDEO,
-            use_gpu_encoding=use_gpu_encoding,
-        )
+        if camera_only or output_batch.get("world_spatial_features_list") is None:
+            # No world stream — render the camera-only tiled video (camera | backbone | aligned) instead of the
+            # world-paired 2x2/3x2/3x3 layout, which requires world_spatial_features_list.
+            logger.info("Step 2: Creating camera-only tiled feature video (no world features)")
+            feature_vis_utils.create_camera_only_tiled_video(
+                output_batch,
+                data_batch,
+                iteration,
+                output_dir,
+                camera_start_frame,
+                use_gpu_encoding=use_gpu_encoding,
+            )
+        else:
+            feature_vis_utils.create_tiled_video(
+                output_batch,
+                data_batch,
+                iteration,
+                output_dir,
+                camera_start_frame,
+                world_start_frame,
+                output_mode=basic_vis_utils.TilingOutputMode.VIDEO,
+                use_gpu_encoding=use_gpu_encoding,
+            )
         step_time = time.time() - step_start_time
         logger.info("Step 2 (tiled video) completed in %.3fs", step_time)
         # PCA intermediates and the tiled video buffer can stay cached on the GPU allocator after Step 2; release them
@@ -826,6 +914,8 @@ class CWIPInference(CWIPPreTrainedModel):
                     use_gpu_encoding=use_gpu_encoding,
                     object_type_class_mapping=getattr(self.config, "object_type_class_mapping", None),
                     activation=activation,
+                    presence_mask=presence_mask,
+                    presence_label=presence_label,
                 )
                 step_time = time.time() - step_start_time
                 logger.info("Step 3 (combined patch visualization) completed in %.3fs", step_time)
@@ -880,7 +970,7 @@ class CWIPInference(CWIPPreTrainedModel):
                     logger.info("Step 4: Skipping detailed patch visualizations (save_detailed_patch_vis=False)")
 
         total_viz_time = time.time() - total_viz_start_time
-        logger.info("All visualizations completed in %.3fs (saved to %s)", total_viz_time, output_dir)
+        logger.info("All visualizations completed in %.3fs (saved to %s)", total_viz_time, _log_safe(output_dir))
 
     @classmethod
     def from_hf_format(
@@ -920,7 +1010,7 @@ class CWIPInference(CWIPPreTrainedModel):
             >>> # Load to CPU for inference
             >>> model = CWIPInference.from_hf_format("./my_model", device="cpu")
         """
-        logger.info("Loading CWIP model from HuggingFace format at %s", model_path)
+        logger.info("Loading CWIP model from HuggingFace format at %s", _log_safe(model_path))
 
         # Load and parse saved config
         config_path = os.path.join(model_path, "config.json")
@@ -948,11 +1038,11 @@ class CWIPInference(CWIPPreTrainedModel):
 
         if os.path.exists(single_file):
             # Single file model
-            logger.info("Loading single safetensors file: %s", single_file)
+            logger.info("Loading single safetensors file: %s", _log_safe(single_file))
             state_dict = load_file(single_file, device=device)
         elif os.path.exists(index_file):
             # Sharded model - load all shards
-            logger.info("Loading sharded model using index: %s", index_file)
+            logger.info("Loading sharded model using index: %s", _log_safe(index_file))
             with open(index_file, "r") as f:
                 index = json.load(f)
 
@@ -962,9 +1052,18 @@ class CWIPInference(CWIPPreTrainedModel):
 
             # Load all shards into a single state dict
             state_dict = {}
+            model_dir = os.path.normpath(model_path)
             for shard_file in shard_files:
-                shard_path = os.path.join(model_path, shard_file)
-                logger.info("Loading shard: %s", shard_file)
+                # ``weight_map`` ships inside the checkpoint, so its shard names are untrusted: an absolute name
+                # silently discards ``model_dir`` in ``join``, and ``..`` segments walk out of it. The containment
+                # test is deliberately lexical rather than ``realpath``-based -- Hub checkpoints are symlink farms
+                # pointing into the HF cache's sibling ``blobs/`` directory, which resolving would reject.
+                shard_path = os.path.normpath(os.path.join(model_dir, shard_file))
+                if not shard_path.startswith(model_dir + os.sep):
+                    raise ValueError(
+                        f"Shard {shard_file!r} listed in {index_file} escapes the model directory; refusing to load."
+                    )
+                logger.info("Loading shard: %s", _log_safe(shard_file))
                 shard_state_dict = load_file(shard_path, device=device)
                 state_dict.update(shard_state_dict)
         else:
@@ -994,18 +1093,18 @@ class CWIPInference(CWIPPreTrainedModel):
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
 
         if missing_keys:
-            logger.warning("Missing keys when loading state dict: %s", missing_keys)
+            logger.warning("Missing keys when loading state dict: %s", _log_safe(missing_keys))
         if unexpected_keys:
-            logger.warning("Unexpected keys when loading state dict: %s", unexpected_keys)
+            logger.warning("Unexpected keys when loading state dict: %s", _log_safe(unexpected_keys))
 
         if not missing_keys and not unexpected_keys:
             logger.info("Successfully loaded all weights!")
 
         if device != "cpu" and not next(model.parameters()).is_cuda:
             model = model.to(device)
-            logger.info("Moved model to %s", device)
+            logger.info("Moved model to %s", _log_safe(device))
 
-        logger.info("Model loaded successfully from %s", model_path)
+        logger.info("Model loaded successfully from %s", _log_safe(model_path))
         return model
 
     @classmethod
@@ -1056,7 +1155,7 @@ class CWIPInference(CWIPPreTrainedModel):
             elif isinstance(section, dict):
                 section[field] = value
         except Exception as exc:  # noqa: BLE001 - config backend raises its own error types; best-effort set
-            logger.debug("Ignoring error setting config field %s: %s", field, exc)
+            logger.debug("Ignoring error setting config field %s: %s", _log_safe(field), _log_safe(exc))
 
     @staticmethod
     def _is_legacy_patchformer_checkpoint(state_dict: dict[str, torch.Tensor]) -> bool:
@@ -1365,7 +1464,11 @@ class CWIPInference(CWIPPreTrainedModel):
             try:
                 object_type_class_mapping_cls = get_object_type_class_mapping(object_type_class_mapping)
             except ValueError as e:
-                logger.warning("Could not resolve object_type_class_mapping=%s: %s", object_type_class_mapping, e)
+                logger.warning(
+                    "Could not resolve object_type_class_mapping=%s: %s",
+                    _log_safe(object_type_class_mapping),
+                    _log_safe(e),
+                )
 
         # Get num_classes from config if provided
         # For PatchFormer, num_classes should be a list [type_num_classes, similarity_num_classes] If not provided,
@@ -1489,6 +1592,8 @@ class CWIPInference(CWIPPreTrainedModel):
             mode=inference_info.get("mode", False),
             output_dir=inference_info.get("output_dir", None),
             chunk_threshold=inference_info.get("chunk_threshold", 128),
+            blacken_input_world_frames=inference_info.get("blacken_input_world_frames", False),
+            camera_only_mode=inference_info.get("camera_only_mode", False),
         )
 
         # Create ModelConfig (image_size will be initialized from encoder and updated dynamically)

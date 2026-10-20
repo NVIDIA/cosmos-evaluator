@@ -99,8 +99,8 @@ def load_s3_cluster_credentials(cluster: str | None) -> dict[str, str]:
     When ``cluster`` is ``None``, the plain ``AWS_<SUFFIX>`` names are used directly.
 
     Per-variable silent fallback: if a cluster-prefixed variable is unset, the plain ``AWS_<SUFFIX>`` value is used in
-    its place. This lets users keep cluster-specific creds in ``~/.cosmos_eval/.env`` (forwarded by dazel automatically)
-    and shared AWS creds in ``~/.aws/.env``.
+    its place. This lets users keep cluster-specific creds in ``~/.cosmos_evaluator/.env`` (forwarded by dazel
+    automatically) and shared AWS creds in ``~/.aws/.env``.
 
     Args:
         cluster: A cluster name (``'pbss'``, ``'pdx'``), or ``None`` to use unprefixed ``AWS_*`` directly.

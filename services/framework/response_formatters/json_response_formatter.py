@@ -16,10 +16,68 @@
 from datetime import UTC, date, datetime
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 import json
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import status
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
+
+
+class SuccessEnvelope[DataT](BaseModel):
+    """Schema of every body :meth:`JsonResponseFormatter.format_success` produces.
+
+    Declared here, beside the method that builds it, so the two cannot drift apart unnoticed. Routes name it as their
+    ``response_model`` parameterized by their own payload type, which is what puts the payload shape in the OpenAPI
+    document and gives contract tests something to validate a real response against.
+
+    Note that declaring this does not make FastAPI validate anything: these routes return a ``JSONResponse`` built by
+    the formatter, and FastAPI skips response validation whenever a handler returns a ``Response`` directly. That is
+    deliberate -- the formatter owns serialization, and routing it through Pydantic instead would change the wire
+    format (tz-aware datetimes render as ``...Z`` rather than ``...+00:00``, among other differences). Enforcement
+    comes from the contract tests, which validate real response bodies against these models.
+
+    ``timestamp`` is present whenever the formatter was built with ``include_timestamp`` (the default). ``metadata`` is
+    omitted entirely rather than set to null when a route passes none.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    success: Literal[True]
+    data: DataT
+    timestamp: datetime
+    metadata: dict[str, Any] | None = None
+
+
+class ErrorDetail(BaseModel):
+    """The ``error`` object inside an error response.
+
+    ``code``, ``details`` and ``field`` appear only when the raised exception carried the correspondingly named
+    attribute; ``validation_errors`` only on bodies from :meth:`JsonResponseFormatter.format_validation_error`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: str
+    message: str
+    code: str | None = None
+    details: Any = None
+    field: str | None = None
+    validation_errors: list[Any] | None = None
+
+
+class ErrorEnvelope(BaseModel):
+    """Schema of every body :meth:`JsonResponseFormatter.format_error` produces.
+
+    Named once at router level so all of a router's endpoints document their failure shape without repeating it on
+    every route.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    success: Literal[False]
+    error: ErrorDetail
+    timestamp: datetime
+    metadata: dict[str, Any] | None = None
 
 
 class _SafeEncoder(json.JSONEncoder):
@@ -60,12 +118,16 @@ class JsonResponseFormatter:
         """
         self.include_timestamp = include_timestamp
 
-    async def format_success(self, data: Any, metadata: dict[str, Any] | None = None) -> JSONResponse:
+    async def format_success(
+        self, data: Any, metadata: dict[str, Any] | None = None, status_code: int = status.HTTP_200_OK
+    ) -> JSONResponse:
         """Formats successful JSON response.
 
         Args:
             data: Response data
             metadata: Optional response metadata
+            status_code: Success status to return. Override it for outcomes that succeeded without completing, such as
+                the 202 a checker returns when it has accepted a job it has not yet run.
 
         Returns:
             JSONResponse with formatted data
@@ -79,7 +141,7 @@ class JsonResponseFormatter:
             response_data["metadata"] = metadata
 
         return _SafeJSONResponse(
-            content=response_data, status_code=status.HTTP_200_OK, headers={"Content-Type": "application/json"}
+            content=response_data, status_code=status_code, headers={"Content-Type": "application/json"}
         )
 
     async def format_error(

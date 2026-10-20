@@ -48,8 +48,14 @@ def _make_cwip_helper(mapping_name: str = "v3", output_downsample_factor: int = 
 
 def _make_scene_rasterizer(
     visibility_masks: dict[str, np.ndarray],
+    in_frame_fractions: dict[str, float] | None = None,
 ) -> MagicMock:
-    """Create a mock SceneRasterizer with pre-set visibility masks."""
+    """Create a mock SceneRasterizer with pre-set visibility masks and in-frame fractions.
+
+    Objects absent from ``in_frame_fractions`` report 1.0 (fully in-frame, never gated).
+    """
+    fractions = in_frame_fractions or {}
+
     rasterizer = MagicMock()
 
     def has_object(obj_id: str) -> bool:
@@ -60,8 +66,14 @@ def _make_scene_rasterizer(
             raise KeyError(f"Object ID '{obj_id}' not found")
         return visibility_masks[obj_id]
 
+    def in_frame_fraction(obj_id: str) -> float:
+        if obj_id not in visibility_masks:
+            raise KeyError(f"Object ID '{obj_id}' not found")
+        return fractions.get(obj_id, 1.0)
+
     rasterizer.has_object = MagicMock(side_effect=has_object)
     rasterizer.get_visibility_mask = MagicMock(side_effect=get_visibility_mask)
+    rasterizer.in_frame_fraction = MagicMock(side_effect=in_frame_fraction)
     return rasterizer
 
 
@@ -169,6 +181,29 @@ class TestTrafficLightStateCheckerCheckFrame(unittest.TestCase):
         self.assertAlmostEqual(result["10"].traffic_light_state_score, 0.01 / per_pixel_mass, places=5)
         self.assertAlmostEqual(result["10"].confidence, 0.0)
         self.assertAlmostEqual(result["10"].traffic_light_multi_color_score, 0.01 / 0.95, places=5)
+
+    def test_state_probs_breakdown(self) -> None:
+        """The full per-color mass breakdown is surfaced: it has all four TL classes, ``state_probs[expected]`` equals
+        the state score, and the four proportions cover the whole TL mass (sum ~1)."""
+        H, W = 4, 4
+        vis_mask = np.ones((H, W), dtype=bool)
+        checker = self._make_checker({"10": vis_mask})
+
+        frame_objects = {"10": _make_traffic_light_obj(state_per_frame=["green", "red"])}  # expected green
+        probs = _make_uniform_probs(H, W, RED_IDX, prob=0.95)  # but CWIP reads red
+
+        sp = checker.check_frame(probs, frame_objects, 0)["10"].state_probs
+        assert sp is not None  # narrow for mypy; a NaN-mass light would give None
+        self.assertEqual(set(sp), {"red", "yellow", "green", "unknown"})
+        per_pixel_mass = 0.95 + 0.01 + 0.01 + 0.01
+        # CWIP read red (0.95 mass) but expected green → the red component is dominant, green is tiny.
+        self.assertAlmostEqual(sp["red"], 0.95 / per_pixel_mass, places=5)
+        self.assertAlmostEqual(sp["green"], 0.01 / per_pixel_mass, places=5)
+        # state score == the expected color's proportion.
+        result_green = checker.check_frame(probs, frame_objects, 0)["10"]
+        self.assertAlmostEqual(sp["green"], result_green.traffic_light_state_score, places=5)
+        # The four class proportions cover the whole TL mass.
+        self.assertAlmostEqual(sum(sp.values()), 1.0, places=5)
 
     def test_partial_score_mixed_pixels(self) -> None:
         """Half pixels strongly red, half strongly green → partial score for red."""
@@ -291,6 +326,82 @@ class TestTrafficLightStateCheckerCheckFrame(unittest.TestCase):
 
         result = checker.check_frame(probs, frame_objects, 0)
         self.assertEqual(result, {})
+
+
+class TestInFrameFractionGate(unittest.TestCase):
+    """Frame-edge truncation gate: a traffic light the image edge clips exposes only part of its bulbs, so
+    the color-mass ratios would be computed over an arbitrary crop. Such frames abstain entirely (no result
+    recorded) rather than contribute a misleading state score."""
+
+    def _make_checker(
+        self,
+        visibility_masks: dict[str, np.ndarray],
+        in_frame_fractions: dict[str, float] | None = None,
+        min_in_frame_fraction: float = 1.0,
+    ) -> TrafficLightStateChecker:
+        helper = _make_cwip_helper("v3")
+        rasterizer = _make_scene_rasterizer(visibility_masks, in_frame_fractions)
+        return TrafficLightStateChecker(helper, rasterizer, min_in_frame_fraction=min_in_frame_fraction)
+
+    @staticmethod
+    def _full_mask(h: int, w: int) -> np.ndarray:
+        return np.ones((h, w), dtype=bool)
+
+    def test_truncated_light_is_skipped(self) -> None:
+        """Below the threshold: no entry at all, so the frame is excluded from the per-track nanmean."""
+        H, W = 4, 4
+        checker = self._make_checker({"10": self._full_mask(H, W)}, {"10": 0.6})
+        frame_objects = {"10": _make_traffic_light_obj(state_per_frame=["red"])}
+        probs = _make_uniform_probs(H, W, RED_IDX)
+
+        self.assertEqual(checker.check_frame(probs, frame_objects, 0), {})
+
+    def test_fully_in_frame_light_is_scored(self) -> None:
+        H, W = 4, 4
+        checker = self._make_checker({"10": self._full_mask(H, W)}, {"10": 1.0})
+        frame_objects = {"10": _make_traffic_light_obj(state_per_frame=["red"])}
+        probs = _make_uniform_probs(H, W, RED_IDX)
+
+        result = checker.check_frame(probs, frame_objects, 0)
+        self.assertIn("10", result)
+        self.assertGreater(result["10"].traffic_light_state_score, 0.9)
+
+    def test_exactly_at_threshold_is_scored(self) -> None:
+        """Strict ``<``, matching the correspondence gate in OverlapDetector."""
+        H, W = 4, 4
+        checker = self._make_checker({"10": self._full_mask(H, W)}, {"10": 0.5}, min_in_frame_fraction=0.5)
+        frame_objects = {"10": _make_traffic_light_obj(state_per_frame=["red"])}
+        probs = _make_uniform_probs(H, W, RED_IDX)
+
+        self.assertIn("10", checker.check_frame(probs, frame_objects, 0))
+
+    def test_gate_disabled_by_default(self) -> None:
+        """Default 0.0 disables the gate: a badly truncated light is still scored, so the behavior is
+        opt-in via config."""
+        H, W = 4, 4
+        checker = self._make_checker({"10": self._full_mask(H, W)}, {"10": 0.01}, min_in_frame_fraction=0.0)
+        frame_objects = {"10": _make_traffic_light_obj(state_per_frame=["red"])}
+        probs = _make_uniform_probs(H, W, RED_IDX)
+
+        self.assertIn("10", checker.check_frame(probs, frame_objects, 0))
+
+    def test_gate_is_per_object(self) -> None:
+        """One truncated light does not suppress a second, fully in-frame one in the same frame."""
+        H, W = 4, 8
+        vis_a = np.zeros((H, W), dtype=bool)
+        vis_a[:, :4] = True
+        vis_b = np.zeros((H, W), dtype=bool)
+        vis_b[:, 4:] = True
+        checker = self._make_checker({"10": vis_a, "20": vis_b}, {"10": 0.3, "20": 1.0})
+        frame_objects = {
+            "10": _make_traffic_light_obj(state_per_frame=["red"]),
+            "20": _make_traffic_light_obj(state_per_frame=["red"]),
+        }
+        probs = _make_uniform_probs(H, W, RED_IDX)
+
+        result = checker.check_frame(probs, frame_objects, 0)
+        self.assertNotIn("10", result)
+        self.assertIn("20", result)
 
 
 class TestMultipleObjects(unittest.TestCase):

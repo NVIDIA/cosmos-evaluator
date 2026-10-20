@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@pypi//:requirements.bzl", "requirement")
 load("@rules_python//python:py_test.bzl", "py_test")
 
 py_test(
@@ -22,9 +21,9 @@ py_test(
     deps = [
         "//services/framework/protocols:request_handler",
         "//services/framework/request_handlers:json_request_handler",
-        requirement("pytest"),
-        requirement("pytest-asyncio"),
-        requirement("pydantic"),
-        requirement("fastapi"),
+        "@pypi//fastapi",
+        "@pypi//pydantic",
+        "@pypi//pytest",
+        "@pypi//pytest_asyncio",  # keep: no static import available for pytest asyncio
     ],
 )

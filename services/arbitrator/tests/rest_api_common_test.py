@@ -21,19 +21,21 @@ happy path is intentionally out of scope here.
 """
 
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 from fastapi.testclient import TestClient
 
-from services.arbitrator.checker_queue import CheckerJob
+from services.arbitrator.checker_queue import CheckerJob, CheckerQueue
 from services.arbitrator.dependency_graph import DependencyGraph
-from services.arbitrator.rest_api_common import (
-    ArbitratorApp,
+from services.arbitrator.models.contract import (
     ArbitratorRequest,
     CheckerInputs,
+)
+from services.arbitrator.records.execution_record import ExecutionRecord
+from services.arbitrator.rest_api_common import (
+    ArbitratorApp,
     _collect_input_urls,
-    _extract_single_view_result_url,
     _find_expired_urls,
     _store_checker_result,
 )
@@ -66,21 +68,7 @@ def _build_settings() -> Settings:
 
 
 class TestResultHelpers(unittest.TestCase):
-    """Pure helpers for extracting single-view URLs and aggregating per-job results."""
-
-    def test_extract_prefers_presigned_dynamic_url(self) -> None:
-        result = {"results_json_presigned_urls": {"objects.dynamic": "https://signed"}}
-        self.assertEqual(_extract_single_view_result_url(result), "https://signed")
-
-    def test_extract_falls_back_to_raw_url(self) -> None:
-        result = {"results_json_urls": {"objects.dynamic": "s3://b/dyn.json"}}
-        self.assertEqual(_extract_single_view_result_url(result), "s3://b/dyn.json")
-
-    def test_extract_returns_none_when_absent(self) -> None:
-        self.assertIsNone(_extract_single_view_result_url({"results_json_urls": {}}))
-
-    def test_extract_returns_none_for_non_dict(self) -> None:
-        self.assertIsNone(_extract_single_view_result_url("not-a-dict"))
+    """Pure helpers for aggregating per-job results into the checker-results map."""
 
     def test_store_nests_parameterized_job_under_camera(self) -> None:
         results: dict = {}
@@ -219,10 +207,110 @@ class TestBuildCheckerRequest(unittest.TestCase):
         self.assertNotIn("original_video_url", payload)
         self.assertEqual(str(uuid.UUID(payload["clip_id"])), payload["clip_id"])
 
+    def test_physical_plausibility_request_accepts_shared_config_and_generates_clip_id(self) -> None:
+        job = CheckerJob(
+            name="metropolis.physical_plausibility[camera_front_wide_120fov]",
+            base_name="metropolis.physical_plausibility",
+            priority=0,
+            deps=set(),
+            params={
+                "camera_name": "camera_front_wide_120fov",
+                "augmented_video_url": "s3://b/aug.mp4",
+            },
+        )
+        request = self._request()
+        request.inputs.config = {
+            "selected_variables": {"anomaly_type": "person_falling"},
+            "question_generation": {"llm": {"model": "test-llm"}},
+            "vlm_verification": {"vlm": {"model": "test-vlm"}},
+        }
+        payload = self._app.build_checker_request(job, request)
+        self.assertEqual(payload["video_url"], "s3://b/aug.mp4")
+        self.assertEqual(payload["config"], request.inputs.config)
+        self.assertEqual(payload["output_storage_prefix"], "run-42/")
+        self.assertEqual(str(uuid.UUID(payload["clip_id"])), payload["clip_id"])
+
     def test_unknown_checker_raises(self) -> None:
         job = CheckerJob(name="unknown.checker", base_name="unknown.checker", priority=0, deps=set())
         with self.assertRaises(NotImplementedError):
             self._app.build_checker_request(job, self._request())
+
+
+class TestAdmissionPayloads(unittest.IsolatedAsyncioTestCase):
+    """What the eagerly-inserted ``checker_executions`` rows carry, and what admission declines to ask for."""
+
+    def setUp(self) -> None:
+        self._app = ArbitratorApp(settings=_build_settings())
+        self._api_client = AsyncMock()
+        self._api_client.create_checker_execution.return_value = 101
+        self._app._api_client = self._api_client
+        self._execution = ExecutionRecord(
+            api_client=self._api_client, client_id=1, request_json={}, version="v1", commit_sha="sha"
+        )
+        self._execution.request_id = 7
+
+    @staticmethod
+    def _queue() -> CheckerQueue:
+        """One independent job and one that depends on it, which ``add_jobs`` lands in READY and PENDING."""
+        return CheckerQueue(
+            [
+                CheckerJob(name="leaf", base_name="leaf", priority=0, deps=set()),
+                CheckerJob(name="aggregator", base_name="aggregator", priority=1, deps={"leaf"}),
+            ]
+        )
+
+    @staticmethod
+    def _request() -> ArbitratorRequest:
+        return ArbitratorRequest(inputs=CheckerInputs(augmented_video_urls={"camera_front_wide_120fov": "s3://b/a"}))
+
+    async def test_a_dependency_blocked_job_is_never_asked_for_a_payload(self) -> None:
+        """Its payload is a function of results that do not exist, so asking can only raise.
+
+        An aggregator's builder reports missing dependencies as ``ValueError``, which admission cannot tell from a
+        real defect -- so asking at all meant a stack trace in the logs for every request carrying such a checker.
+        """
+        queue = self._queue()
+        builder = MagicMock(side_effect=lambda job, *_: {"job": job.name})
+
+        with patch.object(ArbitratorApp, "build_checker_request", builder):
+            records = await self._app._create_checker_execution_records(queue, self._request(), self._execution)
+
+        self.assertEqual([call.args[0].name for call in builder.call_args_list], ["leaf"])
+        self.assertEqual(set(records), {"leaf", "aggregator"}, "both jobs still get a row to be found by")
+
+    async def test_a_dependency_blocked_job_still_gets_its_row(self) -> None:
+        """The row exists to be found -- by the snapshot endpoint, and by a replica rebuilding after an adoption."""
+        with patch.object(ArbitratorApp, "build_checker_request", MagicMock(return_value={})):
+            await self._app._create_checker_execution_records(self._queue(), self._request(), self._execution)
+
+        payloads = {
+            call.kwargs["checker_name"]: call.kwargs["request_json"]
+            for call in self._api_client.create_checker_execution.await_args_list
+        }
+        self.assertEqual(payloads["aggregator"], {}, "nothing is knowable about it yet")
+
+    async def test_admission_records_no_checker_version(self) -> None:
+        """The row's version is the claiming pod's to write, so admission leaves it to the server's empty default.
+
+        Writing the health probe's answer here would name whichever replica answered the probe, not the one that ends
+        up running the job.
+        """
+        with patch.object(ArbitratorApp, "build_checker_request", MagicMock(return_value={})):
+            await self._app._create_checker_execution_records(self._queue(), self._request(), self._execution)
+
+        for call in self._api_client.create_checker_execution.await_args_list:
+            self.assertNotIn("version", call.kwargs)
+            self.assertNotIn("commit_sha", call.kwargs)
+
+    async def test_an_unexpected_build_failure_still_does_not_break_admission(self) -> None:
+        """The payload here is informational and the scheduler rebuilds the real one, so a raise must not be fatal."""
+        builder = MagicMock(side_effect=RuntimeError("boom"))
+
+        with patch.object(ArbitratorApp, "build_checker_request", builder), self.assertLogs(level="ERROR") as logs:
+            records = await self._app._create_checker_execution_records(self._queue(), self._request(), self._execution)
+
+        self.assertEqual(set(records), {"leaf", "aggregator"})
+        self.assertTrue(any("Unexpected error building informational request_json" in line for line in logs.output))
 
 
 class TestAdmissionValidation(unittest.IsolatedAsyncioTestCase):
@@ -296,8 +384,8 @@ class TestRestApiEndpoints(unittest.TestCase):
     """Synchronous discovery/health/observation endpoints over the base app (no Database REST API client)."""
 
     def setUp(self) -> None:
-        # ``@cosmos_eval//utils:git_sha`` is not in this test's runfiles, so the health endpoint's get_git_sha() call
-        # is stubbed for the whole test.
+        # ``//utils:git_sha`` is not in this test's runfiles, so the health endpoint's get_git_sha() call is stubbed for
+        # the whole test.
         self._git_patcher = patch("services.utils.get_git_sha", return_value="test_sha")
         self._git_patcher.start()
         self.addCleanup(self._git_patcher.stop)
@@ -307,7 +395,25 @@ class TestRestApiEndpoints(unittest.TestCase):
         with TestClient(self._fastapi_app) as client:
             response = client.get("/health")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["data"]["status"], "healthy")
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "healthy")
+        # No database_api_url is configured in _build_settings, so the additive DB signal reports "unavailable" while
+        # the top-level status stays "healthy".
+        self.assertEqual(data["database"], "unavailable")
+
+    def test_health_reports_database_ok_when_reachable(self) -> None:
+        mock_client = AsyncMock()
+        mock_client.ping = AsyncMock(return_value=True)
+        app = ArbitratorApp(settings=_build_settings())
+        with patch.object(app, "init_api_client", return_value=mock_client):
+            fastapi_app = app.create_app()
+            with TestClient(fastapi_app) as client:
+                response = client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "healthy")
+        self.assertEqual(data["database"], "ok")
+        mock_client.ping.assert_awaited()
 
     def test_metrics_exposes_per_checker_gauges(self) -> None:
         with TestClient(self._fastapi_app) as client:

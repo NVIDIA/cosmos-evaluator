@@ -501,9 +501,8 @@ class GetBuildCommandTest(unittest.TestCase):
     def test_tag_omits_repo_prefix_when_repository_empty(self) -> None:
         """Regression: empty repository must not produce a leading-slash tag like '/build:hash'.
 
-        Triggered by `dazel build //...` from within a standalone Cosmos Evaluator build,
-        where `cosmos_eval/.dazelrc` deliberately leaves `DAZEL_REPOSITORY=""` to mean
-        "build locally with no remote registry". The previous formatting produced
+        Triggered by `dazel build //...` from within a standalone Cosmos Evaluator build, where `.dazelrc` deliberately
+        leaves `DAZEL_REPOSITORY=""` to mean "build locally with no remote registry". The previous formatting produced
         `--tag /build:<hash>`, which Docker rejects as `invalid reference format`.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1098,18 +1097,52 @@ class ImageAndNetworkHelpersTest(unittest.TestCase):
 
 
 class DepIsRunningTest(unittest.TestCase):
-    def test_true_when_name_in_ps_output(self) -> None:
+    def test_true_when_name_and_image_match(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             di = _make_instance(tmpdir)
             dep = dazel.RunDep.parse("net", {"image": "img", "name": "dep1"})
-            with mock.patch.object(type(di), "_run_capture", return_value=_completed("dep1\nother\n")):
+            with mock.patch.object(type(di), "_run_capture", return_value=_completed("dep1\timg\nother\tother-img\n")):
                 self.assertTrue(di._dep_is_running(dep))
 
     def test_false_when_only_other_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             di = _make_instance(tmpdir)
             dep = dazel.RunDep.parse("net", {"image": "img", "name": "dep1"})
-            with mock.patch.object(type(di), "_run_capture", return_value=_completed("dep2\nother\n")):
+            with mock.patch.object(type(di), "_run_capture", return_value=_completed("dep2\timg\nother\timg\n")):
+                self.assertFalse(di._dep_is_running(dep))
+
+    def test_false_when_image_differs(self) -> None:
+        """A container holding the right name but the wrong image must not satisfy the dep."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir)
+            dep = dazel.RunDep.parse("net", {"image": "img", "name": "dep1"})
+            with (
+                mock.patch.object(type(di), "_run_capture", return_value=_completed("dep1\tother-img\n")),
+                self.assertLogs(dazel.logger, level="WARNING"),
+            ):
+                self.assertFalse(di._dep_is_running(dep))
+
+    def test_mismatch_warning_names_both_images(self) -> None:
+        """The warning has to identify what is running and what was expected, or a stale sidecar stays invisible."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir)
+            dep = dazel.RunDep.parse("net", {"image": "database:1.13.0", "name": "cosmos-eval-local-db"})
+            with (
+                mock.patch.object(
+                    type(di), "_run_capture", return_value=_completed("cosmos-eval-local-db\tdatabase:1.12.0\n")
+                ),
+                self.assertLogs(dazel.logger, level="WARNING") as logs,
+            ):
+                self.assertFalse(di._dep_is_running(dep))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("database:1.12.0", logs.output[0])
+            self.assertIn("database:1.13.0", logs.output[0])
+
+    def test_false_when_no_container_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir)
+            dep = dazel.RunDep.parse("net", {"image": "img", "name": "dep1"})
+            with mock.patch.object(type(di), "_run_capture", return_value=_completed("")):
                 self.assertFalse(di._dep_is_running(dep))
 
 
@@ -1344,6 +1377,75 @@ class IsRunningTest(unittest.TestCase):
             ]
             with mock.patch.object(type(di), "_run_capture", side_effect=captures):
                 self.assertTrue(di.is_running())
+
+    def test_returns_false_when_gpus_requested_but_container_has_none(self) -> None:
+        """Regression for GPU jobs inheriting a container that a `DAZEL_GPUS="" dazel ...` command created. Devices can
+        only be attached at `docker run` time, so reusing it makes every CUDA call inside fail with cudaErrorNoDevice.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir, image_tag="want", network="dazel", raw_gpus="all")
+            real = os.path.realpath(di.directory)
+            captures = [
+                _completed(f"...{di.instance_name}...\n"),
+                _completed("repo/dazel:want\n"),
+                _completed(f'["{real}:{real}:rw"]\n'),
+                _completed("{dazel:0xC0FFEE}\n"),
+                _completed("null\n"),  # DeviceRequests -> container was started without --gpus
+            ]
+            with mock.patch.object(type(di), "_run_capture", side_effect=captures) as capture:
+                self.assertFalse(di.is_running())
+            # Guard against the assertion above passing for the wrong reason: every other check has to have been
+            # satisfied, leaving DeviceRequests as the one that rejected the container.
+            self.assertIn("--format={{json .HostConfig.DeviceRequests}}", capture.call_args.args[0])
+
+    def test_returns_false_when_device_requests_inspect_returns_non_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir, image_tag="want", network="dazel", raw_gpus="all")
+            real = os.path.realpath(di.directory)
+            captures = [
+                _completed(f"...{di.instance_name}...\n"),
+                _completed("repo/dazel:want\n"),
+                _completed(f'["{real}:{real}:rw"]\n'),
+                _completed("{dazel:0xC0FFEE}\n"),
+                _completed("not-json\n"),
+            ]
+            with (
+                mock.patch.object(type(di), "_run_capture", side_effect=captures),
+                self.assertLogs(dazel.logger, level="WARNING"),
+            ):
+                self.assertFalse(di.is_running())
+
+    def test_returns_true_when_gpus_requested_and_container_holds_them(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir, image_tag="want", network="dazel", raw_gpus="all")
+            real = os.path.realpath(di.directory)
+            captures = [
+                _completed(f"...{di.instance_name}...\n"),
+                _completed("repo/dazel:want\n"),
+                _completed(f'["{real}:{real}:rw"]\n'),
+                _completed("{dazel:0xC0FFEE}\n"),
+                _completed('[{"Driver":"","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]],"Options":{}}]\n'),
+            ]
+            with mock.patch.object(type(di), "_run_capture", side_effect=captures):
+                self.assertTrue(di.is_running())
+
+    def test_returns_true_when_container_holds_gpus_this_invocation_does_not_want(self) -> None:
+        """A GPU-holding container serves a GPU-less command fine. Recreating it would make alternating GPU/non-GPU jobs
+        on one host tear the container down on every invocation, so the staleness check is intentionally one-directional
+        (and never inspects DeviceRequests at all when no GPU was requested).
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir, image_tag="want", network="dazel")
+            real = os.path.realpath(di.directory)
+            captures = [
+                _completed(f"...{di.instance_name}...\n"),
+                _completed("repo/dazel:want\n"),
+                _completed(f'["{real}:{real}:rw"]\n'),
+                _completed("{dazel:0xC0FFEE}\n"),
+            ]
+            with mock.patch.object(type(di), "_run_capture", side_effect=captures) as capture:
+                self.assertTrue(di.is_running())
+            self.assertNotIn("DeviceRequests", str(capture.call_args_list))
 
     def test_returns_true_when_all_extra_binds_present(self) -> None:
         """Counterpart to `test_returns_false_when_extra_bind_missing`: every bind the current config declares is
@@ -1603,7 +1705,7 @@ class ConfigFromFilesTest(unittest.TestCase):
 
 # --------------------------------------------------------------------------------------
 # Module-level helpers (`_update_apt_lockfiles`, `_update_requirements_txt`,
-# `_run_linter`, `main`)
+# `_update_gazelle_manifest`, `_run_linter`, `main`)
 # --------------------------------------------------------------------------------------
 
 
@@ -1667,7 +1769,7 @@ class UpdateRequirementsTxtTest(unittest.TestCase):
             self.assertEqual(m.call_count, 2)
             self.assertEqual(
                 m.call_args_list[1].args[0],
-                ["run", "//:requirements.update", "--", "--upgrade"],
+                ["run", "//:requirements.update"],
             )
 
     def test_update_failure_propagates(self) -> None:
@@ -1675,6 +1777,33 @@ class UpdateRequirementsTxtTest(unittest.TestCase):
             di = _make_instance(tmpdir)
             with mock.patch.object(type(di), "send_command", side_effect=[1, 7]):
                 self.assertEqual(dazel._update_requirements_txt(di), 7)
+
+
+class UpdateGazelleManifestTest(unittest.TestCase):
+    def test_in_sync_returns_zero_without_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir)
+            with mock.patch.object(type(di), "send_command", side_effect=[0]) as m:
+                self.assertEqual(dazel._update_gazelle_manifest(di), 0)
+            self.assertEqual(m.call_count, 1)
+            self.assertEqual(
+                m.call_args.args[0],
+                ["test", "//:gazelle_python_manifest.test", "--test_output=errors"],
+            )
+
+    def test_out_of_sync_runs_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir)
+            with mock.patch.object(type(di), "send_command", side_effect=[1, 0]) as m:
+                self.assertEqual(dazel._update_gazelle_manifest(di), 0)
+            self.assertEqual(m.call_count, 2)
+            self.assertEqual(m.call_args_list[1].args[0], ["run", "//:gazelle_python_manifest.update"])
+
+    def test_update_failure_propagates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            di = _make_instance(tmpdir)
+            with mock.patch.object(type(di), "send_command", side_effect=[1, 7]):
+                self.assertEqual(dazel._update_gazelle_manifest(di), 7)
 
 
 class RunLinterTest(unittest.TestCase):
@@ -1769,23 +1898,32 @@ class MainDispatchTest(unittest.TestCase):
         di = self._stub_di()
         # The formatter target comes off di.formatter_target (sourced from .dazelrc). Set it to the consumer-style
         # label so this test exercises main()'s dispatch logic without depending on a real .dazelrc.
-        di.formatter_target = "@cosmos_eval//tools/format:format_multirun"
+        di.formatter_target = "//tools/format:format_multirun"
         with (
             mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
             mock.patch.object(sys, "argv", ["dazel", "fix"]),
             mock.patch.object(dazel, "_update_requirements_txt", return_value=0) as m_req,
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=0) as m_gaz,
             mock.patch.object(dazel, "_update_apt_lockfiles", return_value=0) as m_apt,
             mock.patch.object(dazel, "_run_linter", return_value=0) as m_lint,
         ):
+            # Attach the pipeline-stage mocks to a shared parent so we can assert not just that each ran once
+            # but that they ran in the required order: requirements -> gazelle manifest -> apt lockfiles.
+            manager = mock.Mock()
+            manager.attach_mock(m_req, "req")
+            manager.attach_mock(m_gaz, "gaz")
+            manager.attach_mock(m_apt, "apt")
             self.assertEqual(dazel.main(), 0)
         m_req.assert_called_once()
+        m_gaz.assert_called_once()
         m_apt.assert_called_once()
+        self.assertEqual(manager.mock_calls, [mock.call.req(di), mock.call.gaz(di), mock.call.apt(di)])
         # _run_linter is called twice in fix mode: once with fix_mode=True (apply
         # patches) and once afterwards as a verification pass.
         self.assertEqual(m_lint.call_count, 2)
         self.assertTrue(m_lint.call_args_list[0].kwargs.get("fix_mode"))
         # send_command gets called for the formatter step.
-        di.send_command.assert_called_once_with(["run", "@cosmos_eval//tools/format:format_multirun"])
+        di.send_command.assert_called_once_with(["run", "//tools/format:format_multirun"])
 
     def test_fix_command_aborts_when_formatter_target_unset(self) -> None:
         # If di.formatter_target is empty (no .dazelrc entry, no env override), the formatter step bails out with
@@ -1797,6 +1935,7 @@ class MainDispatchTest(unittest.TestCase):
             mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
             mock.patch.object(sys, "argv", ["dazel", "fix"]),
             mock.patch.object(dazel, "_update_requirements_txt", return_value=0),
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=0),
             mock.patch.object(dazel, "_update_apt_lockfiles", return_value=0),
             mock.patch.object(dazel, "_run_linter", return_value=0) as m_lint,
         ):
@@ -1811,6 +1950,7 @@ class MainDispatchTest(unittest.TestCase):
             mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
             mock.patch.object(sys, "argv", ["dazel", "fix"]),
             mock.patch.object(dazel, "_update_requirements_txt", return_value=0),
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=0),
             mock.patch.object(dazel, "_update_apt_lockfiles", return_value=0),
             mock.patch.object(dazel, "_run_linter", return_value=4),
         ):
@@ -1859,12 +1999,27 @@ class MainDispatchTest(unittest.TestCase):
         ):
             self.assertEqual(dazel.main(), 2)
 
+    def test_fix_command_aborts_when_gazelle_manifest_update_fails(self) -> None:
+        # The gazelle manifest step sits between requirements and apt lockfiles; a nonzero rc must short-circuit
+        # main() with that same code and skip the later apt step entirely.
+        di = self._stub_di()
+        with (
+            mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
+            mock.patch.object(sys, "argv", ["dazel", "fix"]),
+            mock.patch.object(dazel, "_update_requirements_txt", return_value=0),
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=5),
+            mock.patch.object(dazel, "_update_apt_lockfiles", return_value=0) as m_apt,
+        ):
+            self.assertEqual(dazel.main(), 5)
+        m_apt.assert_not_called()
+
     def test_fix_command_aborts_when_apt_update_fails(self) -> None:
         di = self._stub_di()
         with (
             mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
             mock.patch.object(sys, "argv", ["dazel", "fix"]),
             mock.patch.object(dazel, "_update_requirements_txt", return_value=0),
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=0),
             mock.patch.object(dazel, "_update_apt_lockfiles", return_value=3),
         ):
             self.assertEqual(dazel.main(), 3)
@@ -1876,6 +2031,7 @@ class MainDispatchTest(unittest.TestCase):
             mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
             mock.patch.object(sys, "argv", ["dazel", "fix"]),
             mock.patch.object(dazel, "_update_requirements_txt", return_value=0),
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=0),
             mock.patch.object(dazel, "_update_apt_lockfiles", return_value=0),
             mock.patch.object(dazel, "_run_linter", return_value=0),
         ):
@@ -1893,6 +2049,7 @@ class MainDispatchTest(unittest.TestCase):
             mock.patch.object(dazel.DockerInstance, "from_config", return_value=di),
             mock.patch.object(sys, "argv", ["dazel", "fix"]),
             mock.patch.object(dazel, "_update_requirements_txt", return_value=0),
+            mock.patch.object(dazel, "_update_gazelle_manifest", return_value=0),
             mock.patch.object(dazel, "_update_apt_lockfiles", return_value=0),
             mock.patch.object(dazel, "_run_linter", side_effect=fake_lint),
         ):

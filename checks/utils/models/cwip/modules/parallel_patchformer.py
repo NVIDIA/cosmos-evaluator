@@ -936,12 +936,12 @@ class ParallelPatchFormer(nn.Module):
     def _apply_branch_posemb(
         self,
         camera_seq: torch.Tensor,
-        world_seq: torch.Tensor,
+        world_seq: torch.Tensor | None,
         world_seq_full: torch.Tensor | None,
         H_proc: int,
         W_proc: int,
         cp_meta: dict | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Apply abs pos-emb inside a branch sub-forward (``use_separate_projs=True``).
 
         ``forward()`` skips the pos-emb add for the split-proj path because the seqs there are still at raw
@@ -958,7 +958,8 @@ class ParallelPatchFormer(nn.Module):
         else:
             pos_embed_shard = pos_embed
         camera_seq = camera_seq + pos_embed_shard
-        world_seq = world_seq + pos_embed_shard
+        if world_seq is not None:
+            world_seq = world_seq + pos_embed_shard
         if world_seq_full is not None:
             world_seq_full = world_seq_full + pos_embed
         return camera_seq, world_seq, world_seq_full
@@ -967,7 +968,7 @@ class ParallelPatchFormer(nn.Module):
         self,
         *,
         camera_seq: torch.Tensor,
-        world_seq: torch.Tensor,
+        world_seq: torch.Tensor | None,
         world_seq_full: torch.Tensor | None,
         cp_meta: dict | None,
         H_proc: int,
@@ -990,17 +991,19 @@ class ParallelPatchFormer(nn.Module):
             assert self.camera_proj_type is not None
             assert self.world_proj_type is not None
             camera_seq = self.camera_proj_type(camera_seq)
-            world_seq = self.world_proj_type(world_seq)
-            if world_seq_full is not None:
-                world_seq_full = self.world_proj_type(world_seq_full)
+            if world_seq is not None:
+                world_seq = self.world_proj_type(world_seq)
+                if world_seq_full is not None:
+                    world_seq_full = self.world_proj_type(world_seq_full)
             if self.use_abs_posemb and hasattr(self, "positional_embedding"):
                 camera_seq, world_seq, world_seq_full = self._apply_branch_posemb(
                     camera_seq, world_seq, world_seq_full, H_proc, W_proc, cp_meta
                 )
         assert self.neck_type is not None
+        type_context = world_seq if (type_neck_uses_cross_attn and world_seq is not None) else None
         out_type = self.neck_type(
             x=camera_seq,
-            context=world_seq if type_neck_uses_cross_attn else None,
+            context=type_context,
         )
         out_type = self.norm_type(out_type)
         out_type = parallelism_module.gather_trim_true_cp_sequence(out_type, cp_meta)
@@ -1011,7 +1014,7 @@ class ParallelPatchFormer(nn.Module):
             # type neck is self-attention only. After this, ``out_type`` is at (H_out, W_out).
             out_type = self.deformable_attn_block_type(
                 x=out_type,
-                context=world_seq_full if type_neck_uses_cross_attn else None,
+                context=world_seq_full if (type_neck_uses_cross_attn and world_seq_full is not None) else None,
                 input_spatial_shape=(H_proc, W_proc),
                 output_spatial_shape=output_spatial_shape,
             )
@@ -1056,9 +1059,13 @@ class ParallelPatchFormer(nn.Module):
             if world_seq_full is not None:
                 world_seq_full = self.world_proj_similarity(world_seq_full)
             if self.use_abs_posemb and hasattr(self, "positional_embedding"):
-                camera_seq, world_seq, world_seq_full = self._apply_branch_posemb(
+                camera_seq, _world_seq_opt, world_seq_full = self._apply_branch_posemb(
                     camera_seq, world_seq, world_seq_full, H_proc, W_proc, cp_meta
                 )
+                # _apply_branch_posemb returns Tensor | None for world_seq, but the similarity branch
+                # is never called when world_seq is None, so the result is always non-None here.
+                assert _world_seq_opt is not None
+                world_seq = _world_seq_opt
         assert self.neck_similarity is not None
         out_similarity = self.neck_similarity(
             x=camera_seq,
@@ -1090,7 +1097,7 @@ class ParallelPatchFormer(nn.Module):
         self,
         *,
         camera_seq: torch.Tensor,
-        world_seq: torch.Tensor,
+        world_seq: torch.Tensor | None,
         cp_meta: dict | None,
         H_proc: int,
         W_proc: int,
@@ -1105,13 +1112,18 @@ class ParallelPatchFormer(nn.Module):
         """
         assert self.transformer is not None
         assert self.norm is not None
+        shared_context = (
+            world_seq if (self.transformer.cross_attn_frequency is not None and world_seq is not None) else None
+        )
         out_shared = self.transformer(
             x=camera_seq,
-            context=world_seq if self.transformer.cross_attn_frequency is not None else None,
+            context=shared_context,
         )
         out_shared = self.norm(out_shared)
         out_shared = parallelism_module.gather_trim_true_cp_sequence(out_shared, cp_meta)
-        world_seq_full = parallelism_module.gather_trim_true_cp_sequence(world_seq, cp_meta)
+        world_seq_full = (
+            parallelism_module.gather_trim_true_cp_sequence(world_seq, cp_meta) if world_seq is not None else None
+        )
 
         if self.use_deformable_attn and self.deformable_attn_block is not None:
             # Shared deformable block: learned upsample from (H_proc, W_proc) to (H_out, W_out). After this,
@@ -1134,25 +1146,29 @@ class ParallelPatchFormer(nn.Module):
         patch_type_logits, camera_patch_features = self._emit_logits_and_features(
             out=out_shared, head=self.head_type, H_seq=H_seq, W_seq=W_seq, H_out=H_out, W_out=W_out
         )
-        patch_similarity_logits, _ = self._emit_logits_and_features(
-            out=out_shared, head=self.head_similarity, H_seq=H_seq, W_seq=W_seq, H_out=H_out, W_out=W_out
-        )
+        if world_seq is None:
+            patch_similarity_logits = None
+        else:
+            patch_similarity_logits, _ = self._emit_logits_and_features(
+                out=out_shared, head=self.head_similarity, H_seq=H_seq, W_seq=W_seq, H_out=H_out, W_out=W_out
+            )
         return patch_type_logits, patch_similarity_logits, camera_patch_features
 
     def forward(
         self,
         camera_features: torch.Tensor,
-        world_features: torch.Tensor,
+        world_features: torch.Tensor | None = None,
         apply_bias: bool = False,
         apply_temperature: bool = False,
         apply_excluded_classes: bool = False,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor | None]:
         """
         Forward pass with TP and CP.
 
         Args:
             camera_features: [B, C_cam, H, W]
-            world_features: [B, C_world, H, W]
+            world_features: [B, C_world, H, W], or ``None`` to run the camera-only
+                type branch (skip world tokens and the similarity head).
             apply_bias: If True, apply per-class bias calibration
             apply_temperature: If True, apply per-class temperature scaling
             apply_excluded_classes: If True, mask excluded classes in logits (set to -inf)
@@ -1161,6 +1177,13 @@ class ParallelPatchFormer(nn.Module):
             Dictionary with logits and features
         """
         _B, _, H_in, W_in = camera_features.shape
+        camera_only = world_features is None
+        if camera_only:
+            active_type_neck = self.neck_type if self.use_separate_necks else self.transformer
+            if active_type_neck is not None and active_type_neck.cross_attn_frequency is not None:
+                raise ValueError(
+                    "Camera-only inference requires a self-attention-only type path (cross_attn_frequency=None)."
+                )
 
         # Compute output resolution
         H_out = H_in * self.input_resize_factor
@@ -1179,7 +1202,9 @@ class ParallelPatchFormer(nn.Module):
         any_deformable_upsamples = self.deformable_attn_block is not None or self.deformable_attn_block_type is not None
         if self.input_resize_factor > 1 and not any_deformable_upsamples and self.pre_upscale_when_deformable_off:
             camera_features = F.interpolate(camera_features, size=[H_out, W_out], mode="bilinear", align_corners=True)
-            world_features = F.interpolate(world_features, size=[H_out, W_out], mode="bilinear", align_corners=True)
+            if not camera_only:
+                assert world_features is not None
+                world_features = F.interpolate(world_features, size=[H_out, W_out], mode="bilinear", align_corners=True)
             H_proc, W_proc = H_out, W_out  # Processing resolution
         else:
             # Deformable attention handles upscaling, or no upscaling needed
@@ -1191,13 +1216,14 @@ class ParallelPatchFormer(nn.Module):
         # deferred into each branch's sub-forward (post per-branch projection) via :meth:`_apply_branch_posemb`, and
         # RoPE acts inside each neck's attention block (already operating on the projected seq).
         camera_seq = rearrange(camera_features, "b c h w -> b (h w) c")
-        world_seq = rearrange(world_features, "b c h w -> b (h w) c")
+        world_seq = None if camera_only else rearrange(world_features, "b c h w -> b (h w) c")
 
         if not self.use_separate_projs:
             assert self.camera_proj is not None
             assert self.world_proj is not None
             camera_seq = self.camera_proj(camera_seq)
-            world_seq = self.world_proj(world_seq)
+            if world_seq is not None:
+                world_seq = self.world_proj(world_seq)
 
         # Add absolute positional encoding if enabled. With ``use_separate_projs=True`` the seqs here are still at raw
         # ``camera_dim`` / ``world_dim`` (the per-branch projection happens inside each branch sub-forward), so the
@@ -1207,7 +1233,8 @@ class ParallelPatchFormer(nn.Module):
         if self.use_abs_posemb and hasattr(self, "positional_embedding") and not self.use_separate_projs:
             pos_embed = self._sample_abs_posemb(H_proc, W_proc)  # (1, H*W, hidden_dim)
             camera_seq = camera_seq + pos_embed
-            world_seq = world_seq + pos_embed
+            if world_seq is not None:
+                world_seq = world_seq + pos_embed
 
         # Update RoPE for full grid, then optionally narrow to this rank's token slice
         rope_backup = None
@@ -1215,9 +1242,15 @@ class ParallelPatchFormer(nn.Module):
             self.rope.update_grid(camera_seq.device, H_proc, W_proc)
 
         cp_meta: dict | None = None
-        camera_seq, world_seq, cp_meta = parallelism_module.prepare_true_cp_sequence_shard(
-            camera_seq, world_seq, H_proc, W_proc
-        )
+        if camera_only:
+            camera_seq, _, cp_meta = parallelism_module.prepare_true_cp_sequence_shard(
+                camera_seq, camera_seq, H_proc, W_proc
+            )
+        else:
+            assert world_seq is not None  # camera_only=False guarantees world_seq was set from world_features
+            camera_seq, world_seq, cp_meta = parallelism_module.prepare_true_cp_sequence_shard(
+                camera_seq, world_seq, H_proc, W_proc
+            )
         if cp_meta is not None and self.rope is not None and self.rope.freq is not None:
             rope_backup = self.rope.freq
             s_lo, s_hi = cp_meta["s_lo"], cp_meta["s_hi"]
@@ -1246,7 +1279,11 @@ class ParallelPatchFormer(nn.Module):
                 if self.use_deformable_attn or (
                     self.deformable_attn_block_type is not None and type_neck_uses_cross_attn
                 ):
-                    world_seq_full = parallelism_module.gather_trim_true_cp_sequence(world_seq, cp_meta)
+                    world_seq_full = (
+                        parallelism_module.gather_trim_true_cp_sequence(world_seq, cp_meta)
+                        if world_seq is not None
+                        else None
+                    )
 
                 # Branches are factored into sub-methods so the training-side subclass can wrap them in
                 # ``torch.no_grad()`` when the corresponding branch is frozen (see ``modules/parallel_patchformer.py``).
@@ -1263,18 +1300,23 @@ class ParallelPatchFormer(nn.Module):
                     output_spatial_shape=output_spatial_shape,
                     type_neck_uses_cross_attn=type_neck_uses_cross_attn,
                 )
-                torch.cuda.empty_cache()
-                patch_similarity_logits, camera_patch_features = self._forward_similarity_branch_separate(
-                    camera_seq=camera_seq,
-                    world_seq=world_seq,
-                    world_seq_full=world_seq_full,
-                    cp_meta=cp_meta,
-                    H_proc=H_proc,
-                    W_proc=W_proc,
-                    H_out=H_out,
-                    W_out=W_out,
-                    output_spatial_shape=output_spatial_shape,
-                )
+                if camera_only:
+                    patch_similarity_logits = None
+                    camera_patch_features = None
+                else:
+                    torch.cuda.empty_cache()
+                    assert world_seq is not None  # similarity branch only runs when not camera_only
+                    patch_similarity_logits, camera_patch_features = self._forward_similarity_branch_separate(
+                        camera_seq=camera_seq,
+                        world_seq=world_seq,
+                        world_seq_full=world_seq_full,
+                        cp_meta=cp_meta,
+                        H_proc=H_proc,
+                        W_proc=W_proc,
+                        H_out=H_out,
+                        W_out=W_out,
+                        output_spatial_shape=output_spatial_shape,
+                    )
             else:
                 patch_type_logits, patch_similarity_logits, camera_patch_features = self._forward_shared(
                     camera_seq=camera_seq,

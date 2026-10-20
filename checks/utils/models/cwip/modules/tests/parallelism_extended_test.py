@@ -16,7 +16,7 @@
 """Extended tests for parallelism module - exercises dist-active and Megatron-active branches via mocks.
 
 The baseline ``parallelism_test.py`` covers the unmocked single-process (TP=1, FP=1) paths. This file targets the
-high-line-count branches that only execute when ``torch.distributed`` is initialised, when Megatron is installed, or
+high-line-count branches that only execute when ``torch.distributed`` is initialized, when Megatron is installed, or
 when an autograd Function backward runs across a multi-rank group — all of which are impossible to reach in a normal
 unit-test process and so were uncovered in the baseline lcov report.
 """
@@ -99,7 +99,7 @@ class TestInitializeModelParallelDistActive(unittest.TestCase):
 
     @patch("checks.utils.models.cwip.modules.parallelism.dist")
     def test_megatron_branch_already_initialized_destroys(self, mock_dist: Mock) -> None:
-        """If parallel state was already initialised, the Megatron branch destroys it first."""
+        """If parallel state was already initialized, the Megatron branch destroys it first."""
         mock_dist.is_initialized.return_value = True
         mock_dist.get_world_size.return_value = 2
         mock_dist.get_rank.return_value = 0
